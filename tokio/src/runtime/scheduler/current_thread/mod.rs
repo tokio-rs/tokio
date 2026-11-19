@@ -1,4 +1,6 @@
 use crate::loom::sync::atomic::AtomicBool;
+#[cfg(tokio_unstable)]
+use crate::loom::sync::atomic::AtomicU64;
 use crate::loom::sync::Arc;
 use crate::runtime::driver::{self, Driver};
 use crate::runtime::scheduler::{self, Defer, Inject};
@@ -19,6 +21,8 @@ use std::future::{poll_fn, Future};
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+#[cfg(tokio_unstable)]
+use std::sync::atomic::Ordering::Relaxed;
 use std::task::Poll::{Pending, Ready};
 use std::task::{RawWaker, RawWakerVTable, Waker};
 use std::thread::ThreadId;
@@ -73,6 +77,10 @@ struct Core {
     /// Current tick
     tick: u32,
 
+    /// `tick` at the last driver turn.
+    #[cfg(tokio_unstable)]
+    driver_tick: u32,
+
     /// Runtime driver
     ///
     /// The driver is removed before starting to park the thread
@@ -103,6 +111,17 @@ struct Shared {
     /// Indicates whether the thread is currently parked in the driver so
     /// remote wakeups are coalesced.
     parked: AtomicBool,
+
+    /// The thread of a host event loop between a turn and its next
+    /// `next_sleep` or park, or 0. A wakeup on that thread does not unpark:
+    /// the host is running, and re-checks for work before it sleeps.
+    #[cfg(tokio_unstable)]
+    host_busy_on: AtomicU64,
+
+    /// Whether the driver was unparked since its last turn, so that its
+    /// descriptor is readable until the next turn consumes the wakeup.
+    #[cfg(tokio_unstable)]
+    driver_unparked: AtomicBool,
 
     /// Scheduler configuration options
     config: Config,
@@ -179,6 +198,10 @@ impl CurrentThread {
                 owned: OwnedTasks::new(1),
                 woken: AtomicBool::new(false),
                 parked: AtomicBool::new(false),
+                #[cfg(tokio_unstable)]
+                host_busy_on: AtomicU64::new(0),
+                #[cfg(tokio_unstable)]
+                driver_unparked: AtomicBool::new(false),
                 config,
                 scheduler_metrics: SchedulerMetrics::new(),
                 worker_metrics,
@@ -193,6 +216,8 @@ impl CurrentThread {
         let core = AtomicCell::new(Some(Box::new(Core {
             tasks: VecDeque::with_capacity(INITIAL_CAPACITY),
             tick: 0,
+            #[cfg(tokio_unstable)]
+            driver_tick: 0,
             driver: Some(driver),
             metrics: MetricsBatch::new(&handle.shared.worker_metrics),
             global_queue_interval,
@@ -500,6 +525,13 @@ impl Context {
         driver: &mut Driver,
         duration: Option<Duration>,
     ) -> Box<Core> {
+        #[cfg(tokio_unstable)]
+        let core = {
+            let mut core = core;
+            core.driver_tick = core.tick;
+            handle.shared.driver_unparked.store(false, Relaxed);
+            core
+        };
         let (core, ()) = self.enter(core, || {
             match duration {
                 Some(dur) => driver.park_timeout(&handle.driver, dur),
@@ -696,7 +728,13 @@ impl Handle {
     }
 
     pub(crate) fn unpark(&self) {
+        #[cfg(tokio_unstable)]
+        if self.is_host_busy_here() {
+            return;
+        }
         if self.shared.parked.swap(false, AcqRel) {
+            #[cfg(tokio_unstable)]
+            self.shared.driver_unparked.store(true, Release);
             self.driver.unpark();
 
             #[cfg(tokio_unstable)]
