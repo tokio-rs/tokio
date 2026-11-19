@@ -20,9 +20,9 @@ use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
-use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 #[cfg(tokio_unstable)]
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use std::task::Poll::{Pending, Ready};
 use std::task::{RawWaker, RawWakerVTable, Waker};
 use std::thread::ThreadId;
