@@ -101,13 +101,17 @@ impl RegistrationSet {
     }
 
     pub(super) fn release(&self, synced: &mut Synced) {
-        let pending = std::mem::take(&mut synced.pending_release);
+        // Take the buffer out to iterate it while `remove` borrows `synced`,
+        // then put it back: dropping it would free its allocation and make the
+        // next deregistration allocate a new one.
+        let mut pending = std::mem::take(&mut synced.pending_release);
 
-        for io in pending {
+        for io in pending.drain(..) {
             // safety: the registration is part of our list
             unsafe { self.remove(synced, &io) }
         }
 
+        synced.pending_release = pending;
         self.num_pending_release.store(0, Release);
     }
 
@@ -144,6 +148,24 @@ unsafe impl linked_list::Link for Arc<ScheduledIo> {
         // safety: `target.as_ref().linked_list_pointers` is a `UnsafeCell` that
         // always returns a non-null pointer.
         unsafe { NonNull::new_unchecked(target.as_ref().linked_list_pointers.get()) }
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_keeps_pending_release_allocation() {
+        let (set, mut synced) = RegistrationSet::new();
+        let io = set.allocate(&mut synced).unwrap();
+        set.deregister(&mut synced, &io);
+        let capacity = synced.pending_release.capacity();
+
+        set.release(&mut synced);
+
+        assert!(synced.pending_release.is_empty());
+        assert_eq!(synced.pending_release.capacity(), capacity);
     }
 }
 
