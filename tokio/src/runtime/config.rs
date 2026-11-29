@@ -41,8 +41,8 @@ pub(crate) struct Config {
     /// stop-gap, this unstable option lets users disable the LIFO task.
     pub(crate) disable_lifo_slot: bool,
 
-    /// When true, the workers do not read the clock for the runtime metrics.
-    pub(crate) disable_time_based_metrics: bool,
+    /// When true, the workers do not measure their busy duration.
+    pub(crate) disable_busy_duration_metric: bool,
 
     /// Random number generator seed to configure runtimes to act in a
     /// deterministic way.

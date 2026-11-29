@@ -114,7 +114,7 @@ impl RuntimeMetrics {
         /// to zero.
         ///
         /// It stays zero on a runtime built with
-        /// [`Builder::disable_time_based_metrics`].
+        /// [`Builder::disable_busy_duration_metric`].
         ///
         /// # Arguments
         ///
@@ -128,7 +128,7 @@ impl RuntimeMetrics {
         /// The method panics when `worker` represents an invalid worker, i.e. is
         /// greater than or equal to `num_workers()`.
         ///
-        /// [`Builder::disable_time_based_metrics`]: crate::runtime::Builder::disable_time_based_metrics
+        /// [`Builder::disable_busy_duration_metric`]: crate::runtime::Builder::disable_busy_duration_metric
         ///
         /// # Examples
         ///

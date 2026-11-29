@@ -15,8 +15,8 @@ pub(crate) struct MetricsBatch {
     /// Instant at which work last resumed (continued after park).
     processing_scheduled_tasks_started_at: Option<Instant>,
 
-    /// Whether the clock is read for metrics.
-    time_based: bool,
+    /// Whether the busy duration is measured.
+    measure_busy_duration: bool,
 
     /// Number of times the worker parked.
     park_count: u64,
@@ -74,22 +74,19 @@ cfg_unstable_metrics! {
 
 impl MetricsBatch {
     pub(crate) fn new(worker_metrics: &WorkerMetrics) -> MetricsBatch {
-        let time_based = !worker_metrics.disable_time_based_metrics;
-        let maybe_now = if time_based { now() } else { None };
-        MetricsBatch {
-            time_based,
-            ..Self::new_unstable(worker_metrics, maybe_now)
-        }
+        let maybe_now = now();
+        Self::new_unstable(worker_metrics, maybe_now)
     }
 
     cfg_metrics_variant! {
         stable: {
             #[inline(always)]
-            fn new_unstable(_worker_metrics: &WorkerMetrics, maybe_now: Option<Instant>) -> MetricsBatch {
+            fn new_unstable(worker_metrics: &WorkerMetrics, maybe_now: Option<Instant>) -> MetricsBatch {
+                let measure_busy_duration = !worker_metrics.disable_busy_duration_metric;
                 MetricsBatch {
                     busy_duration_total: 0,
-                    processing_scheduled_tasks_started_at: maybe_now,
-                    time_based: true,
+                    processing_scheduled_tasks_started_at: maybe_now.filter(|_| measure_busy_duration),
+                    measure_busy_duration,
                     park_count: 0,
                     park_unpark_count: 0,
                 }
@@ -98,6 +95,7 @@ impl MetricsBatch {
         unstable: {
             #[inline(always)]
             fn new_unstable(worker_metrics: &WorkerMetrics, maybe_now: Option<Instant>) -> MetricsBatch {
+                let measure_busy_duration = !worker_metrics.disable_busy_duration_metric;
                 let poll_timer = maybe_now.and_then(|now| {
                     worker_metrics
                         .poll_count_histogram
@@ -126,8 +124,8 @@ impl MetricsBatch {
                     local_schedule_count: 0,
                     overflow_count: 0,
                     busy_duration_total: 0,
-                    processing_scheduled_tasks_started_at: maybe_now,
-                    time_based: true,
+                    processing_scheduled_tasks_started_at: maybe_now.filter(|_| measure_busy_duration),
+                    measure_busy_duration,
                     poll_timer,
                     #[cfg(all(tokio_unstable, feature = "schedule-latency"))]
                     schedule_latencies,
@@ -219,7 +217,7 @@ impl MetricsBatch {
 
     /// Start processing a batch of tasks
     pub(crate) fn start_processing_scheduled_tasks(&mut self) {
-        if self.time_based {
+        if self.measure_busy_duration {
             self.processing_scheduled_tasks_started_at = now();
         }
     }

@@ -127,19 +127,19 @@ fn worker_total_busy_duration() {
 }
 
 #[test]
-fn worker_total_busy_duration_without_time_based_metrics() {
+fn worker_total_busy_duration_disabled() {
     const N: usize = 5;
 
     let runtimes = [
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
-            .disable_time_based_metrics()
+            .disable_busy_duration_metric()
             .build()
             .unwrap(),
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
-            .disable_time_based_metrics()
+            .disable_busy_duration_metric()
             .build()
             .unwrap(),
     ];

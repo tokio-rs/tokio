@@ -130,8 +130,8 @@ pub struct Builder {
     /// This option should only be exposed as unstable.
     pub(super) disable_lifo_slot: bool,
 
-    /// When true, the workers do not read the clock for the runtime metrics.
-    pub(super) disable_time_based_metrics: bool,
+    /// When true, the workers do not measure their busy duration.
+    pub(super) disable_busy_duration_metric: bool,
 
     /// Specify a random number generator seed to provide deterministic results
     pub(super) seed_generator: RngSeedGenerator,
@@ -370,7 +370,7 @@ impl Builder {
 
             disable_lifo_slot: false,
 
-            disable_time_based_metrics: false,
+            disable_busy_duration_metric: false,
 
             timer_flavor: TimerFlavor::Traditional,
 
@@ -1320,14 +1320,17 @@ impl Builder {
         self
     }
 
-    /// Disables the runtime metrics that read the clock.
+    /// Disables the busy duration metric.
     ///
     /// By default, each worker reads the clock when it starts and when it stops
     /// processing scheduled tasks, to measure the time it was busy. A runtime whose
     /// workers park and unpark often, or whose tasks yield often, reads it many times
-    /// a second. With this option it is not read for metrics:
-    /// [`worker_total_busy_duration`] stays zero, and the poll time and schedule
-    /// latency histograms are not recorded.
+    /// a second. With this option the workers do not, and
+    /// [`worker_total_busy_duration`] stays zero.
+    ///
+    /// Measurements that are enabled explicitly, such as the poll time histogram,
+    /// are not affected, and neither is the multi-thread scheduler, which reads the
+    /// clock to adapt how often it checks its global queue.
     ///
     /// [`worker_total_busy_duration`]: crate::runtime::RuntimeMetrics::worker_total_busy_duration
     ///
@@ -1339,13 +1342,13 @@ impl Builder {
     /// use tokio::runtime;
     ///
     /// let rt = runtime::Builder::new_current_thread()
-    ///     .disable_time_based_metrics()
+    ///     .disable_busy_duration_metric()
     ///     .build()
     ///     .unwrap();
     /// # }
     /// ```
-    pub fn disable_time_based_metrics(&mut self) -> &mut Self {
-        self.disable_time_based_metrics = true;
+    pub fn disable_busy_duration_metric(&mut self) -> &mut Self {
+        self.disable_busy_duration_metric = true;
         self
     }
 
@@ -1830,7 +1833,7 @@ impl Builder {
                 #[cfg(tokio_unstable)]
                 unhandled_panic: self.unhandled_panic.clone(),
                 disable_lifo_slot: self.disable_lifo_slot,
-                disable_time_based_metrics: self.disable_time_based_metrics,
+                disable_busy_duration_metric: self.disable_busy_duration_metric,
                 // This setting never makes sense for a current thread runtime,
                 // as it only configures how the I/O driver is stolen across
                 // workers.
@@ -2254,7 +2257,7 @@ cfg_rt_multi_thread! {
                     #[cfg(tokio_unstable)]
                     unhandled_panic: self.unhandled_panic.clone(),
                     disable_lifo_slot: self.disable_lifo_slot,
-                    disable_time_based_metrics: self.disable_time_based_metrics,
+                    disable_busy_duration_metric: self.disable_busy_duration_metric,
                     enable_eager_driver_handoff: self.enable_eager_driver_handoff,
                     seed_generator: seed_generator_1,
                     metrics_poll_count_histogram: self.metrics_poll_count_histogram_builder(),
