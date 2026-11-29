@@ -159,6 +159,9 @@ mod tests {
     fn release_keeps_pending_release_allocation() {
         let (set, mut synced) = RegistrationSet::new();
         let io = set.allocate(&mut synced).unwrap();
+        // The driver takes the token when it registers a source, which exposes the
+        // pointer that `remove` unexposes.
+        let _ = io.token();
         set.deregister(&mut synced, &io);
         let capacity = synced.pending_release.capacity();
 
