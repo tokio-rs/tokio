@@ -15,6 +15,9 @@ pub(crate) struct MetricsBatch {
     /// Instant at which work last resumed (continued after park).
     processing_scheduled_tasks_started_at: Option<Instant>,
 
+    /// Whether the clock is read for metrics.
+    time_based: bool,
+
     /// Number of times the worker parked.
     park_count: u64,
 
@@ -71,8 +74,12 @@ cfg_unstable_metrics! {
 
 impl MetricsBatch {
     pub(crate) fn new(worker_metrics: &WorkerMetrics) -> MetricsBatch {
-        let maybe_now = now();
-        Self::new_unstable(worker_metrics, maybe_now)
+        let time_based = !worker_metrics.disable_time_based_metrics;
+        let maybe_now = if time_based { now() } else { None };
+        MetricsBatch {
+            time_based,
+            ..Self::new_unstable(worker_metrics, maybe_now)
+        }
     }
 
     cfg_metrics_variant! {
@@ -82,6 +89,7 @@ impl MetricsBatch {
                 MetricsBatch {
                     busy_duration_total: 0,
                     processing_scheduled_tasks_started_at: maybe_now,
+                    time_based: true,
                     park_count: 0,
                     park_unpark_count: 0,
                 }
@@ -119,6 +127,7 @@ impl MetricsBatch {
                     overflow_count: 0,
                     busy_duration_total: 0,
                     processing_scheduled_tasks_started_at: maybe_now,
+                    time_based: true,
                     poll_timer,
                     #[cfg(all(tokio_unstable, feature = "schedule-latency"))]
                     schedule_latencies,
@@ -210,7 +219,9 @@ impl MetricsBatch {
 
     /// Start processing a batch of tasks
     pub(crate) fn start_processing_scheduled_tasks(&mut self) {
-        self.processing_scheduled_tasks_started_at = now();
+        if self.time_based {
+            self.processing_scheduled_tasks_started_at = now();
+        }
     }
 
     /// Stop processing a batch of tasks

@@ -127,6 +127,44 @@ fn worker_total_busy_duration() {
 }
 
 #[test]
+fn worker_total_busy_duration_without_time_based_metrics() {
+    const N: usize = 5;
+
+    let runtimes = [
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .disable_time_based_metrics()
+            .build()
+            .unwrap(),
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .disable_time_based_metrics()
+            .build()
+            .unwrap(),
+    ];
+    for rt in runtimes {
+        let metrics = rt.metrics();
+
+        rt.block_on(async {
+            for _ in 0..N {
+                tokio::spawn(async {
+                    tokio::task::yield_now().await;
+                })
+                .await
+                .unwrap();
+            }
+        });
+
+        drop(rt);
+
+        for i in 0..metrics.num_workers() {
+            assert_eq!(Duration::ZERO, metrics.worker_total_busy_duration(i));
+        }
+    }
+}
+
+#[test]
 fn worker_park_count() {
     let rt = current_thread();
     let metrics = rt.metrics();

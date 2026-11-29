@@ -69,6 +69,9 @@ pub(crate) struct WorkerMetrics {
     #[cfg(all(tokio_unstable, feature = "schedule-latency"))]
     /// If `Some`, tracks the number of times tasks were scheduled by duration range.
     pub(super) schedule_latency_histogram: Option<Histogram>,
+
+    /// When true, the worker does not read the clock for metrics.
+    pub(super) disable_time_based_metrics: bool,
 }
 
 impl WorkerMetrics {
@@ -86,13 +89,17 @@ impl WorkerMetrics {
 
     cfg_metrics_variant! {
         stable: {
-            pub(crate) fn from_config(_: &Config) -> WorkerMetrics {
-                WorkerMetrics::new()
+            pub(crate) fn from_config(config: &Config) -> WorkerMetrics {
+                WorkerMetrics {
+                    disable_time_based_metrics: config.disable_time_based_metrics,
+                    ..WorkerMetrics::new()
+                }
             }
         },
         unstable: {
             pub(crate) fn from_config(config: &Config) -> WorkerMetrics {
                 let mut worker_metrics = WorkerMetrics::new();
+                worker_metrics.disable_time_based_metrics = config.disable_time_based_metrics;
                 worker_metrics.poll_count_histogram = config
                     .metrics_poll_count_histogram
                     .as_ref()

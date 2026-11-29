@@ -113,6 +113,9 @@ impl RuntimeMetrics {
         /// The timer is monotonically increasing. It is never decremented or reset
         /// to zero.
         ///
+        /// It stays zero on a runtime built with
+        /// [`Builder::disable_time_based_metrics`].
+        ///
         /// # Arguments
         ///
         /// `worker` is the index of the worker being queried. The given value must
@@ -124,6 +127,8 @@ impl RuntimeMetrics {
         ///
         /// The method panics when `worker` represents an invalid worker, i.e. is
         /// greater than or equal to `num_workers()`.
+        ///
+        /// [`Builder::disable_time_based_metrics`]: crate::runtime::Builder::disable_time_based_metrics
         ///
         /// # Examples
         ///
