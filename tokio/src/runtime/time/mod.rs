@@ -219,17 +219,21 @@ impl Driver {
                 let now = rt_handle.clock().now();
                 // Keep the remaining duration precise. Mio rounds positive epoll/IOCP
                 // timeouts up to milliseconds and preserves nanoseconds for kqueue.
-                let duration = handle.time_source.duration_until_tick(when, now);
+                let mut duration = handle.time_source.duration_until_tick(when, now);
 
                 if duration > Duration::from_millis(0) {
-                    self.park_thread_timeout(rt_handle, duration, limit);
+                    if let Some(limit) = limit {
+                        duration = std::cmp::min(limit, duration);
+                    }
+
+                    self.park_thread_timeout(rt_handle, duration);
                 } else {
                     self.park.park_timeout(rt_handle, Duration::from_secs(0));
                 }
             }
             None => {
                 if let Some(duration) = limit {
-                    self.park_thread_timeout(rt_handle, duration, Some(duration));
+                    self.park_thread_timeout(rt_handle, duration);
                 } else {
                     self.park.park(rt_handle);
                 }
@@ -241,62 +245,39 @@ impl Driver {
     }
 
     cfg_test_util! {
-        fn park_thread_timeout(
-            &mut self,
-            rt_handle: &driver::Handle,
-            duration: Duration,
-            limit: Option<Duration>,
-        ) {
+        fn park_thread_timeout(&mut self, rt_handle: &driver::Handle, duration: Duration) {
             let handle = rt_handle.time();
             let clock = rt_handle.clock();
-            let clock_state = clock.state();
-            let duration = park_timeout_duration(clock_state, duration, limit);
 
-            if clock_state == ClockState::Paused {
-                self.park.park_timeout(rt_handle, Duration::from_secs(0));
+            match clock.state() {
+                ClockState::Paused => {
+                    self.park.park_timeout(rt_handle, Duration::from_secs(0));
 
-                // If the time driver was woken, then the park completed
-                // before the "duration" elapsed (usually caused by a
-                // yield in `Runtime::block_on`). In this case, we don't
-                // advance the clock.
-                if !handle.did_wake() {
-                    // Simulate advancing time
-                    if let Err(msg) = clock.advance(duration) {
-                        panic!("{}", msg);
+                    // If the time driver was woken, then the park completed
+                    // before the "duration" elapsed (usually caused by a
+                    // yield in `Runtime::block_on`). In this case, we don't
+                    // advance the clock.
+                    if !handle.did_wake() {
+                        // Simulate advancing time
+                        if let Err(msg) = clock.advance(duration) {
+                            panic!("{}", msg);
+                        }
                     }
                 }
-            } else {
-                self.park.park_timeout(rt_handle, duration);
+                ClockState::PausedInhibited if !duration.is_zero() => {
+                    self.park
+                        .park_timeout(rt_handle, duration.max(Duration::from_millis(1)));
+                }
+                _ => self.park.park_timeout(rt_handle, duration),
             }
         }
     }
 
     cfg_not_test_util! {
-        fn park_thread_timeout(
-            &mut self,
-            rt_handle: &driver::Handle,
-            duration: Duration,
-            limit: Option<Duration>,
-        ) {
-            let duration = limit.map_or(duration, |limit| duration.min(limit));
+        fn park_thread_timeout(&mut self, rt_handle: &driver::Handle, duration: Duration) {
             self.park.park_timeout(rt_handle, duration);
         }
     }
-}
-
-#[cfg(feature = "test-util")]
-fn park_timeout_duration(
-    clock_state: ClockState,
-    duration: Duration,
-    limit: Option<Duration>,
-) -> Duration {
-    let duration = if clock_state == ClockState::PausedInhibited && !duration.is_zero() {
-        duration.max(Duration::from_millis(1))
-    } else {
-        duration
-    };
-
-    limit.map_or(duration, |limit| duration.min(limit))
 }
 
 impl Handle {
