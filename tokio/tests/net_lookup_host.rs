@@ -29,11 +29,8 @@ async fn lookup_str_socket_addr() {
     assert_eq!(vec![addr], actual);
 }
 
-// Note that WASIp2 _does_ support asynchronous name lookups without requiring a
-// worker thread, so this test could be ungated for WASI if/when that's
-// implemented.
 #[cfg_attr(
-    target_os = "wasi",
+    all(target_os = "wasi", not(target_env = "p2")),
     ignore = "net::lookup_host requires multithreading, which WASI does not yet support"
 )]
 #[tokio::test]

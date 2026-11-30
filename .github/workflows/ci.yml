@@ -1194,7 +1194,7 @@ jobs:
         working-directory: tokio
         env:
           RUSTFLAGS: --cfg tokio_unstable
-          CARGO_TARGET_WASM32_WASIP2_RUNNER: wasmtime run -Sinherit-network
+          CARGO_TARGET_WASM32_WASIP2_RUNNER: wasmtime run -Sinherit-network -Sallow-ip-name-lookup
 
       - name: test tokio --target wasm32-wasip3
         run: cargo nextest run --target wasm32-wasip3 --features net,macros,rt,io-util

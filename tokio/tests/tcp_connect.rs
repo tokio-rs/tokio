@@ -102,11 +102,8 @@ async fn connect_addr_ip_str_slice() {
     join!(server, client);
 }
 
-// Note that WASIp2 _does_ support asynchronous name lookups without
-// requiring a worker thread, so this test could be ungated if/when that's
-// implemented.
 #[cfg_attr(
-    target_os = "wasi",
+    all(target_os = "wasi", not(target_env = "p2")),
     ignore = "net::lookup_host requires multithreading, which WASI does not yet support"
 )]
 #[tokio::test]
@@ -160,11 +157,8 @@ async fn connect_addr_ip_str_port_tuple() {
     join!(server, client);
 }
 
-// Note that WASIp2 _does_ support asynchronous name lookups without
-// requiring a worker thread, so this test could be ungated if/when that's
-// implemented.
 #[cfg_attr(
-    target_os = "wasi",
+    all(target_os = "wasi", not(target_env = "p2")),
     ignore = "net::lookup_host requires multithreading, which WASI does not yet support"
 )]
 #[tokio::test]
