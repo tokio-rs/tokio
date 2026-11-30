@@ -7,6 +7,7 @@
 //! `--cfg tokio_unstable` and the `io-uring` feature, and only works on runtimes
 //! with io_uring enabled.
 
+pub(crate) mod batch;
 pub(crate) mod open;
 pub(crate) mod read;
 pub(crate) mod rename;

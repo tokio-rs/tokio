@@ -1,12 +1,11 @@
 use crate::fs::read_uring::read_to_end_uring;
+use crate::io::uring::batch::{self, Batch, InFlight};
 use crate::io::uring::utils::ArcFd;
 use crate::io::uring::{read, write};
 use crate::runtime::driver::op::{CancelData, Cancellable, Completable, CqeResult};
-use crate::runtime::io::{self as driver, PollOp};
-use crate::runtime::Handle;
 use crate::util::as_ref::OwnedBuf;
 
-use io_uring::squeue::{Entry, Flags};
+use io_uring::squeue::Flags;
 use io_uring::{opcode, types};
 use std::fmt;
 use std::future::Future;
@@ -97,25 +96,20 @@ type ReadToEndFuture = Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send>>
 /// ```
 #[derive(Default)]
 pub struct Ring {
-    /// The operations to submit next, in order.
-    ops: Vec<Pending>,
+    /// The operations of one entry to submit next, in order.
+    entries: Batch<RingOp>,
+    /// The reads to end to start next, in order. Each one takes as many
+    /// entries as it needs, so they run outside of `entries`.
+    reads: Vec<ReadToEnd>,
 }
 
-/// An operation added to a [`Ring`].
-enum Pending {
-    /// An operation of one entry.
-    ///
-    /// The entry points into heap memory owned by `op`, so it stays valid when
-    /// `op` is moved, until `op` is dropped.
-    Entry {
-        op: RingOp,
-        entry: Entry,
-        /// The link from this operation to the next one, if any.
-        link: Flags,
-    },
-    /// A read to end, which takes as many entries as it needs. `buf` is taken
-    /// once the read starts.
-    ReadToEnd { fd: ArcFd, buf: Vec<u8> },
+/// A read to end added to a [`Ring`].
+struct ReadToEnd {
+    /// The number of operations added before it, which is its position among
+    /// the completions.
+    at: usize,
+    fd: ArcFd,
+    buf: Vec<u8>,
 }
 
 impl Ring {
@@ -137,7 +131,10 @@ impl Ring {
         let len = buf.capacity() - buf.len();
         let mut read = read::Read::new(fd, buf);
         let entry = read.sqe(len, offset);
-        self.push(RingOp::Read(read), entry)
+        // SAFETY: the entry uses the heap memory of the buffer and the
+        // descriptor, which `read` owns.
+        unsafe { self.entries.push(RingOp::Read(read), entry) };
+        self
     }
 
     /// Adds a write of `buf` to `fd` at `offset`.
@@ -148,7 +145,10 @@ impl Ring {
     pub fn write_at(&mut self, fd: ArcFd, buf: Vec<u8>, offset: u64) -> &mut Ring {
         let write = write::Write::new(fd, OwnedBuf::Vec(buf));
         let entry = write.sqe(0, offset);
-        self.push(RingOp::Write(write), entry)
+        // SAFETY: the entry uses the heap memory of the buffer and the
+        // descriptor, which `write` owns.
+        unsafe { self.entries.push(RingOp::Write(write), entry) };
+        self
     }
 
     /// Adds a read of all of `fd`, from its start to its end, appended to
@@ -164,7 +164,10 @@ impl Ring {
     /// the file needs, through a duplicate of `fd`. So it can't be linked: a
     /// link to it or from it is ignored.
     pub fn read_to_end(&mut self, fd: ArcFd, buf: Vec<u8>) -> &mut Ring {
-        self.ops.push(Pending::ReadToEnd { fd, buf });
+        // It runs outside of the entries, so none can link to or from it.
+        self.entries.break_chain();
+        let at = self.len();
+        self.reads.push(ReadToEnd { at, fd, buf });
         self
     }
 
@@ -186,7 +189,9 @@ impl Ring {
 
     /// Adds an operation that does nothing and completes successfully.
     pub fn nop(&mut self) -> &mut Ring {
-        self.push(RingOp::Nop, opcode::Nop::new().build())
+        // SAFETY: the entry uses no resources.
+        unsafe { self.entries.push(RingOp::Nop, opcode::Nop::new().build()) };
+        self
     }
 
     /// Links the last operation to the next one, which then runs only if the
@@ -202,7 +207,8 @@ impl Ring {
     ///
     /// [`read_to_end`]: Ring::read_to_end
     pub fn link(&mut self) -> &mut Ring {
-        self.set_link(Flags::IO_LINK)
+        self.entries.link(Flags::IO_LINK);
+        self
     }
 
     /// Hard links the last operation to the next one, which then runs after
@@ -217,7 +223,8 @@ impl Ring {
     ///
     /// [`read_to_end`]: Ring::read_to_end
     pub fn hard_link(&mut self) -> &mut Ring {
-        self.set_link(Flags::IO_HARDLINK)
+        self.entries.link(Flags::IO_HARDLINK);
+        self
     }
 
     /// Calls `add` with each item of `items`, in order, to add its operations.
@@ -265,7 +272,7 @@ impl Ring {
     {
         let items = items.into_iter();
         // Most callers add one operation per item.
-        self.ops.reserve(items.size_hint().0);
+        self.entries.reserve(items.size_hint().0);
         for item in items {
             add(self, item);
         }
@@ -300,31 +307,21 @@ impl Ring {
     /// [`InvalidInput`]: std::io::ErrorKind::InvalidInput
     pub fn submit(&mut self) -> Submit {
         Submit {
-            ops: mem::take(&mut self.ops),
-            state: State::Idle,
+            state: State::Idle(mem::take(self)),
         }
+    }
+
+    /// The number of operations added since the last submission.
+    fn len(&self) -> usize {
+        self.entries.len() + self.reads.len()
     }
 
     fn fsync(&mut self, fd: ArcFd, flags: types::FsyncFlags) -> &mut Ring {
         let entry = opcode::Fsync::new(types::Fd(fd.as_raw_fd()))
             .flags(flags)
             .build();
-        self.push(RingOp::Fsync(fd), entry)
-    }
-
-    fn push(&mut self, op: RingOp, entry: Entry) -> &mut Ring {
-        self.ops.push(Pending::Entry {
-            op,
-            entry,
-            link: Flags::empty(),
-        });
-        self
-    }
-
-    fn set_link(&mut self, link: Flags) -> &mut Ring {
-        if let Some(Pending::Entry { link: last, .. }) = self.ops.last_mut() {
-            *last = link;
-        }
+        // SAFETY: the entry uses the descriptor, which the op owns.
+        unsafe { self.entries.push(RingOp::Fsync(fd), entry) };
         self
     }
 }
@@ -332,7 +329,7 @@ impl Ring {
 impl fmt::Debug for Ring {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ring")
-            .field("len", &self.ops.len())
+            .field("len", &self.len())
             .finish_non_exhaustive()
     }
 }
@@ -347,10 +344,10 @@ pub(crate) enum RingOp {
     Nop,
 }
 
-impl RingOp {
-    /// The completion from the result of the entry.
-    fn complete(self, result: io::Result<u32>) -> Completion {
-        let cqe = CqeResult { result };
+impl Completable for RingOp {
+    type Output = Completion;
+
+    fn complete(self, cqe: CqeResult) -> Completion {
         match self {
             RingOp::Read(read) => {
                 let (result, _, buf) = read.complete(cqe);
@@ -364,8 +361,6 @@ impl RingOp {
         }
     }
 
-    /// The completion when the entry never reached the io_uring, which gives
-    /// back the buffer.
     fn complete_with_error(self, error: io::Error) -> Completion {
         match self {
             RingOp::Read(read) => {
@@ -378,6 +373,10 @@ impl RingOp {
             }
             RingOp::Fsync(_) | RingOp::Nop => (Err(error), None),
         }
+    }
+
+    fn complete_after_cancel(error: io::Error) -> Completion {
+        (Err(error), None)
     }
 }
 
@@ -419,48 +418,28 @@ fn into_vec(buf: OwnedBuf) -> Vec<u8> {
 /// keep their buffers and file descriptors until they complete.
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Submit {
-    /// Empty once the output was returned, or the operations moved into the
-    /// driver.
-    ops: Vec<Pending>,
     state: State,
 }
 
 enum State {
     /// Not submitted yet.
-    Idle,
-    /// Submitted to the io_uring of `handle`.
-    Submitted {
-        handle: Handle,
-        /// `slots[i]` tracks the entry of the `i`-th operation of one entry,
-        /// and only the operations that have a slot were pushed.
-        slots: Vec<Slot>,
-        /// One per read to end, in order.
-        reads: Vec<Reading>,
+    Idle(Ring),
+    /// Submitted to the io_uring of the runtime that first polled it.
+    Running {
+        entries: InFlight<RingOp>,
+        /// Each read to end, with its position among the completions.
+        reads: Vec<(usize, Reading)>,
     },
     Done,
-}
-
-/// The entry of a submitted operation.
-enum Slot {
-    /// In flight at this slab index.
-    Pending(usize),
-    /// Completed with this result.
-    Done(io::Result<u32>),
-}
-
-impl Slot {
-    fn into_result(self) -> io::Result<u32> {
-        match self {
-            Slot::Done(res) => res,
-            Slot::Pending(_) => unreachable!("every operation completed"),
-        }
-    }
 }
 
 /// A read to end that was started.
 enum Reading {
     /// In progress. `start` is the length of the buffer before the read.
-    Running { start: usize, read: ReadToEndFuture },
+    Running {
+        start: usize,
+        read: ReadToEndFuture,
+    },
     Done(Completion),
 }
 
@@ -506,124 +485,36 @@ impl Reading {
 }
 
 impl Submit {
-    /// Pushes the entries of the operations to the io_uring, and starts the
-    /// reads to end.
+    /// Submits the entries, then starts the reads to end.
     ///
-    /// Returns the output if the operations can't be submitted.
-    fn submit(&mut self, waker: &Waker) -> Option<Vec<Completion>> {
-        if self.ops.is_empty() {
-            self.state = State::Done;
+    /// Returns the output if there is nothing to wait for: there is no
+    /// operation, or they can't be submitted.
+    fn start(&mut self, waker: &Waker) -> Option<Vec<Completion>> {
+        let State::Idle(ring) = mem::replace(&mut self.state, State::Done) else {
+            unreachable!("only an idle submission starts")
+        };
+        let Ring { entries, reads } = ring;
+        if entries.is_empty() && reads.is_empty() {
             return Some(Vec::new());
         }
 
-        let handle = match uring_handle() {
+        let handle = match batch::uring_handle() {
             Ok(handle) => handle,
-            Err(error) => {
-                // Nothing was pushed, so every operation gives back its buffer.
-                self.state = State::Done;
-                let ops = mem::take(&mut self.ops);
-                return Some(fail(ops, &[], &error, |_, _| unreachable!()));
-            }
+            // Nothing was pushed, so every operation gives back its buffer.
+            Err(error) => return Some(fail_reads(entries.fail(&error), reads, &error)),
+        };
+        let entries = match entries.submit(handle, waker) {
+            Ok(entries) => entries,
+            Err((error, done)) => return Some(fail_reads(done, reads, &error)),
         };
 
-        let Submit { ops, state } = self;
-        let len = ops
-            .iter()
-            .filter(|pending| matches!(pending, Pending::Entry { .. }))
-            .count();
-
-        // The slots are part of the state before any entry is pushed, so if
-        // this panics midway, `Drop` still keeps the pushed operations alive.
-        *state = State::Submitted {
-            handle,
-            slots: Vec::with_capacity(len),
-            reads: Vec::new(),
-        };
-        let State::Submitted {
-            handle,
-            slots,
-            reads,
-        } = state
-        else {
-            unreachable!()
-        };
-
-        if len > 0 {
-            // A link only reaches the next operation if that one is an entry
-            // too. So the last operation, and an operation before a read to
-            // end, have nothing to link to.
-            let link_of = |i: usize| match (&ops[i], ops.get(i + 1)) {
-                (Pending::Entry { link, .. }, Some(Pending::Entry { .. })) => *link,
-                _ => Flags::empty(),
-            };
-            let linked = (0..ops.len()).any(|i| !link_of(i).is_empty());
-            let entries = ops
-                .iter()
-                .enumerate()
-                .filter_map(|(i, pending)| match pending {
-                    Pending::Entry { entry, .. } => Some(entry.clone().flags(link_of(i))),
-                    Pending::ReadToEnd { .. } => None,
-                });
-            let driver = handle.inner.driver().io();
-
-            // SAFETY: every entry points into heap memory owned by its
-            // operation (see `Pending`). The operations stay in `self.ops`
-            // until their entries complete, or move into the driver with
-            // `cancel_op`.
-            let result = unsafe {
-                driver.register_ops(ExactLen { iter: entries, len }, linked, waker, |index| {
-                    slots.push(Slot::Pending(index));
-                })
-            };
-
-            if let Err(error) = result {
-                // The pushed entries may still reach the kernel, so their
-                // operations move into the driver until they complete. The
-                // other operations give back their buffers.
-                let State::Submitted { handle, slots, .. } =
-                    mem::replace(&mut self.state, State::Done)
-                else {
-                    unreachable!()
-                };
-                let driver = handle.inner.driver().io();
-                let ops = mem::take(&mut self.ops);
-                return Some(fail(ops, &slots, &error, |index, op| {
-                    driver.cancel_op(index, Some(op));
-                }));
-            }
-        }
-
-        for pending in ops.iter_mut() {
-            if let Pending::ReadToEnd { fd, buf } = pending {
-                reads.push(Reading::start(fd, mem::take(buf)));
-            }
-        }
+        let reads = reads
+            .into_iter()
+            .map(|read| (read.at, Reading::start(&read.fd, read.buf)))
+            .collect();
+        self.state = State::Running { entries, reads };
         None
     }
-}
-
-/// Completes every operation with `error`. The operations whose entry was
-/// pushed, which have a slot, move into the driver with `keep`. The others
-/// give back their buffers.
-fn fail(
-    ops: Vec<Pending>,
-    slots: &[Slot],
-    error: &io::Error,
-    mut keep: impl FnMut(usize, RingOp),
-) -> Vec<Completion> {
-    let mut slots = slots.iter();
-    ops.into_iter()
-        .map(|pending| match pending {
-            Pending::Entry { op, .. } => match slots.next() {
-                Some(&Slot::Pending(index)) => {
-                    keep(index, op);
-                    (Err(copy_error(error)), None)
-                }
-                _ => op.complete_with_error(copy_error(error)),
-            },
-            Pending::ReadToEnd { buf, .. } => (Err(copy_error(error)), Some(buf)),
-        })
-        .collect()
 }
 
 impl Future for Submit {
@@ -632,169 +523,75 @@ impl Future for Submit {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Vec<Completion>> {
         let this = self.get_mut();
 
-        if let State::Idle = this.state {
-            if let Some(output) = this.submit(cx.waker()) {
+        if let State::Idle(_) = this.state {
+            if let Some(output) = this.start(cx.waker()) {
                 return Poll::Ready(output);
             }
         }
 
-        let State::Submitted {
-            handle,
-            slots,
-            reads,
-        } = &mut this.state
-        else {
+        let State::Running { entries, reads } = &mut this.state else {
             panic!("`Submit` polled after completion");
         };
 
-        let entries_done =
-            slots.is_empty() || poll_slots(handle.inner.driver().io(), slots, cx.waker());
+        let entries_done = entries.poll(cx).is_ready();
         // Poll every read, so that each one makes progress.
         let mut reads_done = true;
-        for read in reads.iter_mut() {
+        for (_, read) in reads.iter_mut() {
             reads_done &= read.poll(cx);
         }
         if !(entries_done && reads_done) {
             return Poll::Pending;
         }
 
-        let State::Submitted { slots, reads, .. } = mem::replace(&mut this.state, State::Done)
-        else {
+        let State::Running { entries, reads } = mem::replace(&mut this.state, State::Done) else {
             unreachable!()
         };
-        let mut slots = slots.into_iter();
-        let mut reads = reads.into_iter();
-        let completions = mem::take(&mut this.ops)
+        let reads = reads
             .into_iter()
-            .map(|pending| match pending {
-                Pending::Entry { op, .. } => {
-                    let slot = slots.next().expect("one slot per entry");
-                    op.complete(slot.into_result())
-                }
-                Pending::ReadToEnd { .. } => {
-                    reads.next().expect("one read per read to end").into_completion()
-                }
-            })
-            .collect();
-        Poll::Ready(completions)
-    }
-}
-
-impl Drop for Submit {
-    fn drop(&mut self) {
-        let State::Submitted { handle, slots, .. } = &self.state else {
-            return;
-        };
-
-        // The kernel may still use the memory of the operations in flight, so
-        // the driver keeps them until they complete. The operations that
-        // completed, or were never pushed, are dropped. A read to end in
-        // progress cancels its own operation when it is dropped.
-        let driver = handle.inner.driver().io();
-        let ops = mem::take(&mut self.ops)
-            .into_iter()
-            .filter_map(|pending| match pending {
-                Pending::Entry { op, .. } => Some(op),
-                Pending::ReadToEnd { .. } => None,
-            });
-        for (op, slot) in ops.zip(slots) {
-            if let Slot::Pending(index) = *slot {
-                driver.cancel_op(index, Some(op));
-            }
-        }
+            .map(|(at, read)| (at, read.into_completion()));
+        Poll::Ready(merge(entries.complete(), reads))
     }
 }
 
 impl fmt::Debug for Submit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let state = match self.state {
-            State::Idle => "idle",
-            State::Submitted { .. } => "submitted",
-            State::Done => "done",
+        let (state, len) = match &self.state {
+            State::Idle(ring) => ("idle", ring.len()),
+            State::Running { entries, reads } => ("submitted", entries.len() + reads.len()),
+            State::Done => ("done", 0),
         };
         f.debug_struct("Submit")
-            .field("len", &self.ops.len())
+            .field("len", &len)
             .field("state", &state)
             .finish_non_exhaustive()
     }
 }
 
-/// An iterator that yields exactly `len` items, for an adapter such as
-/// `filter_map` that loses the length of its iterator.
-struct ExactLen<I> {
-    iter: I,
-    len: usize,
+/// The completions of a submission that failed with `error`: those of the
+/// entries, and the reads to end, which never started, with their buffers.
+fn fail_reads(entries: Vec<Completion>, reads: Vec<ReadToEnd>, error: &io::Error) -> Vec<Completion> {
+    let reads = reads
+        .into_iter()
+        .map(|read| (read.at, (Err(batch::copy_error(error)), Some(read.buf))));
+    merge(entries, reads)
 }
 
-impl<I: Iterator> Iterator for ExactLen<I> {
-    type Item = I::Item;
-
-    fn next(&mut self) -> Option<I::Item> {
-        let item = self.iter.next()?;
-        self.len -= 1;
-        Some(item)
+/// Puts the completion of each read to end at its position among the
+/// completions of the entries, so they are in the order they were added.
+fn merge(
+    entries: Vec<Completion>,
+    reads: impl ExactSizeIterator<Item = (usize, Completion)>,
+) -> Vec<Completion> {
+    if reads.len() == 0 {
+        return entries;
     }
 
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        (self.len, Some(self.len))
+    let mut all = Vec::with_capacity(entries.len() + reads.len());
+    let mut entries = entries.into_iter();
+    for (at, read) in reads {
+        all.extend(entries.by_ref().take(at - all.len()));
+        all.push(read);
     }
-}
-
-impl<I: Iterator> ExactSizeIterator for ExactLen<I> {}
-
-/// Returns the handle of the current runtime, if it has io_uring set up.
-fn uring_handle() -> io::Result<Handle> {
-    let handle = Handle::try_current().map_err(io::Error::other)?;
-    let ready = handle
-        .inner
-        .driver()
-        .io
-        .as_ref()
-        .is_some_and(|io| io.uring_probe.is_some());
-
-    if !ready {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "io_uring is not available on this runtime",
-        ));
-    }
-
-    Ok(handle)
-}
-
-/// Takes the results of the operations that completed, and makes `waker` the
-/// waker of the others. Returns `true` once every operation completed.
-fn poll_slots(driver: &driver::Handle, slots: &mut [Slot], waker: &Waker) -> bool {
-    let mut replaced = Vec::new();
-    let mut done = true;
-    let mut ctx = driver.get_uring().lock();
-
-    for slot in slots.iter_mut() {
-        let Slot::Pending(index) = *slot else {
-            continue;
-        };
-
-        match ctx.poll_op(index, waker) {
-            PollOp::Ready(cqe) => *slot = Slot::Done(CqeResult::from(cqe).result),
-            PollOp::Pending(prev) => {
-                done = false;
-                replaced.extend(prev);
-            }
-        }
-    }
-
-    // Drop the replaced wakers after the lock is released, as their
-    // destructors may lock the driver again.
-    drop(ctx);
-    drop(replaced);
-
-    done
-}
-
-/// Copies `error`, so each operation of a failed submission gets its own.
-fn copy_error(error: &io::Error) -> io::Error {
-    match error.raw_os_error() {
-        Some(code) => io::Error::from_raw_os_error(code),
-        None => io::Error::new(error.kind(), error.to_string()),
-    }
+    all.extend(entries);
+    all
 }

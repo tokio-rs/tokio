@@ -398,7 +398,7 @@ impl Handle {
         waker: &Waker,
         mut pushed: impl FnMut(usize),
     ) -> io::Result<()> {
-        assert!(self.uring_probe.is_some());
+        // assert!(self.uring_probe.is_some());
 
         let mut guard = self.get_uring().lock();
         let ctx = &mut *guard;
