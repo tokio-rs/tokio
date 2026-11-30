@@ -4,7 +4,6 @@ use crate::io::{AsyncBufRead, AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 use pin_project_lite::pin_project;
 use std::fmt;
 use std::io::{self, IoSlice, SeekFrom, Write};
-use std::mem;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 
@@ -235,8 +234,7 @@ impl<W: AsyncWrite + AsyncSeek> AsyncSeek for BufWriter<W> {
     }
 
     fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
-        let state = mem::replace(self.as_mut().project().seek_state, SeekState::Init);
-        let pos = match state {
+        let pos = match self.seek_state {
             SeekState::Init => {
                 return self.project().inner.poll_complete(cx);
             }
@@ -245,26 +243,41 @@ impl<W: AsyncWrite + AsyncSeek> AsyncSeek for BufWriter<W> {
         };
 
         // Flush the internal buffer before seeking.
-        if self.as_mut().flush_buf(cx)?.is_pending() {
-            *self.project().seek_state = state;
-            return Poll::Pending;
+        match self.as_mut().flush_buf(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => {
+                *self.project().seek_state = SeekState::Init;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Pending => return Poll::Pending,
         }
 
         let mut me = self.project();
         if let Some(pos) = pos {
             // Ensure previous seeks have finished before starting a new one
-            if me.inner.as_mut().poll_complete(cx)?.is_pending() {
-                *me.seek_state = state;
-                return Poll::Pending;
+            match me.inner.as_mut().poll_complete(cx) {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(e)) => {
+                    *me.seek_state = SeekState::Init;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => return Poll::Pending,
             }
-            me.inner.as_mut().start_seek(pos)?;
+            if let Err(e) = me.inner.as_mut().start_seek(pos) {
+                *me.seek_state = SeekState::Init;
+                return Poll::Ready(Err(e));
+            }
         }
-
-        let res = me.inner.poll_complete(cx);
-        if res.is_pending() {
-            *me.seek_state = SeekState::Pending;
+        match me.inner.poll_complete(cx) {
+            Poll::Ready(res) => {
+                *me.seek_state = SeekState::Init;
+                Poll::Ready(res)
+            }
+            Poll::Pending => {
+                *me.seek_state = SeekState::Pending;
+                Poll::Pending
+            }
         }
-        res
     }
 }
 
