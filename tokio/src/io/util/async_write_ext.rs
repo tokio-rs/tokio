@@ -1123,7 +1123,7 @@ cfg_io_util! {
             /// ```
             fn write_u128_le(&mut self, n: u128) -> WriteU128Le;
 
-            /// Writes an signed 128-bit integer in little-endian order to the
+            /// Writes a signed 128-bit integer in little-endian order to the
             /// underlying writer.
             ///
             /// Equivalent to:

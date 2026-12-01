@@ -17,7 +17,7 @@ use tokio::io::{
 ///
 /// ### Why It Matters:
 ///
-/// `SyncIoBridge` allows you to use asynchronous I/O operations in an synchronous
+/// `SyncIoBridge` allows you to use asynchronous I/O operations in a synchronous
 /// context by blocking the current thread. However, this can be inefficient because:
 /// - **Inefficient Resource Usage**: `SyncIoBridge` takes up an entire OS thread,
 ///   which is inefficient compared to asynchronous code that can multiplex many

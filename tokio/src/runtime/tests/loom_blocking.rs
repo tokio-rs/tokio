@@ -150,7 +150,7 @@ fn spawn_blocking_then_shutdown() {
         let jh0 = rt_hdl.spawn_blocking(|| {});
         loom::future::block_on(jh0).unwrap();
 
-        // Now, there is a idle blocking threads park on the condvar,
+        // Now, there is an idle blocking threads park on the condvar,
         // so the following `spawn_blocking` will decrease the `num_idle_threads`
         // and then notify one of the idle threads to run the task.
 

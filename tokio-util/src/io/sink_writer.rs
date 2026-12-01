@@ -38,7 +38,7 @@ pin_project! {
     ///
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), Error> {
-    /// // We use an mpsc channel as an example of a `Sink<Bytes>`.
+    /// // We use a mpsc channel as an example of a `Sink<Bytes>`.
     /// let (tx, mut rx) = tokio::sync::mpsc::channel::<Bytes>(1);
     /// let sink = PollSender::new(tx).sink_map_err(|_| Error::from(ErrorKind::BrokenPipe));
     ///

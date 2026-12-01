@@ -97,7 +97,7 @@
 //! from a single producer to a single consumer. There is no dedicated spsc
 //! channel.
 //!
-//! **Example:** using an mpsc to incrementally stream the results of a series
+//! **Example:** using a mpsc to incrementally stream the results of a series
 //! of computations.
 //!
 //! ```
