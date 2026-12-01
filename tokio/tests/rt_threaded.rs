@@ -908,6 +908,7 @@ fn different_runtime_names() {
 }
 
 #[test]
+#[cfg(target_has_atomic = "64")]
 #[cfg_attr(miri, ignore)]
 fn parked_worker_checks_injected_queue_after_failed_search() {
     use std::sync::{Condvar, Mutex};
