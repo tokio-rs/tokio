@@ -280,11 +280,28 @@ impl Handle {
     /// If io_uring isn't supported, this function returns an `ENOSYS` error, so the caller can
     /// perform custom handling, such as falling back to an alternative mechanism.
     ///
+    /// `on_pushed` runs right after the SQE is pushed and before any waker
+    /// that runs after the push. Dispatching a full completion queue, or a
+    /// submit that returns `EBUSY`, can invoke another operation's waker
+    /// after that push, and that waker is allowed to panic. The caller must
+    /// record `index` from `on_pushed` first: if it only records the index
+    /// after this function returns, a panic drops the op as if it had never
+    /// been queued and frees buffers the kernel may still use. Flushing the
+    /// submission queue before the push can already run wakers.
+    ///
+    /// `on_pushed` runs while the ring lock is held. It must not re-enter the
+    /// driver or panic.
+    ///
     /// # Safety
     ///
     /// Callers must ensure that parameters of the entry (such as buffer) are valid and will
     /// be valid for the entire duration of the operation, otherwise it may cause memory problems.
-    pub(crate) unsafe fn register_op(&self, entry: Entry, waker: Waker) -> RegisterResult {
+    pub(crate) unsafe fn register_op(
+        &self,
+        entry: Entry,
+        waker: Waker,
+        on_pushed: impl FnOnce(usize),
+    ) -> RegisterResult {
         assert!(self.uring_probe.initialized());
 
         // Uring is initialized.
@@ -311,6 +328,10 @@ impl Handle {
                 return RegisterResult::NotPushed(e);
             }
         }
+
+        // The SQE is pushed. Record that before any waker that runs after the
+        // push: a waker invoked below can panic and unwind out of this function.
+        on_pushed(index);
 
         // Ensure that the completion queue is not full before submitting the entry.
         while ctx.ring_mut().completion().is_full() {
