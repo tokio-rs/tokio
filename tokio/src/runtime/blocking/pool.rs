@@ -772,6 +772,13 @@ fn is_temporary_os_thread_error(error: &io::Error) -> bool {
         return true;
     }
 
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(1455) {
+        // Windows reports a thread it cannot commit memory for, at the commit
+        // limit, as ERROR_COMMITMENT_LIMIT.
+        return true;
+    }
+
     false
 }
 
