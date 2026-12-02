@@ -7,6 +7,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV
 /// # DNS
 ///
 /// Implementations of `ToSocketAddrs` for string types require a DNS lookup.
+/// The lookup runs on Tokio's blocking thread pool and cannot be cancelled
+/// once it has been started. See [`lookup_host()`](super::lookup_host()#cancellation)
+/// for details.
 ///
 /// # Calling
 ///
