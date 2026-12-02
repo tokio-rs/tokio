@@ -1114,6 +1114,9 @@ impl<T> Sender<T> {
     /// # }
     /// ```
     pub async fn reserve(&self) -> Result<Permit<'_, T>, SendError<()>> {
+        crate::trace::async_trace_leaf().await;
+
+        // `max_capacity` is non-zero
         self.reserve_inner(1).await?;
         Ok(Permit { chan: &self.chan })
     }
@@ -1175,6 +1178,11 @@ impl<T> Sender<T> {
     /// # }
     /// ```
     pub async fn reserve_many(&self, n: usize) -> Result<PermitIterator<'_, T>, SendError<()>> {
+        crate::trace::async_trace_leaf().await;
+
+        if n > self.max_capacity() {
+            return Err(SendError(()));
+        }
         self.reserve_inner(n).await?;
         Ok(PermitIterator {
             chan: &self.chan,
@@ -1263,18 +1271,18 @@ impl<T> Sender<T> {
     /// [`send`]: OwnedPermit::send
     /// [`Arc::clone`]: std::sync::Arc::clone
     pub async fn reserve_owned(self) -> Result<OwnedPermit<T>, SendError<()>> {
+        crate::trace::async_trace_leaf().await;
+
+        // `max_capacity` is non-zero
         self.reserve_inner(1).await?;
         Ok(OwnedPermit {
             chan: Some(self.chan),
         })
     }
 
+    /// The caller must ensure that `n <= self.max_capacity()`
     async fn reserve_inner(&self, n: usize) -> Result<(), SendError<()>> {
-        crate::trace::async_trace_leaf().await;
-
-        if n > self.max_capacity() {
-            return Err(SendError(()));
-        }
+        debug_assert!(n <= self.max_capacity());
 
         // If the reservation fails or is cancelled while it holds some but not
         // all of the permits it asked for, the inner `Acquire` returns those
