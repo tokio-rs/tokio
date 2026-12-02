@@ -907,6 +907,173 @@ fn different_runtime_names() {
     assert_ne!(rt1.handle().name().unwrap(), rt2.handle().name().unwrap());
 }
 
+#[test]
+#[cfg(target_has_atomic = "64")]
+#[cfg_attr(miri, ignore)]
+fn parked_worker_checks_injected_queue_after_failed_search() {
+    use std::sync::{Condvar, Mutex};
+    use std::thread::{self, ThreadId};
+    use std::time::{Duration, Instant};
+
+    #[derive(Default)]
+    struct State {
+        armed: bool,
+        first_woken: Option<ThreadId>,
+        first_held: bool,
+        second_held: bool,
+        release_first: bool,
+        release_second: bool,
+        first_done: bool,
+        second_done: bool,
+    }
+
+    #[derive(Default)]
+    struct Control {
+        state: Mutex<State>,
+        changed: Condvar,
+    }
+
+    impl Control {
+        fn wait_for(&self, ready: impl Fn(&State) -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut state = self.state.lock().unwrap();
+            while !ready(&state) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "timed out waiting for worker state transition"
+                );
+                state = self.changed.wait_timeout(state, remaining).unwrap().0;
+            }
+        }
+
+        fn set(&self, update: impl FnOnce(&mut State)) {
+            update(&mut self.state.lock().unwrap());
+            self.changed.notify_all();
+        }
+
+        fn before_park(&self) {
+            let current = thread::current().id();
+            let mut state = self.state.lock().unwrap();
+
+            if state.armed && state.first_woken == Some(current) && !state.first_done {
+                state.first_held = true;
+                self.changed.notify_all();
+
+                while !state.release_first {
+                    state = self.changed.wait(state).unwrap();
+                }
+
+                state.first_done = true;
+            }
+        }
+
+        fn after_unpark(&self) {
+            let current = thread::current().id();
+            let mut state = self.state.lock().unwrap();
+
+            if state.armed {
+                match state.first_woken {
+                    None => state.first_woken = Some(current),
+                    Some(first) if first != current && !state.second_done => {
+                        state.second_held = true;
+                        self.changed.notify_all();
+
+                        while !state.release_second {
+                            state = self.changed.wait(state).unwrap();
+                        }
+
+                        state.second_done = true;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    let control = Arc::new(Control::default());
+    let runtime = runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .on_thread_park({
+            let control = control.clone();
+            move || control.before_park()
+        })
+        .on_thread_unpark({
+            let control = control.clone();
+            move || control.after_unpark()
+        })
+        .build()
+        .unwrap();
+
+    let metrics = runtime.metrics();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (0..metrics.num_workers()).any(|worker| metrics.worker_park_unpark_count(worker) % 2 == 0)
+    {
+        assert!(Instant::now() < deadline, "workers did not park");
+        thread::sleep(Duration::from_millis(1));
+    }
+    control.set(|state| state.armed = true);
+
+    // Wake the first worker. It consumes the empty task and wakes the second
+    // worker, which is then held after it counts itself as searching.
+    runtime.spawn(async {});
+    control.wait_for(|state| state.first_held && state.second_held);
+
+    // Let the released worker take a task that never yields. The first worker
+    // is still held before parking.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let blocking_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    runtime.spawn({
+        let stop = stop.clone();
+        let blocking_started = blocking_started.clone();
+        async move {
+            blocking_started.store(true, Ordering::SeqCst);
+            while !stop.load(Ordering::SeqCst) {
+                std::hint::spin_loop();
+            }
+        }
+    });
+    control.set(|state| state.release_second = true);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !blocking_started.load(Ordering::SeqCst) {
+        assert!(
+            Instant::now() < deadline,
+            "the blocking task did not start on the second worker"
+        );
+        thread::yield_now();
+    }
+
+    // No worker is searching and both still count as unparked, so these tasks
+    // are injected without waking either worker.
+    let short_tasks_ran = Arc::new(AtomicUsize::new(0));
+    for _ in 0..2 {
+        runtime.spawn({
+            let short_tasks_ran = short_tasks_ran.clone();
+            async move {
+                short_tasks_ran.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+    }
+
+    // The held worker was not searching, so its park transition must still do
+    // the final queue check and wake itself to run the injected tasks.
+    control.set(|state| state.release_first = true);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while short_tasks_ran.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let stranded = short_tasks_ran.load(Ordering::SeqCst) < 2;
+
+    stop.store(true, Ordering::SeqCst);
+    runtime.shutdown_timeout(Duration::from_secs(2));
+
+    assert!(
+        !stranded,
+        "injected tasks were stranded while one worker was parked"
+    );
+}
+
 fn rt() -> runtime::Runtime {
     runtime::Runtime::new().unwrap()
 }

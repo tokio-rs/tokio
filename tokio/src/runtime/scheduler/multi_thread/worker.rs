@@ -1221,10 +1221,17 @@ impl Core {
             return false;
         }
 
-        // When the final worker transitions **out** of searching to parked, it
-        // must check all the queues one last time in case work materialized
-        // between the last work scan and transitioning out of searching.
-        let is_last_searcher = worker.handle.shared.idle.transition_worker_to_parked(
+        // Every worker must check the queues one last time. A worker that was
+        // refused permission to search still counts as unparked until the
+        // transition below, so a task injected after its last scan can see all
+        // workers as awake and wake none of them.
+        //
+        // The transition and the injector's `notify_should_wakeup` are both
+        // SeqCst RMW operations on `Idle::state`. If the injector runs first,
+        // the transition is ordered after its queue push, so the check below
+        // sees the task. If the transition runs first, the injector sees this
+        // worker as parked and wakes either it or another sleeper.
+        worker.handle.shared.idle.transition_worker_to_parked(
             &worker.handle.shared,
             worker.index,
             self.is_searching,
@@ -1234,9 +1241,7 @@ impl Core {
         // only.
         self.is_searching = false;
 
-        if is_last_searcher {
-            worker.handle.notify_if_work_pending();
-        }
+        worker.handle.notify_if_work_pending();
 
         true
     }
