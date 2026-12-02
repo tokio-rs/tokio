@@ -482,3 +482,75 @@ fn zero_capacity_panics() {
 fn zero_capacity_buf_stream_panics() {
     tokio::io::BufStream::with_capacity(0, 8, Cursor::new(Vec::new()));
 }
+
+/// The backing buffer of `BufReader` is not zeroed, so no uninitialized byte
+/// may ever be surfaced. This drives short and full fills and checks that the
+/// data seen through `read_buf`, `read` and `fill_buf` is exactly the input.
+#[tokio::test]
+async fn no_uninit_bytes_are_exposed() {
+    /// Fills at most `chunk` bytes per call to force short and full fills.
+    struct ChunkedReader<'a> {
+        inner: Cursor<&'a [u8]>,
+        chunk: usize,
+    }
+
+    impl AsyncRead for ChunkedReader<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let chunk = self.chunk.min(buf.remaining());
+            let mut limited = buf.take(chunk);
+            let r = Pin::new(&mut self.inner).poll_read(cx, &mut limited);
+            let n = limited.filled().len();
+            buf.advance(n);
+            r
+        }
+    }
+
+    let data: Vec<u8> = (0..=255u8).cycle().take(4096).map(|b| b ^ 0x5A).collect();
+
+    for &capacity in &[1usize, 3, 8, 64, 1024] {
+        for &chunk in &[1usize, 2, 7, 512, 4096] {
+            // `read_buf` / `read` path, with a caller buffer larger than the
+            // internal buffer (bypass path) and smaller than it.
+            for &out_len in &[1usize, 16, 8192] {
+                let inner = ChunkedReader {
+                    inner: Cursor::new(&data[..]),
+                    chunk,
+                };
+                let mut reader = BufReader::with_capacity(capacity, inner);
+                let mut out = Vec::new();
+                let mut scratch = [0u8; 8192];
+                loop {
+                    let n = reader.read(&mut scratch[..out_len]).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    out.extend_from_slice(&scratch[..n]);
+                }
+                assert_eq!(out, data, "cap={capacity} chunk={chunk} out={out_len}");
+            }
+
+            // `fill_buf` / `consume` path: every byte reported as filled must
+            // match the input, and nothing beyond `filled` is observed.
+            let inner = ChunkedReader {
+                inner: Cursor::new(&data[..]),
+                chunk,
+            };
+            let mut reader = BufReader::with_capacity(capacity, inner);
+            let mut out = Vec::new();
+            loop {
+                let filled = reader.fill_buf().await.unwrap();
+                if filled.is_empty() {
+                    break;
+                }
+                out.extend_from_slice(filled);
+                let n = filled.len();
+                reader.consume(n);
+            }
+            assert_eq!(out, data, "cap={capacity} chunk={chunk} fill_buf");
+        }
+    }
+}

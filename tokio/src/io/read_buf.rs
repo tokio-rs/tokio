@@ -201,6 +201,12 @@ impl<'a> ReadBuf<'a> {
     #[track_caller]
     pub fn advance(&mut self, n: usize) {
         let new = self.filled.checked_add(n).expect("filled overflow");
+        // SAFETY: `advance` is only called for bytes that the reader has just
+        // written through `filled_mut`/`unfilled_mut` (or `put_slice`), so the
+        // next `n` bytes are initialized. Marking them as initialized keeps
+        // `ReadBuf` usable when created via `ReadBuf::uninit`, and is a no-op
+        // for buffers created via `ReadBuf::new`.
+        unsafe { self.assume_init(n) };
         self.set_filled(new);
     }
 

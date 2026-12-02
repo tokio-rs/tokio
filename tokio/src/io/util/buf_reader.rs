@@ -3,6 +3,7 @@ use crate::io::{AsyncBufRead, AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 
 use pin_project_lite::pin_project;
 use std::io::{self, IoSlice, SeekFrom};
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::task::{ready, Context, Poll};
 use std::{cmp, fmt, mem};
@@ -27,7 +28,11 @@ pin_project! {
     pub struct BufReader<R> {
         #[pin]
         pub(super) inner: R,
-        pub(super) buf: Box<[u8]>,
+        // Invariant: the first `cap` bytes are initialized, and only those are
+        // ever exposed as `u8` (through `buffer`, `poll_fill_buf` and
+        // `poll_read`). The remaining bytes are only ever handed to a
+        // `ReadBuf::uninit`, which never reads them.
+        pub(super) buf: Box<[MaybeUninit<u8>]>,
         pub(super) pos: usize,
         pub(super) cap: usize,
         pub(super) seek_state: SeekState,
@@ -49,10 +54,12 @@ impl<R: AsyncRead> BufReader<R> {
     #[track_caller]
     pub fn with_capacity(capacity: usize, inner: R) -> Self {
         assert!(capacity > 0, "capacity must be greater than zero");
-        let buffer = vec![0; capacity];
+        // No zeroing: `cap` is 0 below, so no byte of `buf` is exposed until
+        // the underlying reader has filled it in `poll_fill_buf`.
+        let buffer = Box::new_uninit_slice(capacity);
         Self {
             inner,
-            buf: buffer.into_boxed_slice(),
+            buf: buffer,
             pos: 0,
             cap: 0,
             seek_state: SeekState::Init,
@@ -91,7 +98,9 @@ impl<R: AsyncRead> BufReader<R> {
     ///
     /// Unlike `fill_buf`, this will not attempt to fill the buffer if it is empty.
     pub fn buffer(&self) -> &[u8] {
-        &self.buf[self.pos..self.cap]
+        // SAFETY: `pos..cap` is always within the initialized prefix, see the
+        // invariant on the `buf` field.
+        unsafe { slice_assume_init(&self.buf[self.pos..self.cap]) }
     }
 
     /// Invalidates all data in the internal buffer.
@@ -135,18 +144,41 @@ impl<R: AsyncRead> AsyncBufRead for BufReader<R> {
         // to tell the compiler that the pos..cap slice is always valid.
         if *me.pos >= *me.cap {
             debug_assert!(*me.pos == *me.cap);
-            let mut buf = ReadBuf::new(me.buf);
+            // Use `ReadBuf::uninit` so that the underlying reader is not
+            // forced to assume the buffer is initialized. This is sound
+            // because `cap` stays 0 until `poll_read` returns, so no
+            // uninitialized byte is observed before that point.
+            let mut buf = ReadBuf::uninit(me.buf);
             ready!(me.inner.poll_read(cx, &mut buf))?;
-            *me.cap = buf.filled().len();
+            let filled = buf.filled().len();
+            // SAFETY: `filled` bytes were written by the underlying reader,
+            // and `filled <= me.buf.len()`. Bytes beyond `filled` remain
+            // uninitialized, but they always stay `>= cap` until a later
+            // `poll_read` initializes them.
+            unsafe { buf.assume_init(filled) };
+            *me.cap = filled;
             *me.pos = 0;
         }
-        Poll::Ready(Ok(&me.buf[*me.pos..*me.cap]))
+        // SAFETY: `pos..cap` is within the initialized prefix.
+        Poll::Ready(Ok(unsafe { slice_assume_init(&me.buf[*me.pos..*me.cap]) }))
     }
 
     fn consume(self: Pin<&mut Self>, amt: usize) {
         let me = self.project();
         *me.pos = cmp::min(*me.pos + amt, *me.cap);
     }
+}
+
+/// Views the contents of `slice` as `u8`s.
+///
+/// # Safety
+///
+/// Every element of `slice` must be initialized.
+#[inline]
+unsafe fn slice_assume_init(slice: &[MaybeUninit<u8>]) -> &[u8] {
+    // SAFETY: `MaybeUninit<u8>` has the same memory layout as `u8`, and the
+    // caller guarantees that all elements are initialized.
+    unsafe { &*(slice as *const [MaybeUninit<u8>] as *const [u8]) }
 }
 
 #[derive(Debug, Clone, Copy)]
