@@ -381,29 +381,38 @@ async fn paused_time_spawn_unix_datagram_and_sleep() {
     assert_eq!(time.elapsed(), Duration::from_millis(100));
 }
 
-#[cfg(not(any(target_os = "wasi", target_os = "emscripten")))]
-#[tokio::test(start_paused = true)]
-async fn advance_wakes_parked_driver() {
-    let start = Instant::now();
-    let duration = Duration::from_secs(60);
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
+/// `pause()` from a thread outside the runtime must wake a driver parked on
+/// a real-time deadline, so it can auto-advance to the timer instead.
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn pause_wakes_parked_driver() {
     let handle = tokio::runtime::Handle::current();
+    let (registered_tx, registered_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
 
-    // The blocking task inhibits auto-advance, so the driver parks in
-    // real time. It stays alive until the timer fires, so its release
-    // cannot be what wakes the driver. Without the wake, the driver would
-    // sleep out the timeout in real time and the timer would still fire at
-    // the right virtual time, so the worker bounds the wait in real time.
-    let worker = tokio::task::spawn_blocking(move || {
-        std::thread::sleep(Duration::from_millis(20));
-        handle.block_on(time::advance(duration));
+    // A plain thread rather than `spawn_blocking`, because a blocking task
+    // would inhibit the auto-advance this test waits for.
+    let pauser = std::thread::spawn(move || {
+        registered_rx.recv().unwrap();
+        let _guard = handle.enter();
+        time::pause();
         done_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("advance did not wake the parked driver");
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("pause did not wake the parked driver");
     });
 
-    time::sleep(duration).await;
-    assert_eq!(start.elapsed(), duration);
+    let sleep = time::sleep(Duration::from_secs(10));
+    tokio::pin!(sleep);
+    std::future::poll_fn(|cx| {
+        assert!(sleep.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    registered_tx.send(()).unwrap();
+
+    sleep.await;
     let _ = done_tx.send(());
-    worker.await.unwrap();
+    if let Err(panic) = pauser.join() {
+        std::panic::resume_unwind(panic);
+    }
 }
