@@ -346,21 +346,7 @@ where
                 // Notify the waker. Reading the waker field is safe per rule 4
                 // in task/mod.rs, since the JOIN_WAKER bit is set and the call
                 // to transition_to_complete() above set the COMPLETE bit.
-                self.trailer().wake_join();
-
-                // Inform the `JoinHandle` that we are done waking the waker by
-                // unsetting the `JOIN_WAKER` bit. If the `JoinHandle` has
-                // already been dropped and `JOIN_INTEREST` is unset, then we must
-                // drop the waker ourselves.
-                if !self
-                    .state()
-                    .unset_waker_after_complete()
-                    .is_join_interested()
-                {
-                    // SAFETY: We have COMPLETE=1 and JOIN_INTEREST=0, so
-                    // we have exclusive access to the waker.
-                    unsafe { self.trailer().set_waker(None) };
-                }
+                unsafe { wake_join(self.header(), self.trailer()) };
             }
         });
 
@@ -491,6 +477,39 @@ fn set_join_waker(
     drop(old);
 
     res
+}
+
+/// Wakes the `JoinHandle` waker after task completion, then unsets `JOIN_WAKER`
+/// (and drops the waker if the `JoinHandle` has already been dropped).
+///
+/// # Safety
+///
+/// The `COMPLETE` and `JOIN_WAKER` bits must both be set.
+unsafe fn wake_join(header: &Header, trailer: &Trailer) {
+    // Inform the `JoinHandle` that we are done waking the waker by
+    // unsetting the `JOIN_WAKER` bit. If the `JoinHandle` has already
+    // been dropped and `JOIN_INTEREST` is unset, then we must drop the
+    // waker ourselves.
+    //
+    // Use a drop guard so this runs even if `wake_join` panics.
+    struct UnsetWaker<'a>(&'a Header, &'a Trailer);
+    impl Drop for UnsetWaker<'_> {
+        fn drop(&mut self) {
+            if !self
+                .0
+                .state
+                .unset_waker_after_complete()
+                .is_join_interested()
+            {
+                // SAFETY: We have COMPLETE=1 and JOIN_INTEREST=0, so
+                // we have exclusive access to the waker.
+                unsafe { self.1.set_waker(None) };
+            }
+        }
+    }
+
+    let _unset_waker = UnsetWaker(header, trailer);
+    trailer.wake_join();
 }
 
 enum PollFuture {
