@@ -40,6 +40,30 @@ fn rt(start_paused: bool) -> crate::runtime::Runtime {
         .unwrap()
 }
 
+/// `advance()` from another thread must wake a driver parked while auto-advance
+/// is inhibited. Loom never expires a park timeout, so a missing wake shows up
+/// as a deadlock.
+#[test]
+#[cfg(feature = "test-util")]
+fn advance_wakes_parked_driver() {
+    use std::time::Duration;
+
+    model(|| {
+        let rt = rt(true);
+        let clock = rt.handle().inner.driver().clock();
+        clock.inhibit_auto_advance();
+        // An absolute deadline, so the sleep still completes if the advance
+        // lands before it is registered.
+        let deadline = clock.now() + Duration::from_millis(10);
+        let handle = rt.handle().clone();
+        let advancer = thread::spawn(move || {
+            handle.block_on(crate::time::advance(Duration::from_millis(10)));
+        });
+        rt.block_on(async move { crate::time::sleep_until(deadline).await });
+        advancer.join().unwrap();
+    });
+}
+
 #[test]
 fn single_timer() {
     model(|| {

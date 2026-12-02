@@ -61,6 +61,18 @@ cfg_test_util! {
         }
     }
 
+    /// Applies a manual change to the current runtime's clock, then wakes the
+    /// runtime so a driver parked on a timeout from the old clock re-parks.
+    #[track_caller]
+    fn change_clock(f: impl FnOnce(&Clock) -> Result<(), &'static str>) {
+        with_clock(|maybe_clock| match maybe_clock {
+            Some(clock) => f(clock),
+            None => Err("time cannot be frozen from outside the Tokio runtime"),
+        });
+
+        crate::runtime::Handle::current().inner.unpark_timer();
+    }
+
     /// A handle to a source of time.
     #[derive(Debug)]
     pub(crate) struct Clock {
@@ -166,12 +178,7 @@ cfg_test_util! {
     /// [`spawn_blocking`]: crate::task::spawn_blocking
     #[track_caller]
     pub fn pause() {
-        with_clock(|maybe_clock| {
-            match maybe_clock {
-                Some(clock) => clock.pause(),
-                None => Err("time cannot be frozen from outside the Tokio runtime"),
-            }
-        });
+        change_clock(Clock::pause);
     }
 
     /// Resumes time.
@@ -185,12 +192,7 @@ cfg_test_util! {
     /// runtime.
     #[track_caller]
     pub fn resume() {
-        with_clock(|maybe_clock| {
-            let clock = match maybe_clock {
-                Some(clock) => clock,
-                None => return Err("time cannot be frozen from outside the Tokio runtime"),
-            };
-
+        change_clock(|clock| {
             let mut inner = clock.inner.lock();
 
             if inner.unfrozen.is_some() {
@@ -275,14 +277,7 @@ cfg_test_util! {
     ///
     /// [`sleep`]: fn@crate::time::sleep
     pub async fn advance(duration: Duration) {
-        with_clock(|maybe_clock| {
-            let clock = match maybe_clock {
-                Some(clock) => clock,
-                None => return Err("time cannot be frozen from outside the Tokio runtime"),
-            };
-
-            clock.advance(duration)
-        });
+        change_clock(|clock| clock.advance(duration));
 
         crate::task::yield_now().await;
     }
