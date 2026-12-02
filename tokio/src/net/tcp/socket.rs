@@ -715,6 +715,58 @@ impl TcpSocket {
         self.set_tos_v4(tos)
     }
 
+    /// Gets the value of the `IP_FREEBIND` option on this socket.
+    ///
+    /// See [`set_freebind_v4`] for more information.
+    ///
+    /// [`set_freebind_v4`]: Self::set_freebind_v4
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    #[cfg_attr(
+        docsrs,
+        doc(cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))
+    )]
+    pub fn freebind_v4(&self) -> io::Result<bool> {
+        self.inner.freebind_v4()
+    }
+
+    /// Sets the value of the `IP_FREEBIND` option on this socket.
+    ///
+    /// If enabled, this boolean option allows binding to an IP address that is
+    /// non-local or does not (yet) exist. This permits listening on a socket
+    /// without requiring the underlying network interface or the specified
+    /// dynamic IP address to be up at the time that the application is trying
+    /// to bind to it.
+    #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
+    #[cfg_attr(
+        docsrs,
+        doc(cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux")))
+    )]
+    pub fn set_freebind_v4(&self, freebind: bool) -> io::Result<()> {
+        self.inner.set_freebind_v4(freebind)
+    }
+
+    /// Gets the value of the `IPV6_FREEBIND` option on this socket.
+    ///
+    /// See [`set_freebind_v6`] for more information.
+    ///
+    /// [`set_freebind_v6`]: Self::set_freebind_v6
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg_attr(docsrs, doc(cfg(any(target_os = "android", target_os = "linux"))))]
+    pub fn freebind_v6(&self) -> io::Result<bool> {
+        self.inner.freebind_v6()
+    }
+
+    /// Sets the value of the `IPV6_FREEBIND` option on this socket.
+    ///
+    /// This is the IPv6 counterpart of [`set_freebind_v4`].
+    ///
+    /// [`set_freebind_v4`]: Self::set_freebind_v4
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg_attr(docsrs, doc(cfg(any(target_os = "android", target_os = "linux"))))]
+    pub fn set_freebind_v6(&self, freebind: bool) -> io::Result<()> {
+        self.inner.set_freebind_v6(freebind)
+    }
+
     /// Gets the value for the `SO_BINDTODEVICE` option on this socket
     ///
     /// This value gets the socket binded device's interface name.
