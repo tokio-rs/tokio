@@ -76,12 +76,16 @@ impl RawTask {
                 //
                 // The old ref-count is retained for now to ensure that the task
                 // is not dropped during the call to `schedule` if the call
-                // drops the task it was given.
+                // drops the task it was given. Use a drop guard so our
+                // ref-count is still released if `schedule` panics.
+                struct DropRef(RawTask);
+                impl Drop for DropRef {
+                    fn drop(&mut self) {
+                        self.0.drop_reference();
+                    }
+                }
+                let _drop_ref = DropRef(*self);
                 self.schedule();
-
-                // Now that we have completed the call to schedule, we can
-                // release our ref-count.
-                self.drop_reference();
             }
             TransitionToNotifiedByVal::Dealloc => {
                 self.dealloc();
