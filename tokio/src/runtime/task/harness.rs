@@ -285,6 +285,10 @@ where
     }
 
     pub(super) fn drop_join_handle_slow(self) {
+        // Drop the `JoinHandle` reference at the end of this function, even if
+        // dropping the waker panics.
+        let _task = self.get_new_task();
+
         // Try to unset `JOIN_INTEREST` and `JOIN_WAKER`. This must be done as a first step in
         // case the task concurrently completed.
         let transition = self.state().transition_to_join_handle_dropped();
@@ -320,9 +324,6 @@ where
             //    The runtime will not access the waker when this flag is unset.
             unsafe { self.trailer().set_waker(None) };
         }
-
-        // Drop the `JoinHandle` reference, possibly deallocating the task
-        self.drop_reference();
     }
 
     // ====== internal ======
