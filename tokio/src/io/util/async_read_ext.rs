@@ -637,7 +637,7 @@ cfg_io_util! {
             /// ```
             fn read_u64(&mut self) -> ReadU64;
 
-            /// Reads an signed 64-bit integer in big-endian order from the
+            /// Reads a signed 64-bit integer in big-endian order from the
             /// underlying reader.
             ///
             /// Equivalent to:
@@ -726,7 +726,7 @@ cfg_io_util! {
             /// ```
             fn read_u128(&mut self) -> ReadU128;
 
-            /// Reads an signed 128-bit integer in big-endian order from the
+            /// Reads a signed 128-bit integer in big-endian order from the
             /// underlying reader.
             ///
             /// Equivalent to:
@@ -1080,7 +1080,7 @@ cfg_io_util! {
             /// ```
             fn read_u64_le(&mut self) -> ReadU64Le;
 
-            /// Reads an signed 64-bit integer in little-endian order from the
+            /// Reads a signed 64-bit integer in little-endian order from the
             /// underlying reader.
             ///
             /// Equivalent to:
@@ -1169,7 +1169,7 @@ cfg_io_util! {
             /// ```
             fn read_u128_le(&mut self) -> ReadU128Le;
 
-            /// Reads an signed 128-bit integer in little-endian order from the
+            /// Reads a signed 128-bit integer in little-endian order from the
             /// underlying reader.
             ///
             /// Equivalent to:
