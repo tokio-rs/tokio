@@ -263,7 +263,7 @@ pub(crate) mod sealed {
     pub struct Internal;
 
     cfg_net! {
-        #[cfg(not(all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))))]
+        #[cfg(not(all(target_os = "wasi", not(target_env = "p1"))))]
         use crate::blocking::JoinHandle;
 
         use std::option;
@@ -278,9 +278,9 @@ pub(crate) mod sealed {
         #[derive(Debug)]
         pub(super) enum State {
             Ready(Option<SocketAddr>),
-            #[cfg(not(all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))))]
+            #[cfg(not(all(target_os = "wasi", not(target_env = "p1"))))]
             Blocking(JoinHandle<io::Result<vec::IntoIter<SocketAddr>>>),
-            #[cfg(all(target_os = "wasi", any(target_env = "p2", target_env = "p3")))]
+            #[cfg(all(target_os = "wasi", not(target_env = "p1")))]
             Resolved(Option<io::Result<vec::IntoIter<SocketAddr>>>),
         }
 
@@ -295,10 +295,10 @@ pub(crate) mod sealed {
         where
             F: FnOnce() -> io::Result<vec::IntoIter<SocketAddr>> + Send + 'static,
         {
-            #[cfg(not(all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))))]
+            #[cfg(not(all(target_os = "wasi", not(target_env = "p1"))))]
             let state = State::Blocking(crate::blocking::spawn_blocking(f));
 
-            #[cfg(all(target_os = "wasi", any(target_env = "p2", target_env = "p3")))]
+            #[cfg(all(target_os = "wasi", not(target_env = "p1")))]
             let state = State::Resolved(Some(f()));
 
             MaybeReady(state)
@@ -320,13 +320,13 @@ pub(crate) mod sealed {
                         let iter = OneOrMore::One(i.take().into_iter());
                         Poll::Ready(Ok(iter))
                     }
-                    #[cfg(not(all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))))]
+                    #[cfg(not(all(target_os = "wasi", not(target_env = "p1"))))]
                     State::Blocking(ref mut rx) => {
                         let res = ready!(Pin::new(rx).poll(cx))?.map(OneOrMore::More);
 
                         Poll::Ready(res)
                     }
-                    #[cfg(all(target_os = "wasi", any(target_env = "p2", target_env = "p3")))]
+                    #[cfg(all(target_os = "wasi", not(target_env = "p1")))]
                     State::Resolved(ref mut res) => {
                         // Consume budget as polling the blocking pool's
                         // `JoinHandle` does.

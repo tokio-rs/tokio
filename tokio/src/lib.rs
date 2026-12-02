@@ -603,10 +603,7 @@ cfg_process! {
     feature = "io-std",
     // WASIp2 and WASIp3 resolve host names inline rather than on the
     // blocking pool.
-    all(
-        feature = "net",
-        not(all(target_os = "wasi", any(target_env = "p2", target_env = "p3")))
-    ),
+    all(feature = "net", not(all(target_os = "wasi", not(target_env = "p1")))),
     all(windows, feature = "process"),
 ))]
 mod blocking;
