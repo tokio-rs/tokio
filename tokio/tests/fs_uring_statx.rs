@@ -225,7 +225,7 @@ async fn stat_filesystem_loop() {
 async fn stat_path_name_too_long() {
     let dir = tempdir().unwrap();
     // if we stat a file whose name is above PATH_MAX (Linux is 4096 bytes, Windows 260 chars or 32767 chars if extended
-    // path is permitted), we should receive an std::io::ErrorKind::InvalidFilename error
+    // path is permitted), we should receive a std::io::ErrorKind::InvalidFilename error
     let long_nonexistent_path = dir.path().join(vec!["a"; (PATH_MAX + 1) as usize].join(""));
     let name_too_long_result = try_exists(long_nonexistent_path).await;
     assert_eq!(
