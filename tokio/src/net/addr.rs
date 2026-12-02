@@ -263,7 +263,7 @@ pub(crate) mod sealed {
     pub struct Internal;
 
     cfg_net! {
-        #[cfg(not(all(target_os = "wasi", target_env = "p2")))]
+        #[cfg(not(all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))))]
         use crate::blocking::JoinHandle;
 
         use std::option;
@@ -278,26 +278,27 @@ pub(crate) mod sealed {
         #[derive(Debug)]
         pub(super) enum State {
             Ready(Option<SocketAddr>),
-            #[cfg(not(all(target_os = "wasi", target_env = "p2")))]
+            #[cfg(not(all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))))]
             Blocking(JoinHandle<io::Result<vec::IntoIter<SocketAddr>>>),
-            #[cfg(all(target_os = "wasi", target_env = "p2"))]
+            #[cfg(all(target_os = "wasi", any(target_env = "p2", target_env = "p3")))]
             Resolved(Option<io::Result<vec::IntoIter<SocketAddr>>>),
         }
 
         /// Resolves a host name with the standard library's resolver.
         ///
         /// The lookup blocks, so it normally runs on the blocking pool.
-        /// `wasm32-wasip2` has no threads to run it on, so there it runs inline
-        /// on the calling thread instead, where `getaddrinfo` waits on
-        /// `wasi:sockets/ip-name-lookup` until the host answers.
+        /// `wasm32-wasip2` and `wasm32-wasip3` have no threads to run it on, so
+        /// there it runs inline on the calling thread instead, where
+        /// `getaddrinfo` waits on `wasi:sockets/ip-name-lookup` until the host
+        /// answers.
         pub(super) fn resolve<F>(f: F) -> MaybeReady
         where
             F: FnOnce() -> io::Result<vec::IntoIter<SocketAddr>> + Send + 'static,
         {
-            #[cfg(not(all(target_os = "wasi", target_env = "p2")))]
+            #[cfg(not(all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))))]
             let state = State::Blocking(crate::blocking::spawn_blocking(f));
 
-            #[cfg(all(target_os = "wasi", target_env = "p2"))]
+            #[cfg(all(target_os = "wasi", any(target_env = "p2", target_env = "p3")))]
             let state = State::Resolved(Some(f()));
 
             MaybeReady(state)
@@ -319,13 +320,13 @@ pub(crate) mod sealed {
                         let iter = OneOrMore::One(i.take().into_iter());
                         Poll::Ready(Ok(iter))
                     }
-                    #[cfg(not(all(target_os = "wasi", target_env = "p2")))]
+                    #[cfg(not(all(target_os = "wasi", any(target_env = "p2", target_env = "p3"))))]
                     State::Blocking(ref mut rx) => {
                         let res = ready!(Pin::new(rx).poll(cx))?.map(OneOrMore::More);
 
                         Poll::Ready(res)
                     }
-                    #[cfg(all(target_os = "wasi", target_env = "p2"))]
+                    #[cfg(all(target_os = "wasi", any(target_env = "p2", target_env = "p3")))]
                     State::Resolved(ref mut res) => {
                         // Consume budget as polling the blocking pool's
                         // `JoinHandle` does.

@@ -29,10 +29,6 @@ async fn lookup_str_socket_addr() {
     assert_eq!(vec![addr], actual);
 }
 
-#[cfg_attr(
-    all(target_os = "wasi", not(target_env = "p2")),
-    ignore = "net::lookup_host requires multithreading, which WASI does not yet support"
-)]
 #[tokio::test]
 async fn resolve_dns() -> io::Result<()> {
     let mut hosts = net::lookup_host("localhost:3000").await?;

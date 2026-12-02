@@ -473,9 +473,10 @@
 //! the `FromRawFd` trait on `wasm32-wasip1`. The `wasm32-wasip2` and
 //! `wasm32-wasip3` targets do not have this limitation.
 //!
-//! On `wasm32-wasip2`, which has no threads for the blocking pool,
-//! [`lookup_host`](crate::net::lookup_host) and the other host name lookups
-//! of `tokio::net` run inline, blocking the thread until the host answers.
+//! On `wasm32-wasip2` and `wasm32-wasip3`, which have no threads for the
+//! blocking pool, [`lookup_host`](crate::net::lookup_host) and the other host
+//! name lookups of `tokio::net` run inline, blocking the thread until the host
+//! answers.
 //!
 //! ### Emscripten support
 //!
@@ -600,8 +601,12 @@ cfg_process! {
 #[cfg(any(
     feature = "fs",
     feature = "io-std",
-    // WASIp2 resolves host names inline rather than on the blocking pool.
-    all(feature = "net", not(all(target_os = "wasi", target_env = "p2"))),
+    // WASIp2 and WASIp3 resolve host names inline rather than on the
+    // blocking pool.
+    all(
+        feature = "net",
+        not(all(target_os = "wasi", any(target_env = "p2", target_env = "p3")))
+    ),
     all(windows, feature = "process"),
 ))]
 mod blocking;

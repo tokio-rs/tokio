@@ -102,10 +102,6 @@ async fn connect_addr_ip_str_slice() {
     join!(server, client);
 }
 
-#[cfg_attr(
-    all(target_os = "wasi", not(target_env = "p2")),
-    ignore = "net::lookup_host requires multithreading, which WASI does not yet support"
-)]
 #[tokio::test]
 async fn connect_addr_host_string() {
     let srv = assert_ok!(TcpListener::bind("127.0.0.1:0").await);
@@ -157,10 +153,6 @@ async fn connect_addr_ip_str_port_tuple() {
     join!(server, client);
 }
 
-#[cfg_attr(
-    all(target_os = "wasi", not(target_env = "p2")),
-    ignore = "net::lookup_host requires multithreading, which WASI does not yet support"
-)]
 #[tokio::test]
 async fn connect_addr_host_str_port_tuple() {
     let srv = assert_ok!(TcpListener::bind("127.0.0.1:0").await);

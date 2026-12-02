@@ -42,10 +42,6 @@ macro_rules! test_accept {
 
 test_accept! {
     (ip_str, "127.0.0.1:0"),
-    #[cfg_attr(
-        all(target_os = "wasi", not(target_env = "p2")),
-        ignore = "net::lookup_host requires multithreading, which WASI does not yet support"
-    )]
     (host_str, "localhost:0"),
     (socket_addr, "127.0.0.1:0".parse::<SocketAddr>().unwrap()),
     (str_port_tuple, ("127.0.0.1", 0)),
