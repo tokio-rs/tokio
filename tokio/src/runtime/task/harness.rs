@@ -344,9 +344,8 @@ where
                 // `JoinHandle` before.
                 self.core().drop_future_or_output();
             } else if snapshot.is_join_waker_set() {
-                // Notify the waker. Reading the waker field is safe per rule 4
-                // in task/mod.rs, since the JOIN_WAKER bit is set and the call
-                // to transition_to_complete() above set the COMPLETE bit.
+                // SAFETY: `transition_to_complete()` above set `COMPLETE`, and
+                // we just checked that `JOIN_WAKER` is set.
                 unsafe { wake_join(self.header(), self.trailer()) };
             }
         });
