@@ -35,9 +35,10 @@ impl<S: Stream> ChunksTimeout<S> {
         }
     }
 
-    /// Consumes the [`ChunksTimeout`] and then returns all buffered items.
+    /// Returns all buffered items and cancels their timeout.
     pub fn into_remainder(mut self: Pin<&mut Self>) -> Vec<S::Item> {
-        let me = self.as_mut().project();
+        let mut me = self.as_mut().project();
+        me.deadline.set(None);
         std::mem::take(me.items)
     }
 }
