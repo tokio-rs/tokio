@@ -299,9 +299,9 @@ where
             // Panics are delivered to the user via the `JoinHandle`. Given that
             // they are dropping the `JoinHandle`, we assume they are not
             // interested in the panic and swallow it.
-            let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            let _ = catch_unwind(|| {
                 self.core().drop_future_or_output();
-            }));
+            });
         }
 
         if transition.drop_waker {
@@ -335,7 +335,7 @@ where
 
         // We catch panics here in case dropping the future or waking the
         // JoinHandle panics.
-        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        let _ = catch_unwind(|| {
             if !snapshot.is_join_interested() {
                 // The `JoinHandle` is not interested in the output of
                 // this task. It is our responsibility to drop the
@@ -362,7 +362,7 @@ where
                     unsafe { self.trailer().set_waker(None) };
                 }
             }
-        }));
+        });
 
         // We catch panics here in case invoking a hook panics.
         //
@@ -370,13 +370,13 @@ where
         // completed and will still run if the destructor panics.
         #[cfg(tokio_unstable)]
         if let Some(f) = self.trailer().hooks.task_terminate_callback.as_ref() {
-            let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            let _ = catch_unwind(|| {
                 f(&TaskMeta {
                     id: self.core().task_id,
                     spawned_at: self.core().spawned_at.into(),
                     _phantom: Default::default(),
                 })
-            }));
+            });
         }
 
         // The task has completed execution and will no longer be scheduled.
@@ -545,15 +545,42 @@ fn poll_future<T: Future, S: Schedule>(core: &Core<T, S>, cx: Context<'_>) -> Po
     };
 
     // Catch and ignore panics if the future panics on drop.
-    let res = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+    let res = catch_unwind(|| {
         core.store_output(output);
-    }));
+    });
 
     if res.is_err() {
         core.scheduler.unhandled_panic();
     }
 
     Poll::Ready(())
+}
+
+/// Runs `f` inside `catch_unwind` and drops any caught panic payload.
+///
+/// If dropping the panic payload itself panics, the process is aborted via a
+/// double panic so it cannot unwind through the task harness.
+fn catch_unwind<F: FnOnce()>(f: F) -> Result<(), ()> {
+    if let Err(payload) = panic::catch_unwind(panic::AssertUnwindSafe(f)) {
+        drop_panic_payload(payload);
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
+#[cold]
+fn drop_panic_payload(payload: Box<dyn Any + Send + 'static>) {
+    struct AbortOnPanic;
+    impl Drop for AbortOnPanic {
+        fn drop(&mut self) {
+            panic!("dropping panic payload panicked");
+        }
+    }
+
+    let abort = AbortOnPanic;
+    drop(payload);
+    mem::forget(abort);
 }
 
 #[cold]
