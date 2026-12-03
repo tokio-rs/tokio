@@ -23,8 +23,11 @@ use super::time_alt;
 
 use crate::loom::sync::atomic::{AtomicBool, Ordering};
 use crate::loom::sync::Mutex;
-use crate::runtime::driver::{self, IoHandle, IoStack};
+use crate::runtime::driver::{self, IoStack};
+use crate::runtime::scheduler;
 use crate::time::error::Error;
+#[cfg(feature = "test-util")]
+use crate::time::ClockState;
 use crate::time::{Clock, Duration};
 use crate::util::WakeList;
 
@@ -114,15 +117,6 @@ enum Inner {
     Alternative {
         /// True if the driver is being shutdown.
         is_shutdown: AtomicBool,
-
-        // When `true`, a call to `park_timeout` should immediately return and time
-        // should not advance. One reason for this to be `true` is if the task
-        // passed to `Runtime::block_on` called `task::yield_now()`.
-        //
-        // While it may look racy, it only has any effect when the clock is paused
-        // and pausing the clock is restricted to a single-threaded runtime.
-        #[cfg(feature = "test-util")]
-        did_wake: AtomicBool,
     },
 }
 
@@ -172,8 +166,6 @@ impl Driver {
             time_source,
             inner: Inner::Alternative {
                 is_shutdown: AtomicBool::new(false),
-                #[cfg(feature = "test-util")]
-                did_wake: AtomicBool::new(false),
             },
         }
     }
@@ -224,13 +216,10 @@ impl Driver {
 
         match next_wake {
             Some(when) => {
-                let now = handle.time_source.now(rt_handle.clock());
-                // Note that we effectively round up to 1ms here - this avoids
-                // very short-duration microsecond-resolution sleeps that the OS
-                // might treat as zero-length.
-                let mut duration = handle
-                    .time_source
-                    .tick_to_duration(when.saturating_sub(now));
+                let now = rt_handle.clock().now();
+                // Keep the remaining duration precise. Mio rounds positive epoll/IOCP
+                // timeouts up to milliseconds and preserves nanoseconds for kqueue.
+                let mut duration = handle.time_source.duration_until_tick(when, now);
 
                 if duration > Duration::from_millis(0) {
                     if let Some(limit) = limit {
@@ -260,21 +249,26 @@ impl Driver {
             let handle = rt_handle.time();
             let clock = rt_handle.clock();
 
-            if clock.can_auto_advance() {
-                self.park.park_timeout(rt_handle, Duration::from_secs(0));
+            match clock.state() {
+                ClockState::Paused => {
+                    self.park.park_timeout(rt_handle, Duration::from_secs(0));
 
-                // If the time driver was woken, then the park completed
-                // before the "duration" elapsed (usually caused by a
-                // yield in `Runtime::block_on`). In this case, we don't
-                // advance the clock.
-                if !handle.did_wake() {
-                    // Simulate advancing time
-                    if let Err(msg) = clock.advance(duration) {
-                        panic!("{}", msg);
+                    // If the time driver was woken, then the park completed
+                    // before the "duration" elapsed (usually caused by a
+                    // yield in `Runtime::block_on`). In this case, we don't
+                    // advance the clock.
+                    if !handle.did_wake() {
+                        // Simulate advancing time
+                        if let Err(msg) = clock.advance(duration) {
+                            panic!("{}", msg);
+                        }
                     }
                 }
-            } else {
-                self.park.park_timeout(rt_handle, duration);
+                ClockState::PausedInhibited if !duration.is_zero() => {
+                    self.park
+                        .park_timeout(rt_handle, duration.max(Duration::from_millis(1)));
+                }
+                _ => self.park.park_timeout(rt_handle, duration),
             }
         }
     }
@@ -399,11 +393,11 @@ impl Handle {
     /// the `TimerEntry`)
     pub(self) unsafe fn reregister(
         &self,
-        unpark: &IoHandle,
+        rt_handle: &scheduler::Handle,
         new_tick: u64,
         entry: NonNull<TimerShared>,
     ) {
-        let waker = unsafe {
+        let (waker, unpark) = unsafe {
             let mut lock = self.inner.lock();
 
             // We may have raced with a firing/deregistration, so check before
@@ -416,7 +410,10 @@ impl Handle {
             let entry = entry.as_ref().handle();
 
             if self.is_shutdown() {
-                unsafe { entry.fire(Err(crate::time::error::Error::shutdown())) }
+                (
+                    unsafe { entry.fire(Err(crate::time::error::Error::shutdown())) },
+                    false,
+                )
             } else {
                 entry.set_expiration(new_tick);
 
@@ -425,23 +422,24 @@ impl Handle {
                 // the timer entry.
                 match unsafe { lock.wheel.insert(entry) } {
                     Ok(when) => {
-                        if lock
+                        let unpark = lock
                             .next_wake
-                            .is_none_or(|next_wake| when < next_wake.get())
-                        {
-                            unpark.unpark();
-                        }
+                            .is_none_or(|next_wake| when < next_wake.get());
 
-                        None
+                        (None, unpark)
                     }
-                    Err((entry, crate::time::error::InsertError::Elapsed)) => unsafe {
-                        entry.fire(Ok(()))
-                    },
+                    Err((entry, crate::time::error::InsertError::Elapsed)) => {
+                        (unsafe { entry.fire(Ok(())) }, false)
+                    }
                 }
             }
 
             // Must release lock before invoking waker to avoid the risk of deadlock.
         };
+
+        if unpark {
+            rt_handle.unpark_timer();
+        }
 
         // The timer was fired synchronously as a result of the reregistration.
         // Wake the waker; this is needed because we might reset _after_ a poll,
@@ -456,7 +454,7 @@ impl Handle {
             match &self.inner {
                 Inner::Traditional { did_wake, .. } => did_wake.swap(false, Ordering::SeqCst),
                 #[cfg(all(tokio_unstable, feature = "rt-multi-thread"))]
-                Inner::Alternative { did_wake, .. } => did_wake.swap(false, Ordering::SeqCst),
+                Inner::Alternative { .. } => false,
             }
         }
     }

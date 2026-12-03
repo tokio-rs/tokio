@@ -38,17 +38,20 @@ jobs:
           tar xf linux-${KERNEL_VERSION}.tar.xz
           cd linux-${KERNEL_VERSION}
           make defconfig
-          make -j$(nproc)
+          make -j$(nproc) CC="gcc -std=gnu11"
 
       # We are running tests also on a Kernel version that does not support io_uring
       # to check if the fallback mechanism works
       - name: Generate test binaries with io_uring enabled
         run: |
+          set -euo pipefail
           # Build both integration (tokio/tests/) and unit (e.g., tokio/src/fs/file/tests.rs) tests with io_uring enabled
           rustup target add x86_64-unknown-linux-musl
           RUSTFLAGS="--cfg tokio_unstable" \
             cargo test -p tokio --features full,io-uring \
-            --target x86_64-unknown-linux-musl --test 'fs*' --lib --no-run
+            --target x86_64-unknown-linux-musl --test 'fs*' --lib --no-run \
+            --message-format=json-render-diagnostics \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test == true and .executable != null) | .executable' > test-binaries.txt
 
       - name: Prepare initramfs + tests binaries
         run: |
@@ -56,12 +59,15 @@ jobs:
           rm -rf initramfs
           mkdir -p initramfs/{bin,bin/tests,sbin,proc,sys,tmp}
 
+          if [ ! -s test-binaries.txt ]; then
+            echo "no test binaries found"
+            exit 1
+          fi
+
           # Copy test binaries into initramfs
-          for bin in target/x86_64-unknown-linux-musl/debug/deps/{fs_*,tokio-*}; do
-            if [ -f "$bin" ] && [ -x "$bin" ]; then
-              cp "$bin" initramfs/bin/tests
-            fi
-          done
+          while IFS= read -r bin; do
+            cp "$bin" initramfs/bin/tests
+          done < test-binaries.txt
 
           # Add BusyBox & symlinks
           cp /usr/bin/busybox initramfs/bin/
@@ -101,6 +107,7 @@ jobs:
           # unstripped test binaries, and `open_many_files` in `fs_uring` had
           # 200-340 MB of anon RSS when the 1 GiB guest OOM-killed it.
           qemu-system-x86_64 \
+            -cpu max \
             -kernel linux-${{ env.KERNEL_VERSION }}/arch/x86/boot/bzImage \
             -initrd initramfs.cpio.gz \
             -append "console=ttyS0 rootfstype=ramfs panic=1" \

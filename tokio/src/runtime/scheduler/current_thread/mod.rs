@@ -11,15 +11,16 @@ use crate::runtime::{
 };
 use crate::sync::notify::Notify;
 use crate::util::atomic_cell::AtomicCell;
-use crate::util::{waker_ref, RngSeedGenerator, Wake, WakerRef};
+use crate::util::{RngSeedGenerator, WakerRef};
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
+use std::mem::ManuallyDrop;
 use std::pin::Pin;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use std::task::Poll::{Pending, Ready};
-use std::task::Waker;
+use std::task::{RawWaker, RawWakerVTable, Waker};
 use std::thread::ThreadId;
 use std::time::Duration;
 use std::time::Instant;
@@ -95,6 +96,10 @@ struct Shared {
     /// Indicates whether the blocked on thread was woken.
     woken: AtomicBool,
 
+    /// Indicates whether the thread is currently parked in the driver so
+    /// remote wakeups are coalesced.
+    parked: AtomicBool,
+
     /// Scheduler configuration options
     config: Config,
 
@@ -169,6 +174,7 @@ impl CurrentThread {
                 inject: Inject::new(),
                 owned: OwnedTasks::new(1),
                 woken: AtomicBool::new(false),
+                parked: AtomicBool::new(false),
                 config,
                 scheduler_metrics: SchedulerMetrics::new(),
                 worker_metrics,
@@ -413,15 +419,37 @@ impl Context {
             core = c;
         }
 
+        // Check for pending work before setting `parked` to avoid an atomic
+        // swap if work was already scheduled (e.g. by `before_park`).
         if !self.has_pending_work(&core) {
-            // Park until the thread is signaled
-            core.metrics.about_to_park();
-            core.submit_metrics(handle);
+            // Mark the scheduler as parked before re-checking for pending work.
+            // Using `swap` (an RMW) ensures a total modification order with the
+            // `swap` in `Handle::unpark`, so either `unpark` observes
+            // `parked == true` and unparks the driver, or our `swap` reads from
+            // the release sequence headed by `unpark`'s `swap(false, AcqRel)`
+            // and the second `has_pending_work` check below observes the work
+            // queued before `unpark`.
+            handle.shared.parked.swap(true, AcqRel);
 
-            core = self.park_internal(core, handle, &mut driver, None);
+            if !self.has_pending_work(&core) {
+                // Park until the thread is signaled
+                core.metrics.about_to_park();
+                core.submit_metrics(handle);
 
-            core.metrics.unparked();
-            core.submit_metrics(handle);
+                core = self.park_internal(core, handle, &mut driver, None);
+
+                handle.shared.parked.swap(false, AcqRel);
+
+                core.metrics.unparked();
+                core.submit_metrics(handle);
+            } else {
+                handle.shared.parked.swap(false, AcqRel);
+
+                core.submit_metrics(handle);
+
+                core =
+                    self.park_internal(core, handle, &mut driver, Some(Duration::from_millis(0)));
+            }
         } else {
             // `before_park` scheduled work (e.g. an `on_thread_park` hook that woke the
             // `block_on` future), so we don't block. We must still poll the driver once
@@ -455,7 +483,10 @@ impl Context {
     }
 
     fn has_pending_work(&self, core: &Core) -> bool {
-        !core.tasks.is_empty() || !self.defer.is_empty() || self.handle.shared.woken.load(Acquire)
+        !core.tasks.is_empty()
+            || !self.defer.is_empty()
+            || self.handle.shared.woken.load(Acquire)
+            || !self.handle.shared.inject.is_empty()
     }
 
     fn park_internal(
@@ -593,25 +624,30 @@ impl Handle {
                 Some(CurrentThread(context)) if Arc::ptr_eq(self, &context.handle) => context,
                 _ => return,
             };
-            let mut maybe_core = context.core.borrow_mut();
-            let core = if let Some(core) = maybe_core.as_mut() {
-                core
-            } else {
-                return;
-            };
-            let local = &mut core.tasks;
-
             if self.shared.inject.is_closed() {
                 return;
             }
 
-            traces = trace_current_thread(&self.shared.owned, local, &self.shared.inject)
+            // Move the local queue out of the scheduler core and drop the borrow
+            // before polling anything. Tracing polls tasks, and a task that wakes
+            // itself while being polled calls `schedule`, which borrows the core
+            // again. Holding this borrow across the poll panics with
+            // "RefCell already borrowed".
+            let mut local = VecDeque::new();
+            {
+                let mut maybe_core = context.core.borrow_mut();
+                let core = if let Some(core) = maybe_core.as_mut() {
+                    core
+                } else {
+                    return;
+                };
+                local.append(&mut core.tasks);
+            }
+
+            traces = trace_current_thread(&self.shared.owned, &mut local, &self.shared.inject)
                 .into_iter()
                 .map(|(id, trace)| dump::Task::new(id, trace))
                 .collect();
-
-            // Avoid double borrow panic
-            drop(maybe_core);
 
             // Taking a taskdump could wakes every task, but we probably don't want
             // the `yield_now` vector to be that large under normal circumstances.
@@ -626,11 +662,15 @@ impl Handle {
         self.shared.inject.pop()
     }
 
+    /// Returns a waker for the handle, without increasing its refcount.
     fn waker_ref(me: &Arc<Self>) -> WakerRef<'_> {
         // Set woken to true when enter block_on, ensure outer future
         // be polled for the first time when enter loop
         me.shared.woken.store(true, Release);
-        waker_ref(me)
+        let ptr = Arc::as_ptr(me).cast::<()>();
+        // Safety: The vtable functions expect a pointer from `Arc::as_ptr`,
+        // and the returned `WakerRef` cannot outlive `me`.
+        unsafe { WakerRef::from_raw(RawWaker::new(ptr, &WAKER_VTABLE)) }
     }
 
     // reset woken to false and return original value
@@ -649,6 +689,12 @@ impl Handle {
     pub(crate) fn worker_metrics(&self, worker: usize) -> &WorkerMetrics {
         assert_eq!(0, worker);
         &self.shared.worker_metrics
+    }
+
+    pub(crate) fn unpark(&self) {
+        if self.shared.parked.swap(false, AcqRel) {
+            self.driver.unpark();
+        }
     }
 }
 
@@ -734,7 +780,7 @@ impl Schedule for Arc<Handle> {
 
                 // Schedule the task
                 self.shared.inject.push(task);
-                self.driver.unpark();
+                self.unpark();
             }
         });
     }
@@ -778,12 +824,7 @@ impl Schedule for Arc<Handle> {
     }
 }
 
-impl Wake for Handle {
-    fn wake(arc_self: Arc<Self>) {
-        Wake::wake_by_ref(&arc_self);
-    }
-
-    /// Wake by reference
+impl Handle {
     fn wake_by_ref(arc_self: &Arc<Self>) {
         let already_woken = arc_self.shared.woken.swap(true, Release);
 
@@ -797,11 +838,39 @@ impl Wake for Handle {
                     arc_self.driver.unpark_self();
                 }
                 _ => {
-                    arc_self.driver.unpark();
+                    arc_self.unpark();
                 }
             });
         }
     }
+}
+
+// A `static` gives every waker for the handle the same vtable address, which
+// `Waker::will_wake` relies on.
+static WAKER_VTABLE: RawWakerVTable =
+    RawWakerVTable::new(clone_waker, wake_by_val, wake_by_ref, drop_waker);
+
+unsafe fn clone_waker(ptr: *const ()) -> RawWaker {
+    // Safety: `ptr` was created from `Arc::as_ptr` in `Handle::waker_ref`.
+    unsafe { Arc::increment_strong_count(ptr as *const Handle) };
+    RawWaker::new(ptr, &WAKER_VTABLE)
+}
+
+unsafe fn wake_by_val(ptr: *const ()) {
+    // Safety: `ptr` was created from `Arc::as_ptr` in `Handle::waker_ref`.
+    let handle = unsafe { Arc::from_raw(ptr as *const Handle) };
+    Handle::wake_by_ref(&handle);
+}
+
+unsafe fn wake_by_ref(ptr: *const ()) {
+    // Safety: `ptr` was created from `Arc::as_ptr` in `Handle::waker_ref`.
+    let handle = ManuallyDrop::new(unsafe { Arc::from_raw(ptr as *const Handle) });
+    Handle::wake_by_ref(&handle);
+}
+
+unsafe fn drop_waker(ptr: *const ()) {
+    // Safety: `ptr` was created from `Arc::as_ptr` in `Handle::waker_ref`.
+    drop(unsafe { Arc::from_raw(ptr as *const Handle) });
 }
 
 // ===== CoreGuard =====

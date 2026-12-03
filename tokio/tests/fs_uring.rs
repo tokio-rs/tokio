@@ -122,6 +122,92 @@ fn open_many_files() {
     }
 }
 
+#[cfg(all(feature = "signal", feature = "time"))]
+#[tokio::test]
+async fn shutdown_retries_interrupted_wait() {
+    use std::os::unix::thread::JoinHandleExt;
+    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::time::timeout;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    let Ok(ring) = io_uring::IoUring::new(2) else {
+        return;
+    };
+    let mut probe = io_uring::Probe::new();
+    if ring.submitter().register_probe(&mut probe).is_err()
+        || !probe.is_supported(io_uring::opcode::OpenAt::CODE)
+    {
+        return;
+    }
+    drop(ring);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fifo");
+    nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let mut signal = signal(SignalKind::user_defined1()).unwrap();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let open_path = path.clone();
+    let shutdown = std::thread::spawn(move || {
+        let rt = current_rt()();
+        // Initialise io_uring before polling the operation we will cancel.
+        rt.block_on(tokio::fs::File::open("/dev/null")).unwrap();
+        {
+            let _enter = rt.enter();
+            // O_CREAT forces io_uring to use its blocking open path for the FIFO.
+            let mut open = tokio_test::task::spawn(tokio::fs::File::create(open_path));
+            tokio_test::assert_pending!(open.poll());
+        }
+        // SAFETY: gettid take no arguments and returns this thread's ID.
+        tx.send(unsafe { libc::syscall(libc::SYS_gettid) }).unwrap();
+        drop(rt);
+    });
+
+    let pthread = shutdown.as_pthread_t();
+    let interrupt_result = tokio::spawn(timeout(TIMEOUT, async move {
+        let tid = rx.await.unwrap();
+        let syscall_path = format!("/proc/self/task/{tid}/syscall");
+        let syscall_number = format!("{} ", libc::SYS_io_uring_enter);
+        let wait_for_uring_enter = || async {
+            while !std::fs::read_to_string(&syscall_path)
+                .unwrap()
+                .starts_with(&syscall_number)
+            {
+                tokio::task::yield_now().await;
+            }
+        };
+        // The FIFO has no reader, so shutdown must wait for the cancelled open.
+        wait_for_uring_enter().await;
+        // SAFETY: the join handle keeps the thread ID valid, and SIGUSR1 has a handler.
+        assert_eq!(
+            unsafe { libc::pthread_kill(pthread as libc::pthread_t, libc::SIGUSR1) },
+            0
+        );
+        signal.recv().await.unwrap();
+        // After signal delivry, another wait proves shutdown retried before we release the FIFO.
+        wait_for_uring_enter().await;
+    }))
+    .await;
+
+    // Release the FIFO before propagating failures. O_RDWR never waits for a peer.
+    let _reader = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    timeout(TIMEOUT, async {
+        while !shutdown.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("runtime shutdown did not complete");
+    shutdown
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    interrupt_result.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn cancel_op_future() {
     let (_tmp_file, path): (Vec<NamedTempFile>, Vec<PathBuf>) = create_tmp_files(1);
@@ -202,6 +288,110 @@ fn completion_waker_panic_preserves_uring() {
         let mut cx = Context::from_waker(Waker::noop());
         tokio_test::assert_pending!(next_open.as_mut().poll_unpin(&mut cx));
     }
+}
+
+#[test]
+fn drop_cancelled_waker_outside_lock() {
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Wake, Waker};
+
+    struct Owner<F> {
+        _other: Mutex<F>,
+    }
+    impl<F: Send + 'static> Wake for Owner<F> {
+        fn wake(self: Arc<Self>) {
+            drop(self);
+        }
+    }
+
+    if io_uring::IoUring::new(2).is_err() {
+        return;
+    }
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    // Initialize io_uring on the runtime.
+    rt.block_on(tokio::fs::File::open("/dev/null")).unwrap();
+    let _enter = rt.enter();
+
+    let mut other = Box::pin(tokio::fs::File::open("/dev/null"));
+    let mut cx = Context::from_waker(Waker::noop());
+    tokio_test::assert_pending!(other.as_mut().poll_unpin(&mut cx));
+
+    let waker = Waker::from(Arc::new(Owner {
+        _other: Mutex::new(other),
+    }));
+    let mut open = Box::pin(tokio::fs::File::open("/dev/null"));
+    tokio_test::assert_pending!(open.as_mut().poll_unpin(&mut Context::from_waker(&waker)));
+    drop(waker);
+    // Cancelling `open` drops the last waker, which cancels `other`.
+    drop(open);
+}
+
+#[cfg(feature = "io-util")]
+#[test]
+fn drop_cancelled_write_buffer_outside_lock() {
+    use std::task::{Context, Waker};
+
+    struct Owner<F>(F);
+    impl<F> AsRef<[u8]> for Owner<F> {
+        fn as_ref(&self) -> &[u8] {
+            b"data"
+        }
+    }
+
+    if io_uring::IoUring::new(2).is_err() {
+        return;
+    }
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    // Initialize io_uring on the runtime.
+    rt.block_on(tokio::fs::File::open("/dev/null")).unwrap();
+    let _enter = rt.enter();
+
+    let mut other = Box::pin(tokio::fs::File::open("/dev/null"));
+    let mut cx = Context::from_waker(Waker::noop());
+    tokio_test::assert_pending!(other.as_mut().poll_unpin(&mut cx));
+
+    let path = NamedTempFile::new().unwrap().into_temp_path();
+    let buf = bytes::Bytes::from_owner(Owner(other));
+    let mut write = Box::pin(tokio::fs::write(&path, buf));
+    // Stop polling `write` once the kernel has written the data.
+    rt.block_on(poll_fn(|cx| {
+        if std::fs::read(&path).unwrap() == b"data" {
+            return Poll::Ready(());
+        }
+        tokio_test::assert_pending!(write.as_mut().poll_unpin(cx));
+        Poll::Pending
+    }));
+    // Cancelling the completed write drops the buffer owner, which cancels `other`.
+    drop(write);
+}
+
+#[test]
+fn cancel_completed_open_closes_fd() {
+    if io_uring::IoUring::new(2).is_err() {
+        return;
+    }
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    // `TempPath` closes the descriptor `NamedTempFile` keeps open.
+    let tmp = NamedTempFile::new().unwrap().into_temp_path();
+    let path = tmp.canonicalize().unwrap();
+    let is_open = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+            .any(|target| target == path)
+    };
+
+    let mut open = Box::pin(tokio::fs::File::open(&path));
+    // Stop polling `open` once the kernel has opened the file.
+    rt.block_on(poll_fn(|cx| {
+        if is_open() {
+            return Poll::Ready(());
+        }
+        tokio_test::assert_pending!(open.as_mut().poll_unpin(cx));
+        Poll::Pending
+    }));
+    drop(open);
+    assert!(!is_open());
 }
 
 fn create_tmp_files(num_files: usize) -> (Vec<NamedTempFile>, Vec<PathBuf>) {
