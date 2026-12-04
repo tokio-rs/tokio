@@ -135,11 +135,11 @@ libc = { version = "0.2.168" }
 nix = { version = "0.32.0", default-features = false, features = ["fs", "socket"] }
 
 [target.'cfg(windows)'.dependencies.windows-sys]
-version = "0.61"
+version = ">=0.61, <0.102"
 optional = true
 
 [target.'cfg(windows)'.dev-dependencies.windows-sys]
-version = "0.61"
+version = ">=0.61, <0.102"
 features = [
   "Win32_Foundation",
   "Win32_Security_Authorization",

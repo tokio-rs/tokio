@@ -36,7 +36,7 @@ use windows_sys::{
     Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE},
     Win32::System::Threading::{
         GetCurrentProcess, RegisterWaitForSingleObject, UnregisterWaitEx, INFINITE,
-        WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE,
+        WAITORTIMERCALLBACK, WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE,
     },
 };
 
@@ -124,10 +124,17 @@ impl Future for Child {
             let ptr = Box::into_raw(Box::new(Some(tx)));
             let mut wait_object = null_mut();
             let rc = unsafe {
+                // windows-sys 0.61 declares this callback's BOOLEAN parameter as bool.
+                // Keep the native u8 signature; only Windows invokes the callback.
+                #[allow(clippy::useless_transmute)]
+                let callback = std::mem::transmute::<
+                    Option<unsafe extern "system" fn(*mut std::ffi::c_void, u8)>,
+                    WAITORTIMERCALLBACK,
+                >(Some(callback));
                 RegisterWaitForSingleObject(
                     &mut wait_object,
                     inner.child.as_raw_handle() as _,
-                    Some(callback),
+                    callback,
                     ptr as *mut _,
                     INFINITE,
                     WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE,
@@ -165,7 +172,7 @@ impl Drop for Waiting {
     }
 }
 
-unsafe extern "system" fn callback(ptr: *mut std::ffi::c_void, _timer_fired: bool) {
+unsafe extern "system" fn callback(ptr: *mut std::ffi::c_void, _timer_fired: u8) {
     let complete = unsafe { &mut *(ptr as *mut Option<oneshot::Sender<()>>) };
     let _ = complete.take().unwrap().send(());
 }
