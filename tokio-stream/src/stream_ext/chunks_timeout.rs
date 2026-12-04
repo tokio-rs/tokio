@@ -36,6 +36,9 @@ impl<S: Stream> ChunksTimeout<S> {
     }
 
     /// Returns all buffered items and cancels their timeout.
+    ///
+    /// This method borrows the adapter through a pinned mutable reference. You
+    /// can continue polling it to collect new chunks after taking the remainder.
     pub fn into_remainder(mut self: Pin<&mut Self>) -> Vec<S::Item> {
         let mut me = self.as_mut().project();
         me.deadline.set(None);
