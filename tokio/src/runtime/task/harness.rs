@@ -76,12 +76,16 @@ impl RawTask {
                 //
                 // The old ref-count is retained for now to ensure that the task
                 // is not dropped during the call to `schedule` if the call
-                // drops the task it was given.
+                // drops the task it was given. Use a drop guard so our
+                // ref-count is still released if `schedule` panics.
+                struct DropRef(RawTask);
+                impl Drop for DropRef {
+                    fn drop(&mut self) {
+                        self.0.drop_reference();
+                    }
+                }
+                let _drop_ref = DropRef(*self);
                 self.schedule();
-
-                // Now that we have completed the call to schedule, we can
-                // release our ref-count.
-                self.drop_reference();
             }
             TransitionToNotifiedByVal::Dealloc => {
                 self.dealloc();
@@ -560,7 +564,7 @@ fn poll_future<T: Future, S: Schedule>(core: &Core<T, S>, cx: Context<'_>) -> Po
 ///
 /// If dropping the panic payload itself panics, the process is aborted via a
 /// double panic so it cannot unwind through the task harness.
-fn catch_unwind<F: FnOnce()>(f: F) -> Result<(), ()> {
+pub(crate) fn catch_unwind<F: FnOnce()>(f: F) -> Result<(), ()> {
     if let Err(payload) = panic::catch_unwind(panic::AssertUnwindSafe(f)) {
         drop_panic_payload(payload);
         Err(())
