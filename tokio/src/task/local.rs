@@ -1109,9 +1109,9 @@ impl Shared {
                     // We still have to wake the `LocalSet`, because it isn't
                     // currently being polled. Catch panics so a panicking outer
                     // waker cannot unwind out of `Waker::wake`.
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = crate::runtime::task::catch_unwind(|| {
                         self.waker.wake();
-                    }));
+                    });
                 }
 
                 // We are *not* on the thread that owns the `LocalSet`, so we
@@ -1125,9 +1125,9 @@ impl Shared {
                     if let Some(queue) = lock.as_mut() {
                         queue.push_back(task);
                         drop(lock);
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = crate::runtime::task::catch_unwind(|| {
                             self.waker.wake();
-                        }));
+                        });
                     }
                 }
             }
