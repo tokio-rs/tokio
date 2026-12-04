@@ -470,3 +470,143 @@ fn merge_many_permits() {
     drop(a);
     assert_eq!(sem.available_permits(), 6_000_000_000);
 }
+
+#[cfg(all(panic = "unwind", not(target_family = "wasm")))]
+#[test]
+fn add_permits_recovers_remaining_permits_on_waker_panic() {
+    use futures::task::{noop_waker, waker, ArcWake};
+    use std::future::Future;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::task::Context;
+
+    struct PanicOnWake;
+    impl ArcWake for PanicOnWake {
+        fn wake_by_ref(_arc_self: &Arc<Self>) {
+            panic!("waker panic");
+        }
+    }
+
+    for waiters in [32usize, 35usize] {
+        let sem = Arc::new(Semaphore::new(0));
+        let panic_waker = waker(Arc::new(PanicOnWake));
+        let ok_waker = noop_waker();
+
+        let mut acquires: Vec<_> = (0..waiters).map(|_| Box::pin(sem.acquire())).collect();
+        assert!(acquires[0]
+            .as_mut()
+            .poll(&mut Context::from_waker(&panic_waker))
+            .is_pending());
+        for acquire in &mut acquires[1..] {
+            assert!(acquire
+                .as_mut()
+                .poll(&mut Context::from_waker(&ok_waker))
+                .is_pending());
+        }
+
+        let res = catch_unwind(AssertUnwindSafe(|| sem.add_permits(40)));
+        assert!(
+            res.is_err(),
+            "waiters={waiters} should propagate wake panic"
+        );
+        assert_eq!(
+            sem.available_permits(),
+            40 - waiters.min(32),
+            "unassigned remainder leaked for waiters={waiters}"
+        );
+
+        drop(acquires);
+        assert_eq!(
+            sem.available_permits(),
+            40,
+            "permits leaked after dropping waiters={waiters}"
+        );
+    }
+}
+
+#[cfg(all(panic = "unwind", not(target_family = "wasm")))]
+#[test]
+fn acquire_drop_recovers_remaining_permits_on_waker_panic() {
+    use futures::task::{noop_waker, waker, ArcWake};
+    use std::future::Future;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::task::Context;
+
+    struct PanicOnWake;
+    impl ArcWake for PanicOnWake {
+        fn wake_by_ref(_arc_self: &Arc<Self>) {
+            panic!("waker panic");
+        }
+    }
+
+    let sem = Arc::new(Semaphore::new(5));
+    let panic_waker = waker(Arc::new(PanicOnWake));
+    let ok_waker = noop_waker();
+
+    let mut held = Box::pin(sem.acquire_many(40));
+    assert!(held
+        .as_mut()
+        .poll(&mut Context::from_waker(&ok_waker))
+        .is_pending());
+    let mut acquires: Vec<_> = (0..33).map(|_| Box::pin(sem.acquire())).collect();
+    assert!(acquires[0]
+        .as_mut()
+        .poll(&mut Context::from_waker(&panic_waker))
+        .is_pending());
+    for acquire in &mut acquires[1..] {
+        assert!(acquire
+            .as_mut()
+            .poll(&mut Context::from_waker(&ok_waker))
+            .is_pending());
+    }
+
+    sem.add_permits(30);
+    // `held` now holds 35 permits and still needs 5, so `acquires` did not get woken yet.
+    assert_eq!(sem.available_permits(), 0);
+
+    let res = catch_unwind(AssertUnwindSafe(move || drop(held)));
+    assert!(res.is_err());
+    assert_eq!(sem.available_permits(), 3);
+
+    drop(acquires);
+    assert_eq!(sem.available_permits(), 35);
+}
+
+#[cfg(all(panic = "unwind", not(target_family = "wasm")))]
+#[test]
+fn rwlock_write_drop_recovers_permits_on_waker_panic() {
+    use futures::task::{noop_waker, waker, ArcWake};
+    use std::future::Future;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::task::Context;
+    use tokio::sync::RwLock;
+
+    struct PanicOnWake;
+    impl ArcWake for PanicOnWake {
+        fn wake_by_ref(_arc_self: &Arc<Self>) {
+            panic!("waker panic");
+        }
+    }
+
+    let lock = RwLock::with_max_readers((), 40);
+    let write = lock.try_write().unwrap();
+    let panic_waker = waker(Arc::new(PanicOnWake));
+    let ok_waker = noop_waker();
+
+    let mut reads: Vec<_> = (0..35).map(|_| Box::pin(lock.read())).collect();
+    assert!(reads[0]
+        .as_mut()
+        .poll(&mut Context::from_waker(&panic_waker))
+        .is_pending());
+    for read in &mut reads[1..] {
+        assert!(read
+            .as_mut()
+            .poll(&mut Context::from_waker(&ok_waker))
+            .is_pending());
+    }
+
+    let res = catch_unwind(AssertUnwindSafe(move || drop(write)));
+    assert!(res.is_err());
+
+    drop(reads);
+    assert!(lock.try_write().is_ok());
+}
