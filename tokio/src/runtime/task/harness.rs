@@ -299,9 +299,9 @@ where
             // Panics are delivered to the user via the `JoinHandle`. Given that
             // they are dropping the `JoinHandle`, we assume they are not
             // interested in the panic and swallow it.
-            let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            drop_panic_payload(panic::catch_unwind(panic::AssertUnwindSafe(|| {
                 self.core().drop_future_or_output();
-            }));
+            })));
         }
 
         if transition.drop_waker {
@@ -335,7 +335,7 @@ where
 
         // We catch panics here in case dropping the future or waking the
         // JoinHandle panics.
-        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        drop_panic_payload(panic::catch_unwind(panic::AssertUnwindSafe(|| {
             if !snapshot.is_join_interested() {
                 // The `JoinHandle` is not interested in the output of
                 // this task. It is our responsibility to drop the
@@ -362,7 +362,7 @@ where
                     unsafe { self.trailer().set_waker(None) };
                 }
             }
-        }));
+        })));
 
         // We catch panics here in case invoking a hook panics.
         //
@@ -370,7 +370,7 @@ where
         // completed and will still run if the destructor panics.
         #[cfg(tokio_unstable)]
         if let Some(f) = self.trailer().hooks.task_terminate_callback.as_ref() {
-            let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            drop_panic_payload(panic::catch_unwind(panic::AssertUnwindSafe(|| {
                 f(&TaskMeta {
                     id: self.core().task_id,
                     spawned_at: self.core().spawned_at.into(),
@@ -378,7 +378,7 @@ where
                     schedule_latency: None,
                     _phantom: Default::default(),
                 })
-            }));
+            })));
         }
 
         // The task has completed execution and will no longer be scheduled.
@@ -552,6 +552,7 @@ fn poll_future<T: Future, S: Schedule>(core: &Core<T, S>, cx: Context<'_>) -> Po
     }));
 
     if res.is_err() {
+        drop_panic_payload(res);
         core.scheduler.unhandled_panic();
     }
 
@@ -566,4 +567,15 @@ fn panic_to_error<S: Schedule>(
 ) -> JoinError {
     scheduler.unhandled_panic();
     JoinError::panic(task_id, panic)
+}
+
+/// Drops the payload of a caught panic. A panic in the payload's own
+/// destructor is caught too, and the payload of that panic is forgotten, as
+/// the standard library does when it drops the result of a thread.
+fn drop_panic_payload(res: Result<(), Box<dyn Any + Send + 'static>>) {
+    if let Err(payload) = res {
+        if let Err(payload) = panic::catch_unwind(panic::AssertUnwindSafe(move || drop(payload))) {
+            mem::forget(payload);
+        }
+    }
 }
