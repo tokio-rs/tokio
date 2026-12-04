@@ -30,7 +30,7 @@ pub(crate) enum RegisterResult {
     /// In-flight at this slab index.
     Submitted(usize),
 
-    /// Submit failed before reaching the kernel; the slot was removed.
+    /// Submit failed before the entry was pushed; no slot is held.
     NotPushed(io::Error),
 
     /// Submit failed after reaching the kernel; the slot is kept and the caller
@@ -286,8 +286,9 @@ impl Handle {
     /// after that push, and that waker is allowed to panic. The caller must
     /// record `index` from `on_pushed` first: if it only records the index
     /// after this function returns, a panic drops the op as if it had never
-    /// been queued and frees buffers the kernel may still use. Flushing the
-    /// submission queue before the push can already run wakers.
+    /// been queued and frees buffers the kernel may still use. Flushing a
+    /// full submission queue happens before allocating a slab slot, so a
+    /// panic in those wakers leaves no orphaned slot.
     ///
     /// `on_pushed` runs while the ring lock is held. It must not re-enter the
     /// driver or panic.
@@ -308,25 +309,25 @@ impl Handle {
 
         let mut guard = self.get_uring().lock();
         let ctx = &mut *guard;
+
+        // Flush a full submission queue before allocating a slab slot. Flushing
+        // calls `submit()`, which may dispatch completions on `EBUSY`; a panic
+        // in one of those wakers would otherwise unwind and leave an orphaned
+        // `Waiting` slot with no SQE behind it.
+        if ctx.ring_mut().submission().is_full() {
+            if let Err(e) = ctx.submit() {
+                return RegisterResult::NotPushed(e);
+            }
+        }
+
         let index = ctx.ops.insert(Lifecycle::Waiting(waker));
         let entry = entry.user_data(index as u64);
 
-        // `entry` has not been pushed yet, so a submit error here means it never
-        // reached the kernel and we can drop the slot before returning.
-        let submit_before_push = |ctx: &mut UringContext| -> io::Result<()> {
-            if let Err(e) = ctx.submit() {
-                ctx.remove_op(index);
-                return Err(e);
-            }
-            Ok(())
-        };
-
-        // SAFETY: entry is valid for the entire duration of the operation
-        while unsafe { ctx.ring_mut().submission().push(&entry).is_err() } {
-            // If the submission queue is full, flush it to the kernel and retry.
-            if let Err(e) = submit_before_push(ctx) {
-                return RegisterResult::NotPushed(e);
-            }
+        // SAFETY: entry is valid for the entire duration of the operation.
+        // The submission queue has space because any full queue was flushed
+        // above while holding the ring lock.
+        if unsafe { ctx.ring_mut().submission().push(&entry) }.is_err() {
+            unreachable!("submission queue should not be full after flush");
         }
 
         // The SQE is pushed. Record that before any waker that runs after the
