@@ -331,17 +331,40 @@ impl Semaphore {
     ///
     /// If `rem` exceeds the number of permits needed by the wait list, the
     /// remainder are assigned back to the semaphore.
-    fn add_permits_locked(&self, mut rem: usize, waiters: MutexGuard<'_, Waitlist>) {
+    fn add_permits_locked(&self, rem: usize, waiters: MutexGuard<'_, Waitlist>) {
+        struct RestorePermits<'a> {
+            semaphore: &'a Semaphore,
+            rem: usize,
+        }
+
+        impl Drop for RestorePermits<'_> {
+            fn drop(&mut self) {
+                if self.rem > 0 {
+                    // Restore unassigned permits if a waker or tracing subscriber
+                    // panics before later wake batches run.
+                    self.semaphore
+                        .permits
+                        .fetch_add(self.rem << Semaphore::PERMIT_SHIFT, Release);
+                }
+            }
+        }
+
+        // Declare `guard` before `lock` and `waiters` so any mutex guard is
+        // dropped before `RestorePermits::drop` runs on unwind.
+        let mut guard = RestorePermits {
+            semaphore: self,
+            rem,
+        };
         let mut wakers = WakeList::new();
         let mut lock = Some(waiters);
-        let mut is_empty = false;
-        while rem > 0 {
+
+        while guard.rem > 0 {
             let mut waiters = lock.take().unwrap_or_else(|| self.waiters.lock());
             'inner: while wakers.can_push() {
                 // Was the waiter assigned enough permits to wake it?
                 let _assigned = match waiters.queue.last() {
                     Some(waiter) => {
-                        let (should_remove, assigned) = waiter.assign_permits(&mut rem);
+                        let (should_remove, assigned) = waiter.assign_permits(&mut guard.rem);
                         if !should_remove {
                             #[cfg(all(tokio_unstable, feature = "tracing"))]
                             waiter.trace_assigned(assigned);
@@ -350,7 +373,6 @@ impl Semaphore {
                         assigned
                     }
                     None => {
-                        is_empty = true;
                         // If we assigned permits to all the waiters in the queue, and there are
                         // still permits left over, assign them back to the semaphore.
                         break 'inner;
@@ -367,19 +389,22 @@ impl Semaphore {
                 unsafe { waiter.as_ref() }.trace_assigned(_assigned);
             }
 
-            if rem > 0 && is_empty {
-                let permits = rem;
+            if guard.rem > 0 && waiters.queue.is_empty() {
+                let permits = guard.rem;
+                guard.rem = 0;
                 assert!(
                     permits <= Self::MAX_PERMITS,
                     "cannot add more than MAX_PERMITS permits ({})",
                     Self::MAX_PERMITS
                 );
-                let prev = self.permits.fetch_add(rem << Self::PERMIT_SHIFT, Release);
+                let prev = self
+                    .permits
+                    .fetch_add(permits << Self::PERMIT_SHIFT, Release);
                 let prev = prev >> Self::PERMIT_SHIFT;
                 assert!(
                     prev + permits <= Self::MAX_PERMITS,
                     "number of added permits ({}) would overflow MAX_PERMITS ({})",
-                    rem,
+                    permits,
                     Self::MAX_PERMITS
                 );
 
@@ -388,12 +413,10 @@ impl Semaphore {
                 self.resource_span.in_scope(|| {
                     tracing::trace!(
                     target: "runtime::resource::state_update",
-                    permits = rem,
+                    permits = permits,
                     permits.op = "add",
                     )
                 });
-
-                rem = 0;
             }
 
             drop(waiters); // release the lock
@@ -401,7 +424,7 @@ impl Semaphore {
             wakers.wake_all();
         }
 
-        assert_eq!(rem, 0);
+        assert_eq!(guard.rem, 0);
     }
 
     /// Decrease a semaphore's permits by a maximum of `n`.
