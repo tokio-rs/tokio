@@ -491,7 +491,7 @@ unsafe fn wake_join(header: &Header, trailer: &Trailer) {
     // been dropped and `JOIN_INTEREST` is unset, then we must drop the
     // waker ourselves.
     //
-    // Use a drop guard so this runs even if `wake_join` panics.
+    // Use a drop guard so this runs even if `trailer.wake_join` panics.
     struct UnsetWaker<'a>(&'a Header, &'a Trailer);
     impl Drop for UnsetWaker<'_> {
         fn drop(&mut self) {
