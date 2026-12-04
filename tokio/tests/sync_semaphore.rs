@@ -474,22 +474,31 @@ fn merge_many_permits() {
 #[cfg(all(panic = "unwind", not(target_family = "wasm")))]
 #[test]
 fn add_permits_recovers_remaining_permits_on_waker_panic() {
-    use futures::task::{noop_waker, waker, ArcWake};
+    use futures::task::{waker, ArcWake};
     use std::future::Future;
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    use std::task::Context;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
 
-    struct PanicOnWake;
+    struct PanicOnWake(&'static str);
     impl ArcWake for PanicOnWake {
-        fn wake_by_ref(_arc_self: &Arc<Self>) {
-            panic!("waker panic");
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            panic!("{}", arc_self.0);
+        }
+    }
+
+    struct CountWake(Arc<AtomicUsize>);
+    impl ArcWake for CountWake {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.0.fetch_add(1, Ordering::SeqCst);
         }
     }
 
     for waiters in [32usize, 35usize] {
         let sem = Arc::new(Semaphore::new(0));
-        let panic_waker = waker(Arc::new(PanicOnWake));
-        let ok_waker = noop_waker();
+        let panic_waker = waker(Arc::new(PanicOnWake("waker panic")));
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count_waker = waker(Arc::new(CountWake(wakes.clone())));
 
         let mut acquires: Vec<_> = (0..waiters).map(|_| Box::pin(sem.acquire())).collect();
         assert!(acquires[0]
@@ -499,7 +508,7 @@ fn add_permits_recovers_remaining_permits_on_waker_panic() {
         for acquire in &mut acquires[1..] {
             assert!(acquire
                 .as_mut()
-                .poll(&mut Context::from_waker(&ok_waker))
+                .poll(&mut Context::from_waker(&count_waker))
                 .is_pending());
         }
 
@@ -513,6 +522,19 @@ fn add_permits_recovers_remaining_permits_on_waker_panic() {
             40 - waiters.min(32),
             "unassigned remainder leaked for waiters={waiters}"
         );
+        assert_eq!(
+            wakes.load(Ordering::SeqCst),
+            31,
+            "assigned non-panicking waiters in the batch were stranded for waiters={waiters}"
+        );
+
+        let mut noop_cx = Context::from_waker(&count_waker);
+        for acquire in &mut acquires[1..32] {
+            assert!(matches!(
+                acquire.as_mut().poll(&mut noop_cx),
+                Poll::Ready(Ok(_))
+            ));
+        }
 
         drop(acquires);
         assert_eq!(
@@ -521,6 +543,43 @@ fn add_permits_recovers_remaining_permits_on_waker_panic() {
             "permits leaked after dropping waiters={waiters}"
         );
     }
+
+    // Multiple panicking wakers in the same batch must still wake remaining
+    // entries without aborting and propagate the first panic.
+    let sem = Arc::new(Semaphore::new(0));
+    let first_panic_waker = waker(Arc::new(PanicOnWake("first wake panic")));
+    let second_panic_waker = waker(Arc::new(PanicOnWake("second wake panic")));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count_waker = waker(Arc::new(CountWake(wakes.clone())));
+
+    let mut acquires: Vec<_> = (0..5).map(|_| Box::pin(sem.acquire())).collect();
+    assert!(acquires[0]
+        .as_mut()
+        .poll(&mut Context::from_waker(&first_panic_waker))
+        .is_pending());
+    assert!(acquires[1]
+        .as_mut()
+        .poll(&mut Context::from_waker(&second_panic_waker))
+        .is_pending());
+    for acquire in &mut acquires[2..] {
+        assert!(acquire
+            .as_mut()
+            .poll(&mut Context::from_waker(&count_waker))
+            .is_pending());
+    }
+
+    let res = catch_unwind(AssertUnwindSafe(|| sem.add_permits(10)));
+    let err = res.expect_err("first wake panic should propagate");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&'static str>().copied())
+        .unwrap_or("");
+    assert_eq!(msg, "first wake panic");
+    assert_eq!(wakes.load(Ordering::SeqCst), 3);
+    assert_eq!(sem.available_permits(), 5);
+    drop(acquires);
+    assert_eq!(sem.available_permits(), 10);
 }
 
 #[cfg(all(panic = "unwind", not(target_family = "wasm")))]

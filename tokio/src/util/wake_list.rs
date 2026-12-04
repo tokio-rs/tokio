@@ -62,13 +62,30 @@ impl WakeList {
             self.curr = 0;
             DropGuard { start, end }
         };
+        let mut first_panic = None;
         while !ptr::eq(guard.start, guard.end) {
             // SAFETY: `start` is always initialized if `start != end`.
             let waker = unsafe { ptr::read(guard.start) };
             // SAFETY: The resulting pointer is in bounds or one after the length of the same object.
             guard.start = unsafe { guard.start.add(1) };
-            // If this panics, then `guard` will clean up the remaining wakers.
-            waker.wake();
+            // Wake every remaining entry even if an earlier waker panics so
+            // already-dequeued waiters are not stranded without a wakeup.
+            if let Err(panic) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()))
+            {
+                if first_panic.is_none() {
+                    first_panic = Some(panic);
+                } else {
+                    // Drop any subsequent panic payload inside `catch_unwind` to
+                    // avoid aborting if its `Drop` impl also panics.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                        drop(panic);
+                    }));
+                }
+            }
+        }
+        if let Some(panic) = first_panic {
+            std::panic::resume_unwind(panic);
         }
     }
 }
