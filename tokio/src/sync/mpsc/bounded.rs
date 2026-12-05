@@ -1116,7 +1116,6 @@ impl<T> Sender<T> {
     pub async fn reserve(&self) -> Result<Permit<'_, T>, SendError<()>> {
         crate::trace::async_trace_leaf().await;
 
-        // `max_capacity` is non-zero
         self.reserve_inner(1).await?;
         Ok(Permit { chan: &self.chan })
     }
@@ -1273,7 +1272,6 @@ impl<T> Sender<T> {
     pub async fn reserve_owned(self) -> Result<OwnedPermit<T>, SendError<()>> {
         crate::trace::async_trace_leaf().await;
 
-        // `max_capacity` is non-zero
         self.reserve_inner(1).await?;
         Ok(OwnedPermit {
             chan: Some(self.chan),
