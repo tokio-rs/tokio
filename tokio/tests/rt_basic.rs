@@ -218,6 +218,53 @@ fn wake_in_drop_after_panic() {
 }
 
 #[test]
+#[cfg(panic = "unwind")]
+fn runtime_usable_after_waker_panics_in_driver() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
+
+    struct PanicWaker;
+
+    impl Wake for PanicWaker {
+        fn wake(self: Arc<Self>) {
+            panic!("waker panicked");
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+
+    // Register a timer whose waker panics when the time driver fires it.
+    let mut sleep = {
+        let _enter = rt.enter();
+        Box::pin(tokio::time::sleep(Duration::from_millis(1)))
+    };
+    let waker = Waker::from(Arc::new(PanicWaker));
+    assert!(sleep
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+
+    // The waker panics while `block_on` is parked in the driver.
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    }));
+    assert!(res.is_err());
+
+    // The runtime must still be able to park and drive timers.
+    for _ in 0..2 {
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+    }
+
+    drop(sleep);
+    drop(rt);
+}
+
+#[test]
 fn spawn_two() {
     let rt = rt();
 
