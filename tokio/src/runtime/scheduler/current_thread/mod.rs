@@ -412,8 +412,6 @@ impl Context {
     /// Blocks the current thread until an event is received by the driver,
     /// including I/O events, timer events, ...
     fn park(&self, mut core: Box<Core>, handle: &Handle) -> Box<Core> {
-        let mut driver = core.driver.take().expect("driver missing");
-
         if let Some(f) = &handle.shared.config.before_park {
             let (c, ()) = self.enter(core, || f());
             core = c;
@@ -436,7 +434,7 @@ impl Context {
                 core.metrics.about_to_park();
                 core.submit_metrics(handle);
 
-                core = self.park_internal(core, handle, &mut driver, None);
+                core = self.park_internal(core, handle, None);
 
                 handle.shared.parked.swap(false, AcqRel);
 
@@ -447,8 +445,7 @@ impl Context {
 
                 core.submit_metrics(handle);
 
-                core =
-                    self.park_internal(core, handle, &mut driver, Some(Duration::from_millis(0)));
+                core = self.park_internal(core, handle, Some(Duration::from_millis(0)));
             }
         } else {
             // `before_park` scheduled work (e.g. an `on_thread_park` hook that woke the
@@ -458,7 +455,7 @@ impl Context {
             // <https://github.com/tokio-rs/tokio/issues/8212>.
             core.submit_metrics(handle);
 
-            core = self.park_internal(core, handle, &mut driver, Some(Duration::from_millis(0)));
+            core = self.park_internal(core, handle, Some(Duration::from_millis(0)));
         }
 
         if let Some(f) = &handle.shared.config.after_unpark {
@@ -466,20 +463,14 @@ impl Context {
             core = c;
         }
 
-        core.driver = Some(driver);
         core
     }
 
     /// Checks the driver for new events without blocking the thread.
     fn park_yield(&self, mut core: Box<Core>, handle: &Handle) -> Box<Core> {
-        let mut driver = core.driver.take().expect("driver missing");
-
         core.submit_metrics(handle);
 
-        core = self.park_internal(core, handle, &mut driver, Some(Duration::from_millis(0)));
-
-        core.driver = Some(driver);
-        core
+        self.park_internal(core, handle, Some(Duration::from_millis(0)))
     }
 
     fn has_pending_work(&self, core: &Core) -> bool {
@@ -491,12 +482,17 @@ impl Context {
 
     fn park_internal(
         &self,
-        core: Box<Core>,
+        mut core: Box<Core>,
         handle: &Handle,
-        driver: &mut Driver,
         duration: Option<Duration>,
     ) -> Box<Core> {
-        let (core, ()) = self.enter(core, || {
+        let mut guard = DriverGuard {
+            core: &self.core,
+            driver: Some(core.driver.take().expect("driver missing")),
+        };
+
+        let (mut core, ()) = self.enter(core, || {
+            let driver = guard.driver.as_mut().unwrap();
             match duration {
                 Some(dur) => driver.park_timeout(&handle.driver, dur),
                 None => driver.park(&handle.driver),
@@ -504,6 +500,7 @@ impl Context {
             self.defer.wake();
         });
 
+        core.driver = guard.driver.take();
         core
     }
 
@@ -871,6 +868,34 @@ unsafe fn wake_by_ref(ptr: *const ()) {
 unsafe fn drop_waker(ptr: *const ()) {
     // Safety: `ptr` was created from `Arc::as_ptr` in `Handle::waker_ref`.
     drop(unsafe { Arc::from_raw(ptr as *const Handle) });
+}
+
+// ===== DriverGuard =====
+
+/// Puts the driver back into the core if parking unwinds.
+///
+/// While parked, the driver is moved out of the core, and the core is stored
+/// in the scheduler context. A waker invoked by the driver (for example when
+/// a timer fires) may panic. Without this guard the driver would be dropped
+/// during unwinding, and `CoreGuard` would return a core without a driver,
+/// leaving the runtime unable to park again.
+struct DriverGuard<'a> {
+    core: &'a RefCell<Option<Box<Core>>>,
+    driver: Option<Driver>,
+}
+
+impl Drop for DriverGuard<'_> {
+    fn drop(&mut self) {
+        let Some(driver) = self.driver.take() else {
+            return;
+        };
+
+        if let Ok(mut core) = self.core.try_borrow_mut() {
+            if let Some(core) = core.as_mut() {
+                core.driver = Some(driver);
+            }
+        }
+    }
 }
 
 // ===== CoreGuard =====
