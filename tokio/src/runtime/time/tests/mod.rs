@@ -64,6 +64,36 @@ fn advance_wakes_parked_driver() {
     });
 }
 
+/// `pause()` from another thread must wake a driver that is parked on a
+/// real-time timeout, so it can auto-advance to the timer. Loom never times
+/// out a park, so a missing wake shows up as a deadlock.
+#[test]
+#[cfg(feature = "test-util")]
+fn pause_wakes_parked_driver() {
+    use std::time::Duration;
+
+    model(|| {
+        // Start paused, then resume. Pausing sets the process-wide
+        // `DID_PAUSE_CLOCK` flag, which changes how `Instant::now()` reads the
+        // clock. Starting with time running would leave the flag unset until
+        // the first execution's `pause()`, so later executions would read the
+        // clock differently and loom would reject the model.
+        let rt = rt(true);
+        let sleep = {
+            let _enter = rt.enter();
+            crate::time::resume();
+            crate::time::sleep(Duration::from_secs(1))
+        };
+        let handle = rt.handle().clone();
+        let pauser = thread::spawn(move || {
+            let _enter = handle.enter();
+            crate::time::pause();
+        });
+        rt.block_on(sleep);
+        pauser.join().unwrap();
+    });
+}
+
 #[test]
 fn single_timer() {
     model(|| {
