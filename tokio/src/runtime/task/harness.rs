@@ -285,6 +285,10 @@ where
     }
 
     pub(super) fn drop_join_handle_slow(self) {
+        // Drop the `JoinHandle` reference at the end of this function, even if
+        // dropping the waker panics.
+        let _task = self.get_new_task();
+
         // Try to unset `JOIN_INTEREST` and `JOIN_WAKER`. This must be done as a first step in
         // case the task concurrently completed.
         let transition = self.state().transition_to_join_handle_dropped();
@@ -299,9 +303,9 @@ where
             // Panics are delivered to the user via the `JoinHandle`. Given that
             // they are dropping the `JoinHandle`, we assume they are not
             // interested in the panic and swallow it.
-            let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            let _ = catch_unwind(|| {
                 self.core().drop_future_or_output();
-            }));
+            });
         }
 
         if transition.drop_waker {
@@ -320,9 +324,6 @@ where
             //    The runtime will not access the waker when this flag is unset.
             unsafe { self.trailer().set_waker(None) };
         }
-
-        // Drop the `JoinHandle` reference, possibly deallocating the task
-        self.drop_reference();
     }
 
     // ====== internal ======
@@ -335,7 +336,7 @@ where
 
         // We catch panics here in case dropping the future or waking the
         // JoinHandle panics.
-        let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        let _ = catch_unwind(|| {
             if !snapshot.is_join_interested() {
                 // The `JoinHandle` is not interested in the output of
                 // this task. It is our responsibility to drop the
@@ -343,26 +344,11 @@ where
                 // `JoinHandle` before.
                 self.core().drop_future_or_output();
             } else if snapshot.is_join_waker_set() {
-                // Notify the waker. Reading the waker field is safe per rule 4
-                // in task/mod.rs, since the JOIN_WAKER bit is set and the call
-                // to transition_to_complete() above set the COMPLETE bit.
-                self.trailer().wake_join();
-
-                // Inform the `JoinHandle` that we are done waking the waker by
-                // unsetting the `JOIN_WAKER` bit. If the `JoinHandle` has
-                // already been dropped and `JOIN_INTEREST` is unset, then we must
-                // drop the waker ourselves.
-                if !self
-                    .state()
-                    .unset_waker_after_complete()
-                    .is_join_interested()
-                {
-                    // SAFETY: We have COMPLETE=1 and JOIN_INTEREST=0, so
-                    // we have exclusive access to the waker.
-                    unsafe { self.trailer().set_waker(None) };
-                }
+                // SAFETY: `transition_to_complete()` above set `COMPLETE`, and
+                // we just checked that `JOIN_WAKER` is set.
+                unsafe { wake_join(self.header(), self.trailer()) };
             }
-        }));
+        });
 
         // We catch panics here in case invoking a hook panics.
         //
@@ -370,7 +356,7 @@ where
         // completed and will still run if the destructor panics.
         #[cfg(tokio_unstable)]
         if let Some(f) = self.trailer().hooks.task_terminate_callback.as_ref() {
-            let _ = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            let _ = catch_unwind(|| {
                 f(&TaskMeta {
                     id: self.core().task_id,
                     spawned_at: self.core().spawned_at.into(),
@@ -378,7 +364,7 @@ where
                     schedule_latency: None,
                     _phantom: Default::default(),
                 })
-            }));
+            });
         }
 
         // The task has completed execution and will no longer be scheduled.
@@ -491,6 +477,39 @@ fn set_join_waker(
     res
 }
 
+/// Wakes the `JoinHandle` waker after task completion, then unsets `JOIN_WAKER`
+/// (and drops the waker if the `JoinHandle` has already been dropped).
+///
+/// # Safety
+///
+/// The `COMPLETE` and `JOIN_WAKER` bits must both be set.
+unsafe fn wake_join(header: &Header, trailer: &Trailer) {
+    // Inform the `JoinHandle` that we are done waking the waker by
+    // unsetting the `JOIN_WAKER` bit. If the `JoinHandle` has already
+    // been dropped and `JOIN_INTEREST` is unset, then we must drop the
+    // waker ourselves.
+    //
+    // Use a drop guard so this runs even if `trailer.wake_join` panics.
+    struct UnsetWaker<'a>(&'a Header, &'a Trailer);
+    impl Drop for UnsetWaker<'_> {
+        fn drop(&mut self) {
+            if !self
+                .0
+                .state
+                .unset_waker_after_complete()
+                .is_join_interested()
+            {
+                // SAFETY: We have COMPLETE=1 and JOIN_INTEREST=0, so
+                // we have exclusive access to the waker.
+                unsafe { self.1.set_waker(None) };
+            }
+        }
+    }
+
+    let _unset_waker = UnsetWaker(header, trailer);
+    trailer.wake_join();
+}
+
 enum PollFuture {
     Complete,
     Notified,
@@ -547,15 +566,42 @@ fn poll_future<T: Future, S: Schedule>(core: &Core<T, S>, cx: Context<'_>) -> Po
     };
 
     // Catch and ignore panics if the future panics on drop.
-    let res = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+    let res = catch_unwind(|| {
         core.store_output(output);
-    }));
+    });
 
     if res.is_err() {
         core.scheduler.unhandled_panic();
     }
 
     Poll::Ready(())
+}
+
+/// Runs `f` inside `catch_unwind` and drops any caught panic payload.
+///
+/// If dropping the panic payload itself panics, the process is aborted via a
+/// double panic so it cannot unwind through the task harness.
+fn catch_unwind<F: FnOnce()>(f: F) -> Result<(), ()> {
+    if let Err(payload) = panic::catch_unwind(panic::AssertUnwindSafe(f)) {
+        drop_panic_payload(payload);
+        Err(())
+    } else {
+        Ok(())
+    }
+}
+
+#[cold]
+fn drop_panic_payload(payload: Box<dyn Any + Send + 'static>) {
+    struct AbortOnPanic;
+    impl Drop for AbortOnPanic {
+        fn drop(&mut self) {
+            panic!("dropping panic payload panicked");
+        }
+    }
+
+    let abort = AbortOnPanic;
+    drop(payload);
+    mem::forget(abort);
 }
 
 #[cold]
