@@ -32,12 +32,10 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 use std::task::{ready, Context, Poll};
 
-use windows_sys::{
-    Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE},
-    Win32::System::Threading::{
-        GetCurrentProcess, RegisterWaitForSingleObject, UnregisterWaitEx, INFINITE,
-        WT_EXECUTEINWAITTHREAD, WT_EXECUTEONLYONCE,
-    },
+use crate::windows::{
+    DuplicateHandle, GetCurrentProcess, RegisterWaitForSingleObject, UnregisterWaitEx,
+    DUPLICATE_SAME_ACCESS, HANDLE, INFINITE, INVALID_HANDLE_VALUE, WT_EXECUTEINWAITTHREAD,
+    WT_EXECUTEONLYONCE,
 };
 
 #[must_use = "futures do nothing unless polled"]
@@ -130,7 +128,7 @@ impl Future for Child {
                     Some(callback),
                     ptr as *mut _,
                     INFINITE,
-                    WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE,
+                    (WT_EXECUTEINWAITTHREAD | WT_EXECUTEONLYONCE) as u32,
                 )
             };
             if rc == 0 {
@@ -165,7 +163,7 @@ impl Drop for Waiting {
     }
 }
 
-unsafe extern "system" fn callback(ptr: *mut std::ffi::c_void, _timer_fired: bool) {
+unsafe extern "system" fn callback(ptr: *mut std::ffi::c_void, _timer_fired: u8) {
     let complete = unsafe { &mut *(ptr as *mut Option<oneshot::Sender<()>>) };
     let _ = complete.take().unwrap().send(());
 }
@@ -357,7 +355,7 @@ fn duplicate_handle<T: AsRawHandle>(io: &T) -> io::Result<StdFile> {
             &mut dup_handle,
             0,
             0,
-            DUPLICATE_SAME_ACCESS,
+            DUPLICATE_SAME_ACCESS as u32,
         );
 
         if status == 0 {

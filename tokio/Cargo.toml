@@ -51,11 +51,7 @@ net = [
   "mio/os-ext",
   "mio/net",
   "socket2",
-  "windows-sys/Win32_Foundation",
-  "windows-sys/Win32_Security",
-  "windows-sys/Win32_Storage_FileSystem",
-  "windows-sys/Win32_System_Pipes",
-  "windows-sys/Win32_System_SystemServices",
+  "dep:windows-link",
 ]
 process = [
   "bytes",
@@ -64,9 +60,7 @@ process = [
   "mio/os-ext",
   "mio/net",
   "signal-hook-registry",
-  "windows-sys/Win32_Foundation",
-  "windows-sys/Win32_System_Threading",
-  "windows-sys/Win32_System_WindowsProgramming",
+  "dep:windows-link",
 ]
 # Includes basic task execution capabilities
 rt = []
@@ -77,8 +71,7 @@ signal = [
   "mio/net",
   "mio/os-ext",
   "signal-hook-registry",
-  "windows-sys/Win32_Foundation",
-  "windows-sys/Win32_System_Console",
+  "dep:windows-link",
 ]
 sync = []
 test-util = ["rt", "sync", "time"]
@@ -134,15 +127,17 @@ libc = { version = "0.2.168" }
 [target.'cfg(all(unix, not(target_os = "emscripten")))'.dev-dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["fs", "socket"] }
 
-[target.'cfg(windows)'.dependencies.windows-sys]
-version = "0.61"
+[target.'cfg(windows)'.dependencies.windows-link]
+version = "0.101"
 optional = true
 
 [target.'cfg(windows)'.dev-dependencies.windows-sys]
-version = "0.61"
+version = "0.101"
 features = [
   "Win32_Foundation",
   "Win32_Security_Authorization",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Threading",
 ]
 
 [dev-dependencies]

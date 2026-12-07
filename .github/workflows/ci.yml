@@ -106,6 +106,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
             toolchain: ${{ env.rust_stable }}
+            components: rustfmt
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
         with:
@@ -184,6 +185,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
             toolchain: ${{ env.rust_stable }}
+            components: rustfmt
       - name: Install cargo-hack
         uses: taiki-e/install-action@v2
         with:

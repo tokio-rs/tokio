@@ -6,13 +6,12 @@ use std::sync::OnceLock;
 use crate::signal::RxFuture;
 use crate::sync::watch;
 
-use windows_sys::core::BOOL;
-use windows_sys::Win32::System::Console as console;
+use crate::windows::{self as console, BOOL};
 
 type EventInfo = watch::Sender<()>;
 
 #[derive(Clone, Copy)]
-#[repr(u32)]
+#[repr(i32)]
 enum SignalKind {
     CtrlC = console::CTRL_C_EVENT,
     CtrlBreak = console::CTRL_BREAK_EVENT,
@@ -106,7 +105,7 @@ static REGISTRY: OnceLock<Registry> = OnceLock::new();
 static HANDLER_RESULT: OnceLock<Result<(), i32>> = OnceLock::new();
 
 unsafe extern "system" fn handler(ty: u32) -> BOOL {
-    let signal = match ty {
+    let signal = match ty as i32 {
         console::CTRL_C_EVENT => SignalKind::CtrlC,
         console::CTRL_BREAK_EVENT => SignalKind::CtrlBreak,
         console::CTRL_CLOSE_EVENT => SignalKind::CtrlClose,
