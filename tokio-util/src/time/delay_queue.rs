@@ -662,7 +662,27 @@ impl<T> DelayQueue<T> {
         use self::wheel::{InsertError, Stack};
 
         // Register the deadline with the timer wheel
-        match self.wheel.insert(when, key, &mut self.slab) {
+        let mut result = self.wheel.insert(when, key, &mut self.slab);
+
+        // The wheel only moves forward when its next deadline fires, so an
+        // empty wheel can lag the current time by more than it can span, and
+        // a short timeout then looks out of range. Bring the wheel, and the
+        // time the queue polls it at, up to now and retry.
+        if let Err((_, InsertError::Invalid)) = result {
+            if self.wheel.poll_at().is_none() {
+                let now = crate::time::ms(
+                    Instant::now().saturating_duration_since(self.start),
+                    crate::time::Round::Down,
+                );
+                if now > self.wheel.elapsed() {
+                    self.wheel.poll(now, &mut self.slab);
+                    self.wheel_now = now;
+                    result = self.wheel.insert(when, key, &mut self.slab);
+                }
+            }
+        }
+
+        match result {
             Ok(_) => {}
             Err((_, InsertError::Elapsed)) => {
                 self.slab[key].expired = true;
