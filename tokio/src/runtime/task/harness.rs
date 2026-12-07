@@ -441,11 +441,13 @@ fn can_read_output(header: &Header, trailer: &Trailer, waker: &Waker) -> bool {
             }
 
             // Otherwise swap the stored waker with the provided waker by
-            // following the rule 5 in task/mod.rs.
+            // following the rule 5 in task/mod.rs. Clone first so that a panic
+            // in `clone` leaves `JOIN_WAKER` set.
+            let waker = waker.clone();
             header
                 .state
                 .unset_waker()
-                .and_then(|snapshot| set_join_waker(header, trailer, waker.clone(), snapshot))
+                .and_then(|snapshot| set_join_waker(header, trailer, waker, snapshot))
         } else {
             // If JOIN_WAKER is unset, then JoinHandle has mutable access to the
             // waker field per rule 2 in task/mod.rs; therefore, skip step (i)
@@ -474,9 +476,7 @@ fn set_join_waker(
 
     // Safety: Only the `JoinHandle` may set the `waker` field. When
     // `JOIN_INTEREST` is **not** set, nothing else will touch the field.
-    unsafe {
-        trailer.set_waker(Some(waker));
-    }
+    let old = unsafe { trailer.set_waker(Some(waker)) };
 
     // Update the `JoinWaker` state accordingly
     let res = header.state.set_join_waker();
@@ -487,6 +487,10 @@ fn set_join_waker(
             trailer.set_waker(None);
         }
     }
+
+    // Drop the previous waker only after updating `JOIN_WAKER` so a panic in
+    // its destructor cannot leave the waker field and `JOIN_WAKER` out of sync.
+    drop(old);
 
     res
 }
