@@ -586,14 +586,14 @@ fn len(head: UnsignedShort, tail: UnsignedShort) -> usize {
 /// on.
 fn unpack(n: UnsignedLong) -> (UnsignedShort, UnsignedShort) {
     let real = n & UnsignedShort::MAX as UnsignedLong;
-    let steal = n >> (size_of::<UnsignedShort>() * 8);
+    let steal = n >> UnsignedShort::BITS;
 
     (steal as UnsignedShort, real as UnsignedShort)
 }
 
 /// Join the two head values
 fn pack(steal: UnsignedShort, real: UnsignedShort) -> UnsignedLong {
-    (real as UnsignedLong) | ((steal as UnsignedLong) << (size_of::<UnsignedShort>() * 8))
+    (real as UnsignedLong) | ((steal as UnsignedLong) << UnsignedShort::BITS)
 }
 
 #[test]
