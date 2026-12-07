@@ -1107,8 +1107,11 @@ impl Shared {
                         self.local_state.task_push_back(task);
                     }
                     // We still have to wake the `LocalSet`, because it isn't
-                    // currently being polled.
-                    self.waker.wake();
+                    // currently being polled. Catch panics so a panicking outer
+                    // waker cannot unwind out of `Waker::wake`.
+                    let _ = crate::runtime::task::catch_unwind(|| {
+                        self.waker.wake();
+                    });
                 }
 
                 // We are *not* on the thread that owns the `LocalSet`, so we
@@ -1122,7 +1125,9 @@ impl Shared {
                     if let Some(queue) = lock.as_mut() {
                         queue.push_back(task);
                         drop(lock);
-                        self.waker.wake();
+                        let _ = crate::runtime::task::catch_unwind(|| {
+                            self.waker.wake();
+                        });
                     }
                 }
             }
