@@ -5,7 +5,7 @@ use crate::loom::sync::Arc;
 use crate::runtime::scheduler::multi_thread::{Overflow, Stats};
 use crate::runtime::task;
 
-use std::mem::{self, MaybeUninit};
+use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 
@@ -586,14 +586,14 @@ fn len(head: UnsignedShort, tail: UnsignedShort) -> usize {
 /// on.
 fn unpack(n: UnsignedLong) -> (UnsignedShort, UnsignedShort) {
     let real = n & UnsignedShort::MAX as UnsignedLong;
-    let steal = n >> (mem::size_of::<UnsignedShort>() * 8);
+    let steal = n >> (size_of::<UnsignedShort>() * 8);
 
     (steal as UnsignedShort, real as UnsignedShort)
 }
 
 /// Join the two head values
 fn pack(steal: UnsignedShort, real: UnsignedShort) -> UnsignedLong {
-    (real as UnsignedLong) | ((steal as UnsignedLong) << (mem::size_of::<UnsignedShort>() * 8))
+    (real as UnsignedLong) | ((steal as UnsignedLong) << (size_of::<UnsignedShort>() * 8))
 }
 
 #[test]

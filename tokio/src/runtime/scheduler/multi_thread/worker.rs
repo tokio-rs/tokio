@@ -517,7 +517,7 @@ impl Launch {
 
         for worker in &self.0 {
             let worker_to_run = worker.clone();
-            let fn_size = std::mem::size_of_val(&worker_to_run);
+            let fn_size = size_of_val(&worker_to_run);
             let (_, result) = rt.inner.blocking_spawner().spawn_blocking_inner(
                 move || run(worker_to_run),
                 blocking::Mandatory::NonMandatory,

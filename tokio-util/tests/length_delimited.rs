@@ -852,7 +852,7 @@ fn pos_adjusted_frame_does_not_fit() {
 #[test]
 fn max_allowed_frame_fits() {
     let codec = LengthDelimitedCodec::builder()
-        .length_field_length(std::mem::size_of::<usize>())
+        .length_field_length(size_of::<usize>())
         .max_frame_length(usize::MAX)
         .new_codec();
 
@@ -863,7 +863,7 @@ fn max_allowed_frame_fits() {
 fn smaller_frame_len_not_adjusted() {
     let codec = LengthDelimitedCodec::builder()
         .max_frame_length(10)
-        .length_field_length(std::mem::size_of::<usize>())
+        .length_field_length(size_of::<usize>())
         .new_codec();
 
     assert_eq!(codec.max_frame_length(), 10);

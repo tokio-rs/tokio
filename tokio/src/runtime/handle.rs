@@ -21,7 +21,7 @@ use crate::util::trace::SpawnMeta;
 
 use std::future::Future;
 use std::marker::PhantomData;
-use std::{error, fmt, mem};
+use std::{error, fmt};
 
 /// Runtime context guard.
 ///
@@ -199,7 +199,7 @@ impl Handle {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let fut_size = mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
             self.spawn_named(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
         } else {
@@ -340,7 +340,7 @@ impl Handle {
     /// [`task::block_in_place`]: crate::task::block_in_place
     #[track_caller]
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        let fut_size = mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
             self.block_on_inner(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
         } else {
