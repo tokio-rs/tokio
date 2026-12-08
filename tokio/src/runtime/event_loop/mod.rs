@@ -95,7 +95,8 @@ fn host_turn<R>(f: impl FnOnce() -> R) -> R {
 /// while !done.is_finished() {
 ///     let fd = el.event_fd().expect("the I/O driver is enabled");
 ///     let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-///     let timeout = el.next_sleep().map_or(-1, |t| t.as_millis() as i32);
+///     // Rounded up: a timeout truncated to zero would spin until the timer.
+///     let timeout = el.next_sleep().map_or(-1, |t| t.as_nanos().div_ceil(1_000_000) as i32);
 ///     unsafe { libc::poll(&mut pfd, 1, timeout) };
 ///     loop {
 ///         el.tick(64);
@@ -354,14 +355,18 @@ macro_rules! event_loop_methods {
         /// * `None`: nothing scheduled; wait for a wakeup.
         ///
         /// Timers do not notify the host, so this is the timeout of its wait
-        /// on [`event_fd`](Self::event_fd). Re-read it after every tick and
+        /// on [`event_fd`](Self::event_fd). It is not rounded to the wait's
+        /// resolution: round it up, as a positive timeout truncated to zero
+        /// spins until the timer is due. Re-read it after every tick and
         /// wakeup: a tick may register a nearer timer, and a nearer timer
         /// registered from another thread, or by a `Handle::block_on`
-        /// elsewhere, wakes the host so that it does. A wakeup that arrives
-        /// while the loop is being ticked, or on the host's thread after a
-        /// tick, is reported here only, not by the descriptor or
-        /// [`on_work_available`], so the host must call this after its own
-        /// work and tick until it is no longer `Some(ZERO)` before waiting.
+        /// elsewhere, wakes the host so that it does.
+        ///
+        /// A wakeup that arrives while the loop is being ticked, or on the
+        /// host's thread after a tick, is reported here only, not by the
+        /// descriptor or [`on_work_available`], so the host must call this
+        /// after its own work and tick until it is no longer `Some(ZERO)`
+        /// before waiting.
         ///
         /// [`on_work_available`]: crate::runtime::Builder::on_work_available
         pub fn next_sleep(&self) -> Option<Duration> {
