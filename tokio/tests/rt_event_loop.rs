@@ -489,6 +489,80 @@ fn tick_after_a_park_that_woke_nothing_turns_the_driver() {
     assert!(jh.is_finished());
 }
 
+/// A host that watches `event_fd` edge-triggered in its own `epoll` set.
+#[cfg(target_os = "linux")]
+struct EdgeHost {
+    epoll: std::os::fd::OwnedFd,
+}
+
+#[cfg(target_os = "linux")]
+impl EdgeHost {
+    fn new(el: &EventLoop) -> EdgeHost {
+        use std::os::fd::FromRawFd;
+
+        // SAFETY: a new descriptor, owned from here.
+        let epoll = unsafe {
+            let fd = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+            assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+            std::os::fd::OwnedFd::from_raw_fd(fd)
+        };
+        let mut event = libc::epoll_event {
+            events: (libc::EPOLLIN | libc::EPOLLET) as u32,
+            u64: 0,
+        };
+        let fd = el.event_fd().expect("event_fd");
+        // SAFETY: both descriptors are open, and `event` is valid.
+        let ret = unsafe {
+            libc::epoll_ctl(
+                epoll.as_raw_fd(),
+                libc::EPOLL_CTL_ADD,
+                fd.as_raw_fd(),
+                &mut event,
+            )
+        };
+        assert_eq!(ret, 0, "{}", std::io::Error::last_os_error());
+        EdgeHost { epoll }
+    }
+
+    /// Whether the descriptor raised an edge within `timeout`.
+    fn wait(&self, timeout: Duration) -> bool {
+        let mut event = libc::epoll_event { events: 0, u64: 0 };
+        let timeout = timeout.as_millis().try_into().unwrap_or(i32::MAX);
+        // SAFETY: room for the one event asked for.
+        let n = unsafe { libc::epoll_wait(self.epoll.as_raw_fd(), &mut event, 1, timeout) };
+        assert!(n >= 0, "{}", std::io::Error::last_os_error());
+        n > 0
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn edge_triggered_host_is_told_of_events_a_turn_left() {
+    use std::io::Write;
+
+    let mut el = Builder::new_current_thread()
+        .enable_all()
+        .max_io_events_per_tick(4)
+        .build_event_loop()
+        .unwrap();
+    let (tasks, peers): (Vec<_>, Vec<_>) = (0..16).map(|_| reader(&el)).unzip();
+    let host = EdgeHost::new(&el);
+    el.drain();
+    while host.wait(Duration::ZERO) {
+        el.drain();
+    }
+
+    // One edge for all of them, and a turn of the driver takes four:
+    // `next_sleep` has the host tick for the rest.
+    for mut peer in &peers {
+        peer.write_all(b"x").unwrap();
+    }
+    assert!(host.wait(Duration::from_secs(10)));
+    el.drain();
+    assert!(tasks.iter().all(|task| task.is_finished()));
+    assert_eq!(el.next_sleep(), None);
+}
+
 #[test]
 fn tick_zero_turns_the_driver_with_ready_work() {
     let mut el = event_loop();

@@ -286,7 +286,10 @@ impl<R: Scheduler> Core<R> {
         let handle = self.handle();
         let driver = handle.inner.driver();
         handle.inner.as_current_thread().end_host_busy();
-        if self.local_ready || handle.inner.as_current_thread().has_remote_work() {
+        if self.local_ready
+            || handle.inner.as_current_thread().has_remote_work()
+            || driver.has_io_backlog()
+        {
             return Some(Duration::ZERO);
         }
         #[cfg(feature = "time")]
@@ -368,8 +371,9 @@ macro_rules! event_loop_methods {
         /// How long the host may sleep before calling [`tick`](Self::tick)
         /// again.
         ///
-        /// * `Some(ZERO)`: work is ready now, or an [`Unparker`] woke the
-        ///   loop since the last tick or park; tick again.
+        /// * `Some(ZERO)`: work is ready now, an [`Unparker`] woke the loop
+        ///   since the last tick or park, or the driver has more events than
+        ///   its last poll took; tick again.
         /// * `Some(d)`: nothing until a timer fires in `d`, unless woken.
         /// * `None`: nothing scheduled; wait for a wakeup.
         ///
@@ -401,9 +405,10 @@ macro_rules! event_loop_methods {
         /// while it has pending events: I/O readiness and signals directly,
         /// and the first spawn, wake from another thread, nearer timer or
         /// [`Unparker::unpark`] of an idle period through the driver's
-        /// waker. It stays readable while events are pending, and a tick
-        /// may leave some, so the host must watch it level-triggered: an
-        /// edge-triggered watch is not notified again of what a tick left.
+        /// waker. It stays readable while events are pending. A tick may
+        /// leave some, which [`next_sleep`](Self::next_sleep) reports as
+        /// `Some(ZERO)`, so a host that ticks until it no longer does may
+        /// watch the descriptor edge-triggered as well as level-triggered.
         ///
         /// It is `None` without the I/O driver, and on a target whose reactor
         /// has no descriptor to expose. A host that needs a descriptor there
