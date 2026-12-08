@@ -1,4 +1,5 @@
 #[test]
+#[ignore = "requires rustfmt; run explicitly in the windows-bindings CI job"]
 fn generate_windows_bindings() {
     let output = concat!(env!("CARGO_MANIFEST_DIR"), "/../tokio/src/windows.rs");
 

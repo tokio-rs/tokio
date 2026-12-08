@@ -106,7 +106,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
             toolchain: ${{ env.rust_stable }}
-            components: rustfmt
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
         with:
@@ -185,7 +184,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
             toolchain: ${{ env.rust_stable }}
-            components: rustfmt
       - name: Install cargo-hack
         uses: taiki-e/install-action@v2
         with:
@@ -494,7 +492,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: ${{ env.rust_nightly }}
-          components: rustfmt
 
       - uses: Swatinem/rust-cache@v2
       - name: asan
@@ -832,6 +829,21 @@ jobs:
           # Update Cargo.lock to minimal version dependencies.
           cargo update -Z minimal-versions
           cargo hack check --all-features --ignore-private
+
+  windows-bindings:
+    needs: basics
+    name: check Windows bindings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust ${{ env.rust_stable }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.rust_stable }}
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Windows bindings
+        run: cargo test -p tests-build --test windows_bindings -- --ignored
 
   fmt:
     name: fmt
@@ -1432,7 +1444,7 @@ jobs:
           prepare: |
             pkg install -y curl
             curl https://sh.rustup.rs -sSf --output rustup.sh
-            sh rustup.sh -y --profile minimal --component rustfmt --default-toolchain ${{ env.rust_stable }}
+            sh rustup.sh -y --profile minimal --default-toolchain ${{ env.rust_stable }}
           run: |
             . $HOME/.cargo/env
             cargo test --workspace --features $TOKIO_STABLE_FEATURES
@@ -1486,7 +1498,7 @@ jobs:
           prepare: |
             pkg install -y curl
             curl https://sh.rustup.rs -sSf --output rustup.sh
-            sh rustup.sh -y --profile minimal --component rustfmt --default-toolchain ${{ env.rust_stable }}
+            sh rustup.sh -y --profile minimal --default-toolchain ${{ env.rust_stable }}
           run: |
             . $HOME/.cargo/env
             rustup target add i686-unknown-freebsd
