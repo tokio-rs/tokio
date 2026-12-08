@@ -10,11 +10,12 @@
 //! swap, so either the wakeup observes `parked` or the host observes the
 //! work queued before it.
 //!
-//! The exception is a wakeup on the host's own thread between a turn and the
-//! host's next `next_sleep` or park, typically from the host's own work
-//! completing a task's I/O: the host cannot be asleep, and it must re-check
-//! for work before it sleeps, so the wakeup only queues, leaving `parked`
-//! for the first wakeup from elsewhere.
+//! The exception is a wakeup on the thread of a `LocalEventLoop` between a
+//! turn and the host's next `next_sleep` or park, typically from the host's
+//! own work completing a task's I/O: the host cannot be asleep, and it must
+//! re-check for work before it sleeps, so the wakeup only queues, leaving
+//! `parked` for the first wakeup from elsewhere. An `EventLoop` may move
+//! between a turn and its `next_sleep`, so no thread is the host's there.
 //!
 //! A turn that follows a driver turn which left work ready, with no task run
 //! in between, has nothing new to find and skips the driver, so a park that
@@ -69,15 +70,19 @@ impl Handle {
 
     /// The host may sleep from here: a wakeup on any thread notifies it.
     pub(crate) fn end_host_busy(&self) {
-        self.shared.host_busy_on.store(0, Relaxed);
+        if self.local_tid.is_some() {
+            self.shared.host_busy_on.store(0, Relaxed);
+        }
     }
 
-    /// Whether this is the host's thread between a turn and its next
-    /// `next_sleep` or park. Only that thread stores its own id, so a
-    /// relaxed load that matches it is current.
+    /// Whether this is the thread of a `LocalEventLoop` between a turn and
+    /// its next `next_sleep` or park. The loop never leaves its thread, so
+    /// a relaxed load there is current, and no other thread's id is stored.
     pub(crate) fn is_host_busy_here(&self) -> bool {
-        let busy = self.shared.host_busy_on.load(Relaxed);
-        busy != 0 && context::thread_id().is_ok_and(|id| id.as_u64() == busy)
+        self.local_tid.is_some() && {
+            let busy = self.shared.host_busy_on.load(Relaxed);
+            busy != 0 && context::thread_id().is_ok_and(|id| id.as_u64() == busy)
+        }
     }
 
     /// Whether a remote wakeup has queued tasks, or an `Unparker` has woken
@@ -153,8 +158,10 @@ impl<'a> Turn<'a> {
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
         self.handle.set_host_idle();
-        if let Ok(id) = context::thread_id() {
-            self.handle.shared.host_busy_on.store(id.as_u64(), Relaxed);
+        if self.handle.local_tid.is_some() {
+            if let Ok(id) = context::thread_id() {
+                self.handle.shared.host_busy_on.store(id.as_u64(), Relaxed);
+            }
         }
     }
 }

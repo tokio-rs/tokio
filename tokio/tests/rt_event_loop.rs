@@ -338,8 +338,8 @@ fn wake_from_another_thread_is_readable() {
 
 #[cfg(unix)]
 #[test]
-fn wake_on_the_host_thread_after_a_tick_is_reported_by_next_sleep() {
-    let mut el = event_loop();
+fn wake_on_a_local_loops_thread_after_a_tick_is_reported_by_next_sleep() {
+    let mut el = local_event_loop();
     let (tx, rx) = oneshot::channel::<u32>();
     let jh = el.handle().spawn(async move { rx.await.unwrap() });
     assert_eq!(el.tick(64), 1);
@@ -357,6 +357,20 @@ fn wake_on_the_host_thread_after_a_tick_is_reported_by_next_sleep() {
     let jh = el.handle().spawn(async move { rx.await.unwrap() });
     el.drain();
     tx.send(8).unwrap();
+    assert!(el.readable_now());
+    el.pump_fd(|| jh.is_finished());
+}
+
+#[cfg(unix)]
+#[test]
+fn wake_on_a_sendable_loops_thread_after_a_tick_is_readable() {
+    let mut el = event_loop();
+    let (tx, rx) = oneshot::channel::<u32>();
+    let jh = el.handle().spawn(async move { rx.await.unwrap() });
+    assert_eq!(el.tick(64), 1);
+    // The loop may move to another thread before its `next_sleep`, so a wake
+    // on this one notifies as any other does.
+    tx.send(7).unwrap();
     assert!(el.readable_now());
     el.pump_fd(|| jh.is_finished());
 }

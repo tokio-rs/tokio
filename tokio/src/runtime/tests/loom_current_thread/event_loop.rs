@@ -87,3 +87,34 @@ fn spawn_around_park_returns() {
         spawner.join().unwrap();
     });
 }
+
+/// A spawn from the thread that last ticked the loop, after the loop has
+/// moved to another host thread.
+#[test]
+fn spawn_from_previous_host_thread_is_never_lost() {
+    loom::model(|| {
+        let notified = Arc::new(AtomicBool::new(false));
+        let mut event_loop = Builder::new_current_thread()
+            .on_work_available({
+                let notified = notified.clone();
+                move || notified.store(true, SeqCst)
+            })
+            .build_event_loop()
+            .unwrap();
+        event_loop.tick(usize::MAX);
+        notified.store(false, SeqCst);
+        let handle = event_loop.handle().clone();
+        // The loop outlives the spawn: one into a loop that is shut down is
+        // dropped, not lost.
+        let next_host = thread::spawn(move || {
+            let reported = event_loop.next_sleep() == Some(Duration::ZERO);
+            (reported, event_loop)
+        });
+        handle.spawn(async {});
+        let (reported, _event_loop) = next_host.join().unwrap();
+        assert!(
+            reported || notified.load(SeqCst),
+            "spawn from previous host thread was neither reported by next_sleep nor notified"
+        );
+    });
+}
