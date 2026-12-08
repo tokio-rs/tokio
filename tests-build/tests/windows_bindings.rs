@@ -1,5 +1,3 @@
-#![cfg(windows)]
-
 #[test]
 fn generate_windows_bindings() {
     let output = concat!(env!("CARGO_MANIFEST_DIR"), "/../tokio/src/windows.rs");

@@ -15,8 +15,6 @@ tokio = { version = "1.0.0", path = "../tokio", optional = true }
 
 [dev-dependencies]
 trybuild = "1.0"
-
-[target.'cfg(windows)'.dev-dependencies]
 windows-bindgen = "0.103"
 
 [lints]
