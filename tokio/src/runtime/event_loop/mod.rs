@@ -28,6 +28,7 @@ use crate::util::rand::RngSeed;
 use crate::util::trace::SpawnMeta;
 
 use std::future::Future;
+use std::mem;
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
 use std::time::Duration;
@@ -196,8 +197,9 @@ struct Core<R> {
     /// Whether the last tick or park left tasks in the local queue. The
     /// local queue only changes while the loop is ticked or parked.
     local_ready: bool,
-    /// Whether the driver's last turn left tasks ready and the tick that
-    /// runs them is yet to come: that tick does not turn the driver again.
+    /// Whether the last turn was of the driver alone, in a park or a
+    /// zero-task tick, and left tasks ready: the tick that runs them does
+    /// not turn the driver again.
     driver_fresh: bool,
     /// The random number generator's state between turns.
     rng_seed: RngSeed,
@@ -247,16 +249,18 @@ impl<R: Scheduler> Core<R> {
     fn tick(&mut self, max_tasks: usize) -> usize {
         let runtime = &self.runtime;
         let handle = runtime.handle();
+        // A zero-task tick is for the driver's turn, so it always takes it.
+        let driver_fresh = mem::take(&mut self.driver_fresh);
+        let poll = max_tasks == 0 || !driver_fresh;
         let (ran, local_ready) = host_turn(|| {
             context::enter_runtime_with_seed(&handle.inner, false, &mut self.rng_seed, |_| {
-                runtime.current_thread().tick(
-                    handle.inner.as_current_thread(),
-                    max_tasks,
-                    &mut self.driver_fresh,
-                )
+                runtime
+                    .current_thread()
+                    .tick(handle.inner.as_current_thread(), poll, max_tasks)
             })
         });
         self.local_ready = local_ready;
+        self.driver_fresh = max_tasks == 0 && self.has_ready_tasks();
         ran
     }
 
@@ -265,12 +269,17 @@ impl<R: Scheduler> Core<R> {
         let handle = runtime.handle();
         self.local_ready =
             context::enter_runtime_with_seed(&handle.inner, false, &mut self.rng_seed, |_| {
-                runtime.current_thread().park(
-                    handle.inner.as_current_thread(),
-                    timeout,
-                    &mut self.driver_fresh,
-                )
+                runtime
+                    .current_thread()
+                    .park(handle.inner.as_current_thread(), timeout)
             });
+        self.driver_fresh = self.has_ready_tasks();
+    }
+
+    /// Whether tasks are queued. An `Unparker::unpark` is work for
+    /// `next_sleep` to report, with no task to run for it.
+    fn has_ready_tasks(&self) -> bool {
+        self.local_ready || self.handle().inner.as_current_thread().has_remote_tasks()
     }
 
     fn next_sleep(&self) -> Option<Duration> {
@@ -334,10 +343,9 @@ macro_rules! event_loop_methods {
 
         /// Polls the I/O driver without blocking, then polls up to
         /// `max_tasks` ready tasks. Returns the number of tasks polled.
-        /// The driver is not polled when its last poll, in a
-        /// [`park`](Self::park) or a tick, left tasks ready that have yet
-        /// to run: this tick runs those. `max_tasks == 0` always polls the
-        /// driver, and runs no tasks.
+        /// The driver is not polled straight after a [`park`](Self::park)
+        /// or a zero-task tick that left tasks ready: this tick runs those.
+        /// `max_tasks == 0` always polls the driver, and runs no tasks.
         ///
         /// Call this on a wakeup or when [`next_sleep`](Self::next_sleep) has
         /// elapsed, and again while `next_sleep` is `Some(ZERO)`. A wakeup
@@ -417,8 +425,7 @@ macro_rules! event_loop_methods {
         /// Waits in the driver for `min(timeout, next_sleep())`, dispatching
         /// I/O readiness, signals and due timers to the tasks that wait on
         /// them, but running none: the next [`tick`](Self::tick) does. With
-        /// tasks ready, it returns at once, after polling the driver unless
-        /// its last poll left those tasks ready. A
+        /// tasks ready, it polls the driver without waiting. A
         /// `timeout` of `None` waits indefinitely for a wakeup or a timer;
         /// with neither pending (no tasks, no I/O driver) only an `Unparker`
         /// can end it.
