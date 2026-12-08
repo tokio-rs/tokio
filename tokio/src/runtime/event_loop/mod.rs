@@ -59,9 +59,9 @@ fn host_turn<R>(f: impl FnOnce() -> R) -> R {
 /// }
 /// ```
 ///
-/// The host's `max_tasks` bounds each batch. The builder's
-/// `event_interval` bounds how many tasks run between turns of the driver
-/// while tasks are ready, as on a native runtime.
+/// Each tick turns the driver once and then runs one batch, bounded by the
+/// host's `max_tasks`. The builder's `event_interval` does not apply: the
+/// host chooses how many tasks run between turns of the driver.
 ///
 /// Tasks are submitted through the [`Handle`] from any thread, and run in
 /// batches from those ticks. [`Handle::block_on`] from another thread works
@@ -324,9 +324,10 @@ macro_rules! event_loop_methods {
 
         /// Polls the I/O driver without blocking, then polls up to
         /// `max_tasks` ready tasks. Returns the number of tasks polled.
-        /// While tasks are ready, the driver is polled only once
-        /// `event_interval` tasks have run since it last was.
-        /// `max_tasks == 0` drains the driver without running any tasks.
+        /// The driver is not polled again while the tasks that its last
+        /// poll left ready, in a [`park`](Self::park) or a tick, have yet
+        /// to run. `max_tasks == 0` always polls the driver, and runs no
+        /// tasks.
         ///
         /// Call this on a wakeup or when [`next_sleep`](Self::next_sleep) has
         /// elapsed, and again while `next_sleep` is `Some(ZERO)`. A wakeup
@@ -380,7 +381,9 @@ macro_rules! event_loop_methods {
         /// while it has pending events: I/O readiness and signals directly,
         /// and the first spawn, wake from another thread, nearer timer or
         /// [`Unparker::unpark`] of an idle period through the driver's
-        /// waker. It is level-triggered; a tick consumes the events.
+        /// waker. It stays readable while events are pending, and a tick
+        /// may leave some, so the host must watch it level-triggered: an
+        /// edge-triggered watch is not notified again of what a tick left.
         ///
         /// It is `None` without the I/O driver, and on a target whose reactor
         /// has no descriptor to expose. A host that needs a descriptor there
@@ -402,8 +405,8 @@ macro_rules! event_loop_methods {
         /// Waits in the driver for `min(timeout, next_sleep())`, dispatching
         /// I/O readiness, signals and due timers to the tasks that wait on
         /// them, but running none: the next [`tick`](Self::tick) does. With
-        /// tasks ready, it returns at once, polling the driver only once
-        /// `event_interval` tasks have run since it last did. A
+        /// tasks ready, it returns at once, after polling the driver unless
+        /// its last poll left those tasks ready. A
         /// `timeout` of `None` waits indefinitely for a wakeup or a timer;
         /// with neither pending (no tasks, no I/O driver) only an `Unparker`
         /// can end it.
