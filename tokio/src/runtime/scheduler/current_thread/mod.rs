@@ -116,9 +116,10 @@ struct Shared {
     /// remote wakeups are coalesced.
     parked: AtomicBool,
 
-    /// The thread of a host event loop between a turn and its next
+    /// The thread of a `LocalEventLoop` between a turn and its next
     /// `next_sleep` or park, or 0. A wakeup on that thread does not unpark:
-    /// the host is running, and re-checks for work before it sleeps.
+    /// the host is running, and re-checks for work before it sleeps. Only
+    /// that thread reads or writes it.
     #[cfg(tokio_unstable)]
     host_busy_on: AtomicU64,
 

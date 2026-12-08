@@ -1289,7 +1289,8 @@ impl Builder {
         /// for I/O readiness on a runtime with the I/O driver enabled; there
         /// the host waits on [`event_fd`] (or in [`park`]) for I/O. It is
         /// invoked once per idle period, for the first such wakeup after a
-        /// tick or park returns; a wakeup during a tick is reported by
+        /// tick or park returns; a wakeup during a tick, or on the thread of
+        /// a [`LocalEventLoop`] before its next `next_sleep`, is reported by
         /// [`next_sleep`] instead, so a host that ticks until that is not
         /// `Some(ZERO)` sees each transition from idle to having work once.
         ///
@@ -1311,6 +1312,7 @@ impl Builder {
         /// [`event_fd`]: crate::runtime::EventLoop::event_fd
         /// [`park`]: crate::runtime::EventLoop::park
         /// [`next_sleep`]: crate::runtime::EventLoop::next_sleep
+        /// [`LocalEventLoop`]: crate::runtime::LocalEventLoop
         pub fn on_work_available<F>(&mut self, f: F) -> &mut Self
         where
             F: Fn() + Send + Sync + 'static,

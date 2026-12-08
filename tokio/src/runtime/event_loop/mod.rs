@@ -363,11 +363,12 @@ macro_rules! event_loop_methods {
         /// registered from another thread, or by a `Handle::block_on`
         /// elsewhere, wakes the host so that it does.
         ///
-        /// A wakeup that arrives while the loop is being ticked, or on the
-        /// host's thread after a tick, is reported here only, not by the
-        /// descriptor or [`on_work_available`], so the host must call this
-        /// after its own work and tick until it is no longer `Some(ZERO)`
-        /// before waiting.
+        /// A wakeup that arrives while the loop is being ticked is reported
+        /// here only, not by the descriptor or [`on_work_available`]. So is
+        /// one made on the thread of a [`LocalEventLoop`] after a tick and
+        /// before this is next called, by the host's own work: that thread
+        /// cannot be asleep. The host must call this after its own work and
+        /// tick until it is no longer `Some(ZERO)` before waiting.
         ///
         /// [`on_work_available`]: crate::runtime::Builder::on_work_available
         pub fn next_sleep(&self) -> Option<Duration> {
@@ -470,8 +471,8 @@ impl LocalEventLoop {
         }
     }
 
-    /// Spawns a future onto the runtime. It is queued, and the host
-    /// notified; it never runs before `spawn_local` returns.
+    /// Spawns a future onto the runtime. It is queued for a tick, and
+    /// never runs before `spawn_local` returns.
     ///
     /// Unlike [`Handle::spawn`], the future may be `!Send`: the event loop is
     /// `!Send`, so it is only ever polled on this thread.
