@@ -728,6 +728,7 @@ fn store_local_set_in_thread_local_with_runtime() {
 }
 
 // Regression test for <https://github.com/tokio-rs/tokio/issues/8866>.
+#[cfg(panic = "unwind")]
 #[cfg(not(target_os = "wasi"))] // Wasi doesn't support panic recovery
 #[test]
 fn wake_by_val_does_not_leak_when_local_set_waker_panics() {
