@@ -727,6 +727,61 @@ fn store_local_set_in_thread_local_with_runtime() {
     });
 }
 
+// Regression test for <https://github.com/tokio-rs/tokio/issues/8866>.
+#[cfg(not(target_os = "wasi"))] // Wasi doesn't support panic recovery
+#[test]
+fn wake_by_val_does_not_leak_when_local_set_waker_panics() {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::panic::{self, AssertUnwindSafe};
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct PanicsOnWake;
+    impl Wake for PanicsOnWake {
+        fn wake(self: Arc<Self>) {
+            panic!("LocalSet waker panics on wake");
+        }
+    }
+
+    struct Noop;
+    impl Wake for Noop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    let rt = rt();
+    let _enter = rt.enter();
+
+    let mut local = LocalSet::new();
+    let slot = Rc::new(RefCell::new(None::<Waker>));
+    let task_slot = slot.clone();
+    local.spawn_local(std::future::poll_fn(move |cx| {
+        *task_slot.borrow_mut() = Some(cx.waker().clone());
+        Poll::<()>::Pending
+    }));
+
+    // Poll the LocalSet once with a waker that panics on wake.
+    let panicking_waker = Waker::from(Arc::new(PanicsOnWake));
+    let _ = Pin::new(&mut local).poll(&mut Context::from_waker(&panicking_waker));
+
+    // Waking the task by value notifies the LocalSet, whose waker panics.
+    let task_waker = slot.borrow_mut().take().unwrap();
+    let res = panic::catch_unwind(AssertUnwindSafe(move || task_waker.wake()));
+    assert!(res.is_err());
+
+    // Poll the LocalSet once more with a tracked waker, then drop it.
+    let tracker = Arc::new(Noop);
+    let tracked_waker = Waker::from(tracker.clone());
+    let _ = Pin::new(&mut local).poll(&mut Context::from_waker(&tracked_waker));
+    drop(tracked_waker);
+    drop(slot.borrow_mut().take());
+    drop(local);
+
+    assert_eq!(Arc::strong_count(&tracker), 1);
+}
+
 #[cfg(tokio_unstable)]
 mod unstable {
     use tokio::runtime::UnhandledPanic;
