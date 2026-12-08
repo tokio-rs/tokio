@@ -361,6 +361,71 @@ fn wake_on_the_host_thread_after_a_tick_is_reported_by_next_sleep() {
     el.pump_fd(|| jh.is_finished());
 }
 
+/// A task that completes once its socket is readable, and the peer to write.
+#[cfg(unix)]
+fn reader(el: &EventLoop) -> (tokio::task::JoinHandle<()>, std::os::unix::net::UnixStream) {
+    let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+    a.set_nonblocking(true).unwrap();
+    let _enter = el.enter();
+    let a = tokio::net::UnixStream::from_std(a).unwrap();
+    let jh = el
+        .handle()
+        .spawn(async move { a.readable().await.unwrap() });
+    (jh, b)
+}
+
+#[cfg(unix)]
+#[test]
+fn every_tick_turns_the_driver_while_tasks_stay_ready() {
+    use std::io::Write;
+
+    let mut el = event_loop();
+    el.handle().spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    });
+    let (jh, mut peer) = reader(&el);
+    assert_eq!(el.tick(64), 2);
+    peer.write_all(b"x").unwrap();
+    // Two tasks have run since the driver's last turn.
+    assert_eq!(el.tick(64), 2);
+    assert!(jh.is_finished());
+}
+
+#[cfg(unix)]
+#[test]
+fn tick_after_a_park_that_woke_tasks_runs_them_first() {
+    use std::io::Write;
+
+    let mut el = event_loop();
+    let (first, mut first_peer) = reader(&el);
+    let (second, mut second_peer) = reader(&el);
+    el.drain();
+    first_peer.write_all(b"x").unwrap();
+    el.park(None);
+    second_peer.write_all(b"x").unwrap();
+    // The park's turn of the driver is the tick's: it runs what that woke.
+    assert_eq!(el.tick(64), 1);
+    assert!(first.is_finished() && !second.is_finished());
+    assert_eq!(el.tick(64), 1);
+    assert!(second.is_finished());
+}
+
+#[cfg(unix)]
+#[test]
+fn tick_after_a_park_that_woke_nothing_turns_the_driver() {
+    use std::io::Write;
+
+    let mut el = event_loop();
+    let (jh, mut peer) = reader(&el);
+    el.drain();
+    el.park(Some(Duration::from_millis(1)));
+    peer.write_all(b"x").unwrap();
+    assert_eq!(el.tick(64), 1);
+    assert!(jh.is_finished());
+}
+
 #[test]
 fn tick_zero_turns_the_driver_with_ready_work() {
     let mut el = event_loop();

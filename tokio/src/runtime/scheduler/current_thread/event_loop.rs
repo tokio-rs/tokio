@@ -16,10 +16,9 @@
 //! for work before it sleeps, so the wakeup only queues, leaving `parked`
 //! for the first wakeup from elsewhere.
 //!
-//! While work is ready, a turn polls the driver only once `event_interval`
-//! tasks have run since it last did, as a native runtime does between
-//! batches, so a park that wakes for I/O and the tick that follows it turn
-//! the driver once.
+//! A turn that follows a driver turn which left work ready, with no task run
+//! in between, has nothing new to find and skips the driver, so a park that
+//! wakes for I/O and the tick that follows it turn the driver once.
 
 use super::{Context, Core, CoreGuard, CurrentThread, Handle};
 use crate::loom::sync::Arc;
@@ -118,6 +117,7 @@ impl Context {
                 break;
             };
             let task = handle.shared.owned.assert_owner(task);
+            core.driver_fresh = false;
             core = self.run_task(task, core);
             ran += 1;
         }
@@ -159,29 +159,20 @@ impl Drop for Turn<'_> {
     }
 }
 
-impl Context {
-    /// Whether ready work lets this turn skip the driver: it was polled
-    /// fewer than `event_interval` tasks ago and has not been unparked
-    /// since, which would leave its descriptor readable.
-    fn driver_is_fresh(&self, core: &Core, turn: &Turn<'_>) -> bool {
-        (turn.unparked || self.has_pending_work(core))
-            && core.tick.wrapping_sub(core.driver_tick) < self.handle.shared.config.event_interval
-            && !self.handle.shared.driver_unparked.load(Acquire)
-    }
-}
-
 impl CoreGuard<'_> {
     fn tick(self, max_tasks: usize) -> (usize, bool) {
         let ret = self.enter(|core, context| {
             let handle = &context.handle;
-            let turn = Turn::begin(handle);
+            let _turn = Turn::begin(handle);
             // The driver's turn: I/O readiness and due timers, ahead of the
             // batch that consumes what they wake. A zero-task tick always
             // drains it.
-            let core = if max_tasks > 0 && context.driver_is_fresh(&core, &turn) {
+            let core = if max_tasks > 0 && core.driver_fresh {
                 core
             } else {
-                context.park_yield(core, handle)
+                let mut core = context.park_yield(core, handle);
+                core.driver_fresh = context.has_pending_work(&core);
+                core
             };
             let (core, ran) = context.run_batch(core, max_tasks);
             let local = !core.tasks.is_empty();
@@ -200,7 +191,7 @@ impl CoreGuard<'_> {
         self.enter(|core, context| {
             let handle = &context.handle;
             let turn = Turn::begin(handle);
-            if context.driver_is_fresh(&core, &turn) {
+            if core.driver_fresh {
                 let local = !core.tasks.is_empty();
                 return (core, local);
             }
@@ -260,6 +251,7 @@ impl Context {
         }
 
         core.driver = Some(driver);
+        core.driver_fresh = self.has_pending_work(&core);
         let local = !core.tasks.is_empty();
         (core, local)
     }

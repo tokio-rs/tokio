@@ -20,8 +20,6 @@ use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::mem::ManuallyDrop;
 use std::pin::Pin;
-#[cfg(tokio_unstable)]
-use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use std::task::Poll::{Pending, Ready};
 use std::task::{RawWaker, RawWakerVTable, Waker};
@@ -82,9 +80,10 @@ struct Core {
     /// Current tick
     tick: u32,
 
-    /// `tick` at the last driver turn.
+    /// Whether a host event loop's last driver turn left work ready and no
+    /// task has run since, so that the next turn has nothing new to find.
     #[cfg(tokio_unstable)]
-    driver_tick: u32,
+    driver_fresh: bool,
 
     /// Runtime driver
     ///
@@ -122,11 +121,6 @@ struct Shared {
     /// the host is running, and re-checks for work before it sleeps.
     #[cfg(tokio_unstable)]
     host_busy_on: AtomicU64,
-
-    /// Whether the driver was unparked since its last turn, so that its
-    /// descriptor is readable until the next turn consumes the wakeup.
-    #[cfg(tokio_unstable)]
-    driver_unparked: AtomicBool,
 
     /// Scheduler configuration options
     config: Config,
@@ -205,8 +199,6 @@ impl CurrentThread {
                 parked: AtomicBool::new(false),
                 #[cfg(tokio_unstable)]
                 host_busy_on: AtomicU64::new(0),
-                #[cfg(tokio_unstable)]
-                driver_unparked: AtomicBool::new(false),
                 config,
                 scheduler_metrics: SchedulerMetrics::new(),
                 worker_metrics,
@@ -222,7 +214,7 @@ impl CurrentThread {
             tasks: VecDeque::with_capacity(INITIAL_CAPACITY),
             tick: 0,
             #[cfg(tokio_unstable)]
-            driver_tick: 0,
+            driver_fresh: false,
             driver: Some(driver),
             metrics: MetricsBatch::new(&handle.shared.worker_metrics),
             global_queue_interval,
@@ -532,13 +524,6 @@ impl Context {
         driver: &mut Driver,
         duration: Option<Duration>,
     ) -> Box<Core> {
-        #[cfg(tokio_unstable)]
-        let core = {
-            let mut core = core;
-            core.driver_tick = core.tick;
-            handle.shared.driver_unparked.store(false, Relaxed);
-            core
-        };
         let (core, ()) = self.enter(core, || {
             match duration {
                 Some(dur) => driver.park_timeout(&handle.driver, dur),
@@ -740,8 +725,6 @@ impl Handle {
             return;
         }
         if self.shared.parked.swap(false, AcqRel) {
-            #[cfg(tokio_unstable)]
-            self.shared.driver_unparked.store(true, Release);
             self.driver.unpark();
 
             #[cfg(tokio_unstable)]
