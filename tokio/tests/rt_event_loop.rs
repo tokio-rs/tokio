@@ -426,6 +426,55 @@ fn tick_after_a_park_that_woke_tasks_runs_them_first() {
     assert!(second.is_finished());
 }
 
+/// Parks until an `Unparker::unpark` from another thread ends the park, with
+/// no task ready: it is not work that a turn of the driver left for a tick.
+fn park_until_unparked(el: &mut EventLoop) {
+    let unparker = el.unparker();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(5));
+        unparker.unpark();
+    });
+    el.park(None);
+    t.join().unwrap();
+}
+
+/// Ticks and parks until `done`, which takes a turn of the driver.
+fn pump_until_driven(el: &mut EventLoop, mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the driver is not being turned"
+        );
+        el.tick(64);
+        el.park(Some(Duration::from_millis(1)));
+    }
+}
+
+#[test]
+fn timer_fires_after_an_unpark_during_a_park() {
+    let mut el = event_loop();
+    let jh = el.handle().spawn(async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    });
+    el.drain();
+    park_until_unparked(&mut el);
+    pump_until_driven(&mut el, || jh.is_finished());
+}
+
+#[cfg(unix)]
+#[test]
+fn io_is_ready_after_an_unpark_during_a_park() {
+    use std::io::Write;
+
+    let mut el = event_loop();
+    let (jh, mut peer) = reader(&el);
+    el.drain();
+    park_until_unparked(&mut el);
+    peer.write_all(b"x").unwrap();
+    pump_until_driven(&mut el, || jh.is_finished());
+}
+
 #[cfg(unix)]
 #[test]
 fn tick_after_a_park_that_woke_nothing_turns_the_driver() {

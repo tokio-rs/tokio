@@ -59,9 +59,9 @@ fn host_turn<R>(f: impl FnOnce() -> R) -> R {
 /// }
 /// ```
 ///
-/// Each tick turns the driver once and then runs one batch, bounded by the
-/// host's `max_tasks`. The builder's `event_interval` does not apply: the
-/// host chooses how many tasks run between turns of the driver.
+/// A tick turns the driver and then runs one batch, bounded by the host's
+/// `max_tasks`. The builder's `event_interval` does not apply: the host
+/// chooses how many tasks run between turns of the driver.
 ///
 /// Tasks are submitted through the [`Handle`] from any thread, and run in
 /// batches from those ticks. [`Handle::block_on`] from another thread works
@@ -70,8 +70,8 @@ fn host_turn<R>(f: impl FnOnce() -> R) -> R {
 /// `!Send` counterpart with [`spawn_local`](LocalEventLoop::spawn_local).
 ///
 /// Dropping the `EventLoop` shuts the runtime down as dropping a `Runtime`
-/// does. The descriptor is closed with it, so the host must remove it from
-/// its set first.
+/// does. The descriptor may be closed with it, so the host must remove it
+/// from its set first.
 ///
 /// # Examples
 ///
@@ -96,7 +96,9 @@ fn host_turn<R>(f: impl FnOnce() -> R) -> R {
 ///     let fd = el.event_fd().expect("the I/O driver is enabled");
 ///     let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
 ///     // Rounded up: a timeout truncated to zero would spin until the timer.
-///     let timeout = el.next_sleep().map_or(-1, |t| t.as_nanos().div_ceil(1_000_000) as i32);
+///     let timeout = el.next_sleep().map_or(-1, |t| {
+///         t.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+///     });
 ///     unsafe { libc::poll(&mut pfd, 1, timeout) };
 ///     loop {
 ///         el.tick(64);
@@ -194,6 +196,9 @@ struct Core<R> {
     /// Whether the last tick or park left tasks in the local queue. The
     /// local queue only changes while the loop is ticked or parked.
     local_ready: bool,
+    /// Whether the driver's last turn left tasks ready and the tick that
+    /// runs them is yet to come: that tick does not turn the driver again.
+    driver_fresh: bool,
     /// The random number generator's state between turns.
     rng_seed: RngSeed,
 }
@@ -230,6 +235,7 @@ impl<R: Scheduler> Core<R> {
         Core {
             runtime,
             local_ready: false,
+            driver_fresh: false,
             rng_seed,
         }
     }
@@ -243,9 +249,11 @@ impl<R: Scheduler> Core<R> {
         let handle = runtime.handle();
         let (ran, local_ready) = host_turn(|| {
             context::enter_runtime_with_seed(&handle.inner, false, &mut self.rng_seed, |_| {
-                runtime
-                    .current_thread()
-                    .tick(handle.inner.as_current_thread(), max_tasks)
+                runtime.current_thread().tick(
+                    handle.inner.as_current_thread(),
+                    max_tasks,
+                    &mut self.driver_fresh,
+                )
             })
         });
         self.local_ready = local_ready;
@@ -257,9 +265,11 @@ impl<R: Scheduler> Core<R> {
         let handle = runtime.handle();
         self.local_ready =
             context::enter_runtime_with_seed(&handle.inner, false, &mut self.rng_seed, |_| {
-                runtime
-                    .current_thread()
-                    .park(handle.inner.as_current_thread(), timeout)
+                runtime.current_thread().park(
+                    handle.inner.as_current_thread(),
+                    timeout,
+                    &mut self.driver_fresh,
+                )
             });
     }
 
@@ -324,10 +334,10 @@ macro_rules! event_loop_methods {
 
         /// Polls the I/O driver without blocking, then polls up to
         /// `max_tasks` ready tasks. Returns the number of tasks polled.
-        /// The driver is not polled again while the tasks that its last
-        /// poll left ready, in a [`park`](Self::park) or a tick, have yet
-        /// to run. `max_tasks == 0` always polls the driver, and runs no
-        /// tasks.
+        /// The driver is not polled when its last poll, in a
+        /// [`park`](Self::park) or a tick, left tasks ready that have yet
+        /// to run: this tick runs those. `max_tasks == 0` always polls the
+        /// driver, and runs no tasks.
         ///
         /// Call this on a wakeup or when [`next_sleep`](Self::next_sleep) has
         /// elapsed, and again while `next_sleep` is `Some(ZERO)`. A wakeup
@@ -365,10 +375,11 @@ macro_rules! event_loop_methods {
         ///
         /// A wakeup that arrives while the loop is being ticked is reported
         /// here only, not by the descriptor or [`on_work_available`]. So is
-        /// one made on the thread of a [`LocalEventLoop`] after a tick and
-        /// before this is next called, by the host's own work: that thread
-        /// cannot be asleep. The host must call this after its own work and
-        /// tick until it is no longer `Some(ZERO)` before waiting.
+        /// one made on the thread of a [`LocalEventLoop`] after a tick or
+        /// park and before this is next called, by the host's own work:
+        /// that thread cannot be asleep. The host must call this after its
+        /// own work and tick until it is no longer `Some(ZERO)` before
+        /// waiting.
         ///
         /// [`on_work_available`]: crate::runtime::Builder::on_work_available
         pub fn next_sleep(&self) -> Option<Duration> {
