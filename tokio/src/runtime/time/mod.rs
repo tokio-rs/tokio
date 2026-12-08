@@ -296,8 +296,7 @@ impl Handle {
             lock.next_wake =
                 next.map(|t| NonZeroU64::new(t).unwrap_or_else(|| NonZeroU64::new(1).unwrap()));
             drop(lock);
-            let now = self.time_source().now(clock);
-            Some(self.time_source().tick_to_duration(next?.saturating_sub(now)))
+            Some(self.time_source().duration_until_tick(next?, clock.now()))
         }
     }
 
