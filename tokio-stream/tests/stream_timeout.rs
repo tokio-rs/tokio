@@ -115,3 +115,19 @@ async fn duration_max_does_not_overflow() {
 
     assert_ready_eq!(stream.poll_next(), Some(Ok(1)));
 }
+
+#[tokio::test(start_paused = true)]
+async fn cancels_deadline_at_end_of_stream() {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx).timeout(ms(100));
+    let mut stream = task::spawn(stream);
+
+    assert_pending!(stream.poll_next());
+
+    drop(tx);
+    assert_ready_eq!(stream.poll_next(), None);
+    assert!(!stream.is_woken());
+
+    sleep(ms(200)).await;
+    assert!(!stream.is_woken());
+}
