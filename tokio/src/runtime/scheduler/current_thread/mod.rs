@@ -80,11 +80,6 @@ struct Core {
     /// Current tick
     tick: u32,
 
-    /// Whether a host event loop's last driver turn left work ready and no
-    /// task has run since, so that the next turn has nothing new to find.
-    #[cfg(tokio_unstable)]
-    driver_fresh: bool,
-
     /// Runtime driver
     ///
     /// The driver is removed before starting to park the thread
@@ -119,7 +114,7 @@ struct Shared {
     /// The thread of a `LocalEventLoop` between a turn and its next
     /// `next_sleep` or park, or 0. A wakeup on that thread does not unpark:
     /// the host is running, and re-checks for work before it sleeps. Only
-    /// that thread reads or writes it.
+    /// that thread writes it.
     #[cfg(tokio_unstable)]
     host_busy_on: AtomicU64,
 
@@ -214,8 +209,6 @@ impl CurrentThread {
         let core = AtomicCell::new(Some(Box::new(Core {
             tasks: VecDeque::with_capacity(INITIAL_CAPACITY),
             tick: 0,
-            #[cfg(tokio_unstable)]
-            driver_fresh: false,
             driver: Some(driver),
             metrics: MetricsBatch::new(&handle.shared.worker_metrics),
             global_queue_interval,
