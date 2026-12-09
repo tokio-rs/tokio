@@ -19,13 +19,18 @@ use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, EventLoop, LocalEventLoop, LocalOptions};
 use tokio::sync::oneshot;
 
+mod support {
+    pub mod event_loop;
+}
+
 const ZERO: Option<Duration> = Some(Duration::ZERO);
 
 /// The two event loop types, for tests that apply to both.
 trait Loop {
+    fn handle(&self) -> &tokio::runtime::Handle;
     fn tick(&mut self, max_tasks: usize) -> usize;
     fn next_sleep(&self) -> Option<Duration>;
-    fn park(&mut self, timeout: Option<Duration>);
+    fn park_and_tick(&mut self, timeout: Option<Duration>, max_tasks: usize) -> usize;
     #[cfg(unix)]
     fn event_fd(&self) -> Option<BorrowedFd<'_>>;
 }
@@ -33,14 +38,17 @@ trait Loop {
 macro_rules! impl_loop {
     ($t:ty) => {
         impl Loop for $t {
+            fn handle(&self) -> &tokio::runtime::Handle {
+                <$t>::handle(self)
+            }
             fn tick(&mut self, max_tasks: usize) -> usize {
                 <$t>::tick(self, max_tasks)
             }
             fn next_sleep(&self) -> Option<Duration> {
                 <$t>::next_sleep(self)
             }
-            fn park(&mut self, timeout: Option<Duration>) {
-                <$t>::park(self, timeout)
+            fn park_and_tick(&mut self, timeout: Option<Duration>, max_tasks: usize) -> usize {
+                <$t>::park_and_tick(self, timeout, max_tasks)
             }
             #[cfg(unix)]
             fn event_fd(&self) -> Option<BorrowedFd<'_>> {
@@ -70,7 +78,7 @@ trait Host {
     #[cfg(unix)]
     fn pump_fd(&mut self, done: impl FnMut() -> bool);
 
-    /// A host loop that blocks in `park`.
+    /// A host loop that blocks in `park_and_tick`.
     fn pump_park(&mut self, done: impl FnMut() -> bool);
 }
 
@@ -129,8 +137,7 @@ impl<L: Loop> Host for L {
         let start = Instant::now();
         while !done() {
             assert!(start.elapsed() < Duration::from_secs(5), "pump stalled");
-            self.park(Some(Duration::from_millis(100)));
-            self.drain();
+            self.park_and_tick(Some(Duration::from_millis(100)), 4);
         }
     }
 }
@@ -149,6 +156,32 @@ fn local_event_loop() -> LocalEventLoop {
         .unwrap()
 }
 
+/// On a paused clock, which only `wait` and a park move.
+fn paused_builder() -> Builder {
+    let mut builder = Builder::new_current_thread();
+    builder.enable_all().start_paused(true);
+    builder
+}
+
+fn paused_event_loop() -> EventLoop {
+    paused_builder().build_event_loop().unwrap()
+}
+
+fn paused_local_event_loop() -> LocalEventLoop {
+    paused_builder()
+        .build_local_event_loop(LocalOptions::default())
+        .unwrap()
+}
+
+/// The host's wait, on a paused clock: time passes because the test says so,
+/// so a timer is checked to the nanosecond and no test waits for one.
+fn wait(el: &impl Loop, duration: Duration) {
+    let _enter = el.handle().enter();
+    // The clock moves on the first poll; the rest is a yield.
+    let mut advance = tokio_test::task::spawn(tokio::time::advance(duration));
+    assert!(advance.poll().is_pending());
+}
+
 fn counter() -> (Arc<AtomicUsize>, impl Fn() + Send + Sync + 'static) {
     let n = Arc::new(AtomicUsize::new(0));
     let n2 = n.clone();
@@ -163,7 +196,7 @@ fn counter() -> (Arc<AtomicUsize>, impl Fn() + Send + Sync + 'static) {
 #[test]
 fn idle_is_not_readable() {
     let mut el = event_loop();
-    assert!(!el.readable(Duration::from_millis(20)));
+    assert!(!el.readable_now());
     assert_eq!(el.next_sleep(), None);
     assert_eq!(el.tick(64), 0, "a tick without a wakeup is harmless");
     assert_eq!(el.next_sleep(), None);
@@ -192,41 +225,36 @@ fn spawn_is_readable_and_queues_until_ticked() {
     assert_eq!(ran.load(SeqCst), 1);
     assert!(jh.is_finished());
     assert_eq!(el.next_sleep(), None);
-    assert!(
-        !el.readable(Duration::from_millis(20)),
-        "idle after the tick"
-    );
+    assert!(!el.readable_now(), "idle after the tick");
 }
 
 #[cfg(unix)]
 #[test]
 fn timer_is_a_timeout_not_a_readiness() {
-    let mut el = event_loop();
-    let start = Instant::now();
+    let mut el = paused_event_loop();
     let jh = el.handle().spawn(async {
         tokio::time::sleep(Duration::from_millis(50)).await;
     });
     assert_eq!(el.next_sleep(), ZERO, "the spawn is ready work");
     el.drain();
-    let timeout = el.next_sleep().expect("timer registered");
-    // Deadlines round up to the millisecond.
-    assert!(timeout <= Duration::from_millis(51), "{timeout:?}");
+    assert_eq!(el.next_sleep(), Some(Duration::from_millis(50)));
     assert!(
-        !el.readable(Duration::from_millis(10)),
+        !el.readable_now(),
         "a pending timer does not make the descriptor readable"
     );
 
-    el.pump_fd(|| jh.is_finished());
-    let elapsed = start.elapsed();
-    assert!(elapsed >= Duration::from_millis(50), "{elapsed:?}");
-    assert!(elapsed < Duration::from_millis(500), "{elapsed:?}");
+    wait(&el, Duration::from_millis(50));
+    assert!(!el.readable_now(), "nor does a due one");
+    assert_eq!(el.next_sleep(), ZERO);
+    el.drain();
+    assert!(jh.is_finished());
     assert_eq!(el.next_sleep(), None);
 }
 
 #[cfg(unix)]
 #[test]
 fn nearer_timer_from_another_thread_is_readable() {
-    let mut el = event_loop();
+    let mut el = paused_event_loop();
     el.handle().spawn(async {
         tokio::time::sleep(Duration::from_secs(10)).await;
     });
@@ -238,7 +266,7 @@ fn nearer_timer_from_another_thread_is_readable() {
         "{far:?}"
     );
     assert!(
-        !el.readable(Duration::from_millis(20)),
+        !el.readable_now(),
         "a timer registered from within a tick does not wake the driver"
     );
 
@@ -249,12 +277,13 @@ fn nearer_timer_from_another_thread_is_readable() {
         handle.block_on(async { tokio::time::sleep(Duration::from_millis(30)).await });
     });
     assert!(
-        el.readable(Duration::from_secs(1)),
+        el.readable(Duration::from_secs(10)),
         "a nearer timer wakes the host"
     );
     el.drain();
-    assert!(el.next_sleep().unwrap() <= Duration::from_millis(31));
-    el.pump_fd(|| t.is_finished());
+    assert_eq!(el.next_sleep(), Some(Duration::from_millis(30)));
+    wait(&el, Duration::from_millis(30));
+    el.drain();
     t.join().unwrap();
 }
 
@@ -265,7 +294,7 @@ fn nearer_timer_from_another_thread_is_readable() {
 #[cfg(unix)]
 #[test]
 fn nearer_timer_after_a_cancel_is_readable() {
-    let mut el = event_loop();
+    let mut el = paused_event_loop();
     let (release, released) = oneshot::channel::<()>();
     el.handle().spawn(async move {
         let sleep = tokio::time::sleep(Duration::from_millis(50));
@@ -279,10 +308,10 @@ fn nearer_timer_after_a_cancel_is_readable() {
         released.await.unwrap();
     });
     el.drain();
-    // A park with the timer registered: the driver records it as its next
-    // expiration.
+    // A turn of the driver with the timer registered: it records it as its
+    // next expiration.
     el.tick(0);
-    assert!(el.next_sleep().unwrap() <= Duration::from_millis(60));
+    assert_eq!(el.next_sleep(), Some(Duration::from_millis(50)));
 
     // The task drops the timer; the host now sees nothing to wait for.
     release.send(()).unwrap();
@@ -294,10 +323,18 @@ fn nearer_timer_after_a_cancel_is_readable() {
         handle.block_on(async { tokio::time::sleep(Duration::from_millis(75)).await });
     });
     assert!(
-        el.readable(Duration::from_secs(1)),
+        el.readable(Duration::from_secs(10)),
         "a timer nearer than the host's wait wakes the host"
     );
-    el.pump_fd(|| t.is_finished());
+    el.drain();
+    // By way of the wheel's cascade at 64ms.
+    let mut waited = Duration::ZERO;
+    while let Some(next) = el.next_sleep() {
+        wait(&el, next);
+        waited += next;
+        el.drain();
+    }
+    assert_eq!(waited, Duration::from_millis(75));
     t.join().unwrap();
 }
 
@@ -327,7 +364,7 @@ fn wake_from_another_thread_is_readable() {
     let (tx, rx) = oneshot::channel::<u32>();
     let jh = el.handle().spawn(async move { rx.await.unwrap() });
     el.drain();
-    assert!(!el.readable(Duration::from_millis(20)));
+    assert!(!el.readable_now());
 
     std::thread::spawn(move || tx.send(7).unwrap())
         .join()
@@ -407,9 +444,10 @@ fn every_tick_turns_the_driver_while_tasks_stay_ready() {
     assert!(jh.is_finished());
 }
 
+/// A tick turns the driver whatever the last turn left ready.
 #[cfg(unix)]
 #[test]
-fn tick_after_a_park_that_woke_tasks_runs_them_first() {
+fn tick_after_a_park_that_woke_tasks_turns_the_driver() {
     use std::io::Write;
 
     let mut el = event_loop();
@@ -419,71 +457,44 @@ fn tick_after_a_park_that_woke_tasks_runs_them_first() {
     first_peer.write_all(b"x").unwrap();
     el.park(None);
     second_peer.write_all(b"x").unwrap();
-    // The park's turn of the driver is the tick's: it runs what that woke.
-    assert_eq!(el.tick(64), 1);
-    assert!(first.is_finished() && !second.is_finished());
-    assert_eq!(el.tick(64), 1);
-    assert!(second.is_finished());
+    assert_eq!(el.tick(64), 2);
+    assert!(first.is_finished() && second.is_finished());
 }
 
-/// Parks until an `Unparker::unpark` from another thread ends the park, with
-/// no task ready: it is not work that a turn of the driver left for a tick.
-fn park_until_unparked(el: &mut EventLoop) {
-    let unparker = el.unparker();
-    let t = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(5));
-        unparker.unpark();
-    });
-    el.park(None);
+/// One turn of the driver, which waits, and then the batch it woke.
+#[cfg(unix)]
+#[test]
+fn park_and_tick_runs_what_its_wait_woke() {
+    use std::io::Write;
+
+    let mut el = event_loop();
+    let (jh, mut peer) = reader(&el);
+    el.drain();
+    let t = std::thread::spawn(move || peer.write_all(b"x").unwrap());
+    assert_eq!(el.park_and_tick(None, 64), 1);
+    assert!(jh.is_finished());
     t.join().unwrap();
+
+    // With a task ready it does not wait, and an unpark ends its wait.
+    let jh = el.handle().spawn(async {});
+    assert_eq!(el.park_and_tick(None, 64), 1);
+    assert!(jh.is_finished());
+    el.unparker().unpark();
+    assert_eq!(el.park_and_tick(None, 64), 0);
 }
 
-/// Ticks and parks until `done`, which takes a turn of the driver.
-fn pump_until_driven(el: &mut EventLoop, mut done: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !done() {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "the driver is not being turned"
-        );
-        el.tick(64);
-        el.park(Some(Duration::from_millis(1)));
-    }
-}
-
-#[test]
-fn timer_fires_after_an_unpark_during_a_park() {
-    let mut el = event_loop();
-    let jh = el.handle().spawn(async {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    });
-    el.drain();
-    park_until_unparked(&mut el);
-    pump_until_driven(&mut el, || jh.is_finished());
-}
-
+/// An unpark carries no task: the tick after the park it ends turns the
+/// driver as any other does.
 #[cfg(unix)]
 #[test]
-fn io_is_ready_after_an_unpark_during_a_park() {
+fn io_is_ready_after_an_unpark() {
     use std::io::Write;
 
     let mut el = event_loop();
     let (jh, mut peer) = reader(&el);
     el.drain();
-    park_until_unparked(&mut el);
-    peer.write_all(b"x").unwrap();
-    pump_until_driven(&mut el, || jh.is_finished());
-}
-
-#[cfg(unix)]
-#[test]
-fn tick_after_a_park_that_woke_nothing_turns_the_driver() {
-    use std::io::Write;
-
-    let mut el = event_loop();
-    let (jh, mut peer) = reader(&el);
-    el.drain();
-    el.park(Some(Duration::from_millis(1)));
+    el.unparker().unpark();
+    el.park(None);
     peer.write_all(b"x").unwrap();
     assert_eq!(el.tick(64), 1);
     assert!(jh.is_finished());
@@ -563,9 +574,34 @@ fn edge_triggered_host_is_told_of_events_a_turn_left() {
     assert_eq!(el.next_sleep(), None);
 }
 
+/// The host's wait takes the descriptor's edge, and the tick that answers it
+/// turns the driver, whatever the last turn left ready.
+#[cfg(target_os = "linux")]
+#[test]
+fn edge_taken_by_the_host_is_answered_by_a_tick() {
+    use std::io::Write;
+
+    let mut el = event_loop();
+    let (task, mut peer) = reader(&el);
+    el.drain();
+    let host = EdgeHost::new(&el);
+
+    let queued = el.handle().spawn(async {});
+    assert_eq!(el.tick(0), 0);
+    assert_eq!(el.next_sleep(), ZERO);
+    assert!(!host.wait(Duration::ZERO));
+    peer.write_all(b"x").unwrap();
+    assert!(host.wait(Duration::from_secs(10)));
+
+    el.drain();
+    assert!(queued.is_finished() && task.is_finished());
+    assert_eq!(el.next_sleep(), None);
+    assert!(!host.wait(Duration::ZERO));
+}
+
 #[test]
 fn tick_zero_turns_the_driver_with_ready_work() {
-    let mut el = event_loop();
+    let mut el = paused_event_loop();
     el.handle().spawn(async {
         loop {
             tokio::task::yield_now().await;
@@ -577,7 +613,7 @@ fn tick_zero_turns_the_driver_with_ready_work() {
         tokio_test::task::spawn(tokio::time::sleep(Duration::from_millis(1)))
     };
     assert!(sleep.poll().is_pending());
-    std::thread::sleep(Duration::from_millis(10));
+    wait(&el, Duration::from_millis(1));
     assert_eq!(el.tick(0), 0);
     assert!(
         sleep.is_woken(),
@@ -608,7 +644,7 @@ fn cross_loop_wake() {
     let jh_a = a.spawn_local(async move { rx.await.unwrap() });
     let jh_b = b.spawn_local(async move { tx.send(5).unwrap() });
     a.drain();
-    assert!(!a.readable(Duration::from_millis(20)));
+    assert!(!a.readable_now());
     b.drain();
     assert!(jh_b.is_finished());
     assert!(a.readable_now(), "woken by a task on the other loop");
@@ -686,7 +722,7 @@ fn io_readiness_is_readable() {
     });
     el.drain();
     let addr = addr_rx.recv().unwrap();
-    assert!(!el.readable(Duration::from_millis(20)), "nothing pending");
+    assert!(!el.readable_now(), "nothing pending");
 
     let mut sock = std::net::TcpStream::connect(addr).unwrap();
     assert!(
@@ -727,7 +763,7 @@ fn max_tasks_bounds_the_batch() {
             r.fetch_add(1, SeqCst);
         });
     }
-    assert_eq!(el.tick(0), 0, "drains the driver without running tasks");
+    assert_eq!(el.tick(0), 0, "turns the driver without running tasks");
     assert_eq!(ran.load(SeqCst), 0);
     assert_eq!(el.next_sleep(), ZERO);
     assert_eq!(el.tick(4), 4);
@@ -758,23 +794,6 @@ fn yields_report_ready_work() {
     }
     assert_eq!(turns.get(), 10);
     assert_eq!(el.next_sleep(), None);
-}
-
-#[test]
-fn nearer_timer_within_a_tick_is_reread() {
-    let mut el = event_loop();
-    el.handle().spawn(async {
-        tokio::time::sleep(Duration::from_secs(10)).await;
-    });
-    el.drain();
-    assert!(el.next_sleep().unwrap() > Duration::from_secs(1));
-
-    let jh = el.handle().spawn(async {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    });
-    el.drain();
-    assert!(el.next_sleep().unwrap() <= Duration::from_millis(21));
-    el.pump_park(|| jh.is_finished());
 }
 
 #[test]
@@ -828,42 +847,13 @@ fn tick_inside_a_runtime_panics() {
 // ===== park =====
 
 #[test]
-fn park_timeout_elapses() {
-    let mut el = event_loop();
-    let start = Instant::now();
-    let deadline = start + Duration::from_millis(30);
-    // The OS wait may return a little early; a host parks for what remains.
-    let mut parks = 0;
-    while Instant::now() < deadline {
-        el.park(Some(deadline - Instant::now()));
-        parks += 1;
-        assert!(parks < 10, "park returns at once");
-    }
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        start.elapsed()
-    );
-}
-
-#[test]
 fn park_returns_on_unpark_from_another_thread() {
     let mut el = event_loop();
+    // Nothing is armed, so only the unpark ends the park, before it or
+    // during it.
     let unparker = el.unparker();
-    let start = Instant::now();
-    let t = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        unparker.unpark();
-    });
-    // Nothing is armed, so only the unpark (or a spurious return) ends a park.
-    while start.elapsed() < Duration::from_millis(50) {
-        el.park(None);
-    }
-    assert!(
-        start.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        start.elapsed()
-    );
+    let t = std::thread::spawn(move || unparker.unpark());
+    el.park(None);
     t.join().unwrap();
 
     // An unpark before the park makes it return at once.
@@ -891,31 +881,6 @@ fn unpark_is_reported_by_next_sleep() {
     assert_eq!(el.next_sleep(), ZERO);
     el.park(None);
     assert_eq!(el.next_sleep(), None);
-}
-
-#[test]
-fn park_returns_on_timer_without_running_tasks() {
-    let mut el = event_loop();
-    let ran = Arc::new(AtomicUsize::new(0));
-    let r = ran.clone();
-    // The deadline is set when the tick first polls the sleep.
-    let start = Instant::now();
-    let jh = el.handle().spawn(async move {
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        r.fetch_add(1, SeqCst);
-    });
-    el.drain();
-    // A park may return spuriously (the OS wait a little early); the timer
-    // fires only once due.
-    while el.next_sleep() != ZERO {
-        el.park(None);
-        assert!(start.elapsed() < Duration::from_secs(1));
-    }
-    let elapsed = start.elapsed();
-    assert!(elapsed >= Duration::from_millis(30), "{elapsed:?}");
-    assert_eq!(ran.load(SeqCst), 0, "park runs no tasks");
-    assert_eq!(el.tick(64), 1);
-    assert!(jh.is_finished());
 }
 
 #[test]
@@ -964,10 +929,7 @@ fn park_returns_on_io() {
     });
     el.drain();
     let addr = addr_rx.recv().unwrap();
-    let t = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(30));
-        std::net::TcpStream::connect(addr).unwrap()
-    });
+    let t = std::thread::spawn(move || std::net::TcpStream::connect(addr).unwrap());
     let start = Instant::now();
     el.park(None);
     assert!(start.elapsed() < Duration::from_secs(1));
@@ -977,7 +939,7 @@ fn park_returns_on_io() {
 
 #[test]
 fn handle_block_on_from_another_thread() {
-    let mut el = local_event_loop();
+    let mut el = paused_local_event_loop();
     let (tx, rx) = oneshot::channel::<u32>();
     let handle = el.handle().clone();
     let t = std::thread::spawn(move || {
@@ -997,8 +959,7 @@ fn handle_block_on_from_another_thread() {
 #[test]
 fn on_work_available_once_per_tick() {
     let (n, f) = counter();
-    let mut el = Builder::new_current_thread()
-        .enable_all()
+    let mut el = paused_builder()
         .on_work_available(f)
         .build_event_loop()
         .unwrap();
@@ -1126,6 +1087,181 @@ fn on_work_available_without_io_driver() {
         .unwrap();
     assert_eq!(n.load(SeqCst), 2);
     el.pump_park(|| jh.is_finished());
+}
+
+// ===== time =====
+
+/// `next_sleep` never passes a timer's deadline, and a tick short of it
+/// fires nothing: the tick at it does.
+#[test]
+fn timer_fires_exactly_at_its_deadline() {
+    const NANOSECOND: Duration = Duration::from_nanos(1);
+
+    fn check(mut el: impl Loop) {
+        // Each at a different level of the timer wheel.
+        for sleep in [
+            Duration::from_micros(100),
+            Duration::from_millis(1),
+            Duration::from_millis(63),
+            Duration::from_millis(64),
+            Duration::from_secs(1),
+            Duration::from_secs(3600),
+            Duration::from_secs(30 * 24 * 3600),
+        ] {
+            // Deadlines round up to the millisecond.
+            let deadline = Duration::from_millis(sleep.as_micros().div_ceil(1000) as u64);
+            let jh = el.handle().spawn(async move {
+                let start = tokio::time::Instant::now();
+                tokio::time::sleep(sleep).await;
+                start.elapsed()
+            });
+            el.drain();
+
+            let mut waited = Duration::ZERO;
+            while !jh.is_finished() {
+                let next = el.next_sleep().expect("the timer bounds the wait");
+                assert!(next > Duration::ZERO);
+                waited += next;
+                assert!(waited <= deadline, "{sleep:?}: slept past the deadline");
+
+                wait(&el, next - NANOSECOND);
+                assert_eq!(el.tick(64), 0, "{sleep:?}: fired early");
+                assert_eq!(el.next_sleep(), Some(NANOSECOND));
+                wait(&el, NANOSECOND);
+                el.drain();
+            }
+            assert_eq!(waited, deadline, "{sleep:?}");
+            assert_eq!(el.handle().block_on(jh).unwrap(), deadline, "{sleep:?}");
+            assert_eq!(el.next_sleep(), None);
+        }
+    }
+
+    check(paused_event_loop());
+    check(paused_local_event_loop());
+}
+
+/// Timers fire in deadline order, each at its own deadline, and a host that
+/// oversleeps fires all that are due in one tick.
+#[test]
+fn timers_fire_in_deadline_order() {
+    let mut el = paused_event_loop();
+    let fired = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for ms in [30, 10, 20, 20, 50, 40] {
+        let fired = fired.clone();
+        el.handle().spawn(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            fired.lock().unwrap().push(ms);
+        });
+    }
+    el.drain();
+
+    for expected in [&[10][..], &[10, 20, 20], &[10, 20, 20, 30]] {
+        assert_eq!(el.next_sleep(), Some(Duration::from_millis(10)));
+        wait(&el, Duration::from_millis(10));
+        el.drain();
+        assert_eq!(*fired.lock().unwrap(), expected);
+    }
+
+    wait(&el, Duration::from_secs(1));
+    assert_eq!(el.next_sleep(), ZERO, "overdue");
+    assert_eq!(el.tick(64), 2);
+    assert_eq!(*fired.lock().unwrap(), [10, 20, 20, 30, 40, 50]);
+    assert_eq!(el.next_sleep(), None);
+}
+
+/// `next_sleep` follows the nearest timer as tasks add, reset and drop them.
+#[test]
+fn next_sleep_follows_the_nearest_timer() {
+    let ms = Duration::from_millis;
+    let mut el = paused_event_loop();
+    // A 50ms timer, reset to each duration sent and dropped with the sender.
+    let (reset, mut resets) = tokio::sync::mpsc::unbounded_channel::<Duration>();
+    el.handle().spawn(async move {
+        let sleep = tokio::time::sleep(ms(50));
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                duration = resets.recv() => match duration {
+                    Some(duration) => sleep.as_mut().reset(tokio::time::Instant::now() + duration),
+                    None => break,
+                },
+            }
+        }
+    });
+    el.drain();
+    assert_eq!(el.next_sleep(), Some(ms(50)));
+
+    let nearer = el
+        .handle()
+        .spawn(async move { tokio::time::sleep(ms(20)).await });
+    el.drain();
+    assert_eq!(el.next_sleep(), Some(ms(20)), "a nearer timer");
+    wait(&el, ms(20));
+    el.drain();
+    assert!(nearer.is_finished());
+    assert_eq!(el.next_sleep(), Some(ms(30)), "the first one remains");
+
+    reset.send(ms(5)).unwrap();
+    el.drain();
+    assert_eq!(el.next_sleep(), Some(ms(5)), "reset earlier");
+    // The wheel leaves a timer that is reset later where it was until that
+    // comes due, so the host is woken at the old deadline, for nothing.
+    reset.send(ms(40)).unwrap();
+    el.drain();
+    assert_eq!(el.next_sleep(), Some(ms(5)), "reset later");
+    wait(&el, ms(5));
+    assert_eq!(el.tick(64), 0);
+    assert_eq!(el.next_sleep(), Some(ms(35)), "the rest of it");
+    drop(reset);
+    el.drain();
+    assert_eq!(el.next_sleep(), None, "dropped");
+}
+
+/// The only test in this file that waits.
+#[test]
+fn timers_fire_on_the_real_clock() {
+    support::event_loop::timers_fire_on_the_real_clock();
+}
+
+/// The park's wait is the runtime's own, so a paused clock advances in it,
+/// by no more than its timeout, and the park runs no tasks. A tick has no
+/// wait to advance by.
+#[test]
+fn paused_clock_advances_in_a_park() {
+    let mut el = paused_event_loop();
+    let (now_tx, now_rx) = std::sync::mpsc::channel();
+    let jh = el.handle().spawn(async move {
+        now_tx.send(tokio::time::Instant::now()).unwrap();
+        tokio::time::sleep(Duration::from_secs(3600)).await;
+    });
+    assert_eq!(el.tick(64), 1);
+    let start = now_rx.recv().unwrap();
+    let now = |el: &EventLoop| {
+        let _enter = el.enter();
+        tokio::time::Instant::now() - start
+    };
+
+    assert_eq!(el.tick(64), 0);
+    assert_eq!(now(&el), Duration::ZERO);
+    el.park(Some(Duration::from_secs(60)));
+    assert_eq!(now(&el), Duration::from_secs(60));
+    // The wheel's levels cascade on the way to the timer, a park for each.
+    while el.next_sleep() != ZERO {
+        el.park(None);
+    }
+    assert_eq!(now(&el), Duration::from_secs(3600));
+    assert!(!jh.is_finished(), "a park runs no tasks");
+    assert_eq!(el.tick(64), 1);
+    assert!(jh.is_finished());
+
+    let jh = el
+        .handle()
+        .spawn(async { tokio::time::sleep(Duration::from_millis(10)).await });
+    assert_eq!(el.tick(64), 1);
+    assert_eq!(el.park_and_tick(None, 64), 1, "the wait and its batch");
+    assert_eq!(now(&el), Duration::from_millis(3_600_010));
+    assert!(jh.is_finished());
 }
 
 // ===== lifecycle =====
