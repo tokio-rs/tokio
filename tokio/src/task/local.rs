@@ -15,7 +15,6 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::mem;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Poll;
@@ -396,7 +395,7 @@ cfg_rt! {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let fut_size = std::mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
             spawn_local_inner(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
         } else {
@@ -593,7 +592,7 @@ impl LocalSet {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let fut_size = mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
             self.spawn_named(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
         } else {

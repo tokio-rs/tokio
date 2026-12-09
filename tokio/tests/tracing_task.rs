@@ -5,7 +5,7 @@
 #![warn(rust_2018_idioms)]
 #![cfg(all(tokio_unstable, feature = "tracing", target_has_atomic = "64"))]
 
-use std::{mem, time::Duration};
+use std::time::Duration;
 
 use tokio::task;
 use tracing_mock::{expect, span::NewSpan, subscriber};
@@ -120,7 +120,7 @@ fn task_builder_loc_file_recorded() {
 fn task_spawn_sizes_recorded() {
     run_test(|| async {
         let future = futures::future::ready(());
-        let size = mem::size_of_val(&future) as u64;
+        let size = size_of_val(&future) as u64;
 
         let task_span = expect::span()
             .named("runtime.spawn")
@@ -165,9 +165,9 @@ fn task_big_spawn_sizes_recorded() {
         };
 
         fn boxed_size<T>(_: &T) -> usize {
-            mem::size_of::<Box<T>>()
+            size_of::<Box<T>>()
         }
-        let size = mem::size_of_val(&future) as u64;
+        let size = size_of_val(&future) as u64;
         let boxed_size = boxed_size(&future);
 
         let task_span = expect::span()

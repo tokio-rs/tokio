@@ -92,7 +92,7 @@ pub(crate) mod impl_linux {
     use crate::net::unix::{self, UnixStream};
 
     use libc::{c_void, getsockopt, socklen_t, SOL_SOCKET, SO_PEERCRED};
-    use std::{io, mem};
+    use std::io;
 
     #[cfg(target_os = "openbsd")]
     use libc::sockpeercred as ucred;
@@ -117,10 +117,10 @@ pub(crate) mod impl_linux {
                 gid: 0,
             };
 
-            let ucred_size = mem::size_of::<ucred>();
+            let ucred_size = size_of::<ucred>();
 
             // These paranoid checks should be optimized-out
-            assert!(mem::size_of::<u32>() <= mem::size_of::<usize>());
+            assert!(size_of::<u32>() <= size_of::<usize>());
             assert!(ucred_size <= u32::MAX as usize);
 
             let mut ucred_size = ucred_size as socklen_t;
@@ -132,7 +132,7 @@ pub(crate) mod impl_linux {
                 &mut ucred as *mut ucred as *mut c_void,
                 &mut ucred_size,
             );
-            if ret == 0 && ucred_size as usize == mem::size_of::<ucred>() {
+            if ret == 0 && ucred_size as usize == size_of::<ucred>() {
                 Ok(super::UCred {
                     uid: ucred.uid as unix::uid_t,
                     gid: ucred.gid as unix::gid_t,
@@ -151,7 +151,6 @@ pub(crate) mod impl_netbsd {
 
     use libc::{c_void, getsockopt, socklen_t, unpcbid, LOCAL_PEEREID};
     use std::io;
-    use std::mem::size_of;
     use std::os::unix::io::AsRawFd;
 
     pub(crate) fn get_peer_cred(sock: &UnixStream) -> io::Result<super::UCred> {
@@ -228,7 +227,7 @@ pub(crate) mod impl_freebsd {
 
     use libc::{c_void, getsockopt, socklen_t, xucred, LOCAL_PEERCRED, XUCRED_VERSION};
     use std::io;
-    use std::mem::{size_of, MaybeUninit};
+    use std::mem::MaybeUninit;
     use std::os::unix::io::AsRawFd;
 
     pub(crate) fn get_peer_cred(sock: &UnixStream) -> io::Result<super::UCred> {
@@ -302,7 +301,6 @@ pub(crate) mod impl_macos {
 
     use libc::{c_void, getpeereid, getsockopt, pid_t, LOCAL_PEEREPID, SOL_LOCAL};
     use std::io;
-    use std::mem::size_of;
     use std::mem::MaybeUninit;
     use std::os::unix::io::AsRawFd;
 
