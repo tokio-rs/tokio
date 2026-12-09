@@ -441,16 +441,19 @@ fn parse_knobs(mut input: ItemFn, is_test: bool, config: FinalConfig) -> TokenSt
     input.sig.asyncness = None;
 
     // If type mismatch occurs, the current rustc points to the last statement.
-    let (last_stmt_start_span, last_stmt_end_span) = {
+    let (last_stmt_start_span, last_stmt_end_span, ends_in_semicolon) = {
         let mut last_stmt = input.stmts.last().cloned().unwrap_or_default().into_iter();
 
         // `Span` on stable Rust has a limitation that only points to the first
         // token, not the whole tokens. We can work around this limitation by
         // using the first/last span of the tokens like
         // `syn::Error::new_spanned` does.
-        let start = last_stmt.next().map_or_else(Span::call_site, |t| t.span());
-        let end = last_stmt.last().map_or(start, |t| t.span());
-        (start, end)
+        let first = last_stmt.next();
+        let start = first.as_ref().map_or_else(Span::call_site, TokenTree::span);
+        let last = last_stmt.last().or(first);
+        let end = last.as_ref().map_or(start, TokenTree::span);
+        let ends_in_semicolon = matches!(last, Some(TokenTree::Punct(p)) if p.as_char() == ';');
+        (start, end, ends_in_semicolon)
     };
 
     let crate_path = config.crate_name.map_or_else(
@@ -547,27 +550,33 @@ fn parse_knobs(mut input: ItemFn, is_test: bool, config: FinalConfig) -> TokenSt
             let body: ::core::pin::Pin<&mut dyn ::core::future::Future<Output = #output_type>> = body;
         }
     } else {
-        // force typecheck without runtime overhead
-        let check_block = match &input.sig.output {
+        match &input.sig.output {
             syn::ReturnType::Type(_, t)
                 if matches!(**t, syn::Type::Never(_)) || contains_impl_trait(t) =>
             {
-                quote! {}
+                quote! { let body = async #body; }
             }
-            _ => quote! {
-                if false {
-                    let _: &dyn ::core::future::Future<Output = #output_type> = &body;
-                }
+            // Give `?` the declared output type even if the body has no tail expression.
+            syn::ReturnType::Type(_, _) if ends_in_semicolon => quote! {
+                let body = async {
+                    if let ::core::option::Option::Some(output) =
+                        ::core::option::Option::<#output_type>::None
+                    {
+                        return output;
+                    }
+                    #body
+                };
             },
-        };
-
-        quote! {
-            let body = async #body;
-            // Compile-time assertion that the future's output matches the return type.
-            let body = {
-                #check_block
-                body
-            };
+            _ => quote! {
+                let body = async #body;
+                let body = {
+                    // Compile-time assertion without runtime overhead.
+                    if false {
+                        let _: &dyn ::core::future::Future<Output = #output_type> = &body;
+                    }
+                    body
+                };
+            },
         }
     };
 
