@@ -21,7 +21,7 @@ use crate::loom::sync::{Mutex, MutexGuard};
 use crate::util::linked_list::{self, LinkedList};
 #[cfg(all(tokio_unstable, feature = "tracing"))]
 use crate::util::trace;
-use crate::util::WakeList;
+use crate::util::{WakeList, WakePanic};
 
 use std::future::Future;
 use std::marker::PhantomPinned;
@@ -262,6 +262,7 @@ impl Semaphore {
         // waker may call back into the semaphore when it is woken or dropped.
         // No new waiters are queued once `closed` is set.
         let mut wakers = WakeList::new();
+        let mut panic = WakePanic::new();
         loop {
             while wakers.can_push() {
                 let Some(mut waiter) = waiters.queue.pop_back() else {
@@ -277,13 +278,14 @@ impl Semaphore {
             // If the batch has room left, the queue is empty.
             let is_empty = wakers.can_push();
             drop(waiters);
-            wakers.wake_all();
+            wakers.wake_all_collecting_panic(&mut panic);
 
             if is_empty {
-                return;
+                break;
             }
             waiters = self.waiters.lock();
         }
+        panic.resume();
     }
 
     /// Returns true if the semaphore is closed.
@@ -349,8 +351,9 @@ impl Semaphore {
             }
         }
 
-        // Declare `guard` before `lock` and `waiters` so any mutex guard is
-        // dropped before `RestorePermits::drop` runs on unwind.
+        // Declare `panic` before `guard`, and `guard` before `lock` and `waiters`,
+        // so any mutex guard drops and remaining permits restore cleanly before unwinding.
+        let mut panic = WakePanic::new();
         let mut guard = RestorePermits {
             semaphore: self,
             rem,
@@ -421,10 +424,11 @@ impl Semaphore {
 
             drop(waiters); // release the lock
 
-            wakers.wake_all();
+            wakers.wake_all_collecting_panic(&mut panic);
         }
 
         assert_eq!(guard.rem, 0);
+        panic.resume();
     }
 
     /// Decrease a semaphore's permits by a maximum of `n`.

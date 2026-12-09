@@ -519,17 +519,17 @@ fn add_permits_recovers_remaining_permits_on_waker_panic() {
         );
         assert_eq!(
             sem.available_permits(),
-            40 - waiters.min(32),
+            40 - waiters,
             "unassigned remainder leaked for waiters={waiters}"
         );
         assert_eq!(
             wakes.load(Ordering::SeqCst),
-            31,
-            "assigned non-panicking waiters in the batch were stranded for waiters={waiters}"
+            waiters - 1,
+            "assigned non-panicking waiters across batches were stranded for waiters={waiters}"
         );
 
         let mut noop_cx = Context::from_waker(&count_waker);
-        for acquire in &mut acquires[1..32] {
+        for acquire in &mut acquires[1..] {
             assert!(matches!(
                 acquire.as_mut().poll(&mut noop_cx),
                 Poll::Ready(Ok(_))
@@ -584,11 +584,12 @@ fn add_permits_recovers_remaining_permits_on_waker_panic() {
 
 #[cfg(all(panic = "unwind", not(target_family = "wasm")))]
 #[test]
-fn acquire_drop_recovers_remaining_permits_on_waker_panic() {
-    use futures::task::{noop_waker, waker, ArcWake};
+fn close_wakes_all_waiters_on_waker_panic() {
+    use futures::task::{waker, ArcWake};
     use std::future::Future;
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    use std::task::Context;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
 
     struct PanicOnWake;
     impl ArcWake for PanicOnWake {
@@ -597,8 +598,72 @@ fn acquire_drop_recovers_remaining_permits_on_waker_panic() {
         }
     }
 
+    struct CountWake(Arc<AtomicUsize>);
+    impl ArcWake for CountWake {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    const WAITERS: usize = 35;
+    let sem = Arc::new(Semaphore::new(0));
+    let panic_waker = waker(Arc::new(PanicOnWake));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count_waker = waker(Arc::new(CountWake(wakes.clone())));
+
+    let mut acquires: Vec<_> = (0..WAITERS).map(|_| Box::pin(sem.acquire())).collect();
+    assert!(acquires[0]
+        .as_mut()
+        .poll(&mut Context::from_waker(&panic_waker))
+        .is_pending());
+    for acquire in &mut acquires[1..] {
+        assert!(acquire
+            .as_mut()
+            .poll(&mut Context::from_waker(&count_waker))
+            .is_pending());
+    }
+
+    let res = catch_unwind(AssertUnwindSafe(|| sem.close()));
+    assert!(res.is_err());
+    assert!(sem.is_closed());
+    assert_eq!(wakes.load(Ordering::SeqCst), WAITERS - 1);
+
+    let mut cx = Context::from_waker(&count_waker);
+    for acquire in &mut acquires[1..] {
+        assert!(matches!(
+            acquire.as_mut().poll(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+    }
+}
+
+#[cfg(all(panic = "unwind", not(target_family = "wasm")))]
+#[test]
+fn acquire_drop_recovers_remaining_permits_on_waker_panic() {
+    use futures::task::{noop_waker, waker, ArcWake};
+    use std::future::Future;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
+
+    struct PanicOnWake;
+    impl ArcWake for PanicOnWake {
+        fn wake_by_ref(_arc_self: &Arc<Self>) {
+            panic!("waker panic");
+        }
+    }
+
+    struct CountWake(Arc<AtomicUsize>);
+    impl ArcWake for CountWake {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     let sem = Arc::new(Semaphore::new(5));
     let panic_waker = waker(Arc::new(PanicOnWake));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let count_waker = waker(Arc::new(CountWake(wakes.clone())));
     let ok_waker = noop_waker();
 
     let mut held = Box::pin(sem.acquire_many(40));
@@ -614,7 +679,7 @@ fn acquire_drop_recovers_remaining_permits_on_waker_panic() {
     for acquire in &mut acquires[1..] {
         assert!(acquire
             .as_mut()
-            .poll(&mut Context::from_waker(&ok_waker))
+            .poll(&mut Context::from_waker(&count_waker))
             .is_pending());
     }
 
@@ -624,7 +689,13 @@ fn acquire_drop_recovers_remaining_permits_on_waker_panic() {
 
     let res = catch_unwind(AssertUnwindSafe(move || drop(held)));
     assert!(res.is_err());
-    assert_eq!(sem.available_permits(), 3);
+    assert_eq!(sem.available_permits(), 2);
+    assert_eq!(wakes.load(Ordering::SeqCst), 32);
+
+    let mut cx = Context::from_waker(&count_waker);
+    for acquire in &mut acquires[1..] {
+        assert!(matches!(acquire.as_mut().poll(&mut cx), Poll::Ready(Ok(_))));
+    }
 
     drop(acquires);
     assert_eq!(sem.available_permits(), 35);
@@ -633,10 +704,11 @@ fn acquire_drop_recovers_remaining_permits_on_waker_panic() {
 #[cfg(all(panic = "unwind", not(target_family = "wasm")))]
 #[test]
 fn rwlock_write_drop_recovers_permits_on_waker_panic() {
-    use futures::task::{noop_waker, waker, ArcWake};
+    use futures::task::{waker, ArcWake};
     use std::future::Future;
     use std::panic::{catch_unwind, AssertUnwindSafe};
-    use std::task::Context;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
     use tokio::sync::RwLock;
 
     struct PanicOnWake;
@@ -646,10 +718,18 @@ fn rwlock_write_drop_recovers_permits_on_waker_panic() {
         }
     }
 
+    struct CountWake(Arc<AtomicUsize>);
+    impl ArcWake for CountWake {
+        fn wake_by_ref(arc_self: &Arc<Self>) {
+            arc_self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     let lock = RwLock::with_max_readers((), 40);
     let write = lock.try_write().unwrap();
     let panic_waker = waker(Arc::new(PanicOnWake));
-    let ok_waker = noop_waker();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let ok_waker = waker(Arc::new(CountWake(wakes.clone())));
 
     let mut reads: Vec<_> = (0..35).map(|_| Box::pin(lock.read())).collect();
     assert!(reads[0]
@@ -665,7 +745,17 @@ fn rwlock_write_drop_recovers_permits_on_waker_panic() {
 
     let res = catch_unwind(AssertUnwindSafe(move || drop(write)));
     assert!(res.is_err());
+    assert_eq!(wakes.load(Ordering::SeqCst), 34);
 
+    let mut guards = Vec::new();
+    let mut cx = Context::from_waker(&ok_waker);
+    for read in &mut reads[1..] {
+        match read.as_mut().poll(&mut cx) {
+            Poll::Ready(g) => guards.push(g),
+            other => panic!("unexpected read poll result: {other:?}"),
+        }
+    }
+    drop(guards);
     drop(reads);
     assert!(lock.try_write().is_ok());
 }

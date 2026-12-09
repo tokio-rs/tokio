@@ -1,5 +1,6 @@
 use core::mem::MaybeUninit;
 use core::ptr;
+use std::any::Any;
 use std::task::Waker;
 
 const NUM_WAKERS: usize = 32;
@@ -12,6 +13,47 @@ const NUM_WAKERS: usize = 32;
 pub(crate) struct WakeList {
     inner: [MaybeUninit<Waker>; NUM_WAKERS],
     curr: usize,
+}
+
+fn drop_panic_safely(panic: Box<dyn Any + Send>) {
+    // Drop any extra or unresumed panic payload inside `catch_unwind` to
+    // avoid aborting if its `Drop` impl also panics.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(panic)));
+}
+
+/// Captures the first waker panic across multiple [`WakeList`] batches so
+/// remaining batches still run before unwinding.
+#[derive(Default)]
+pub(crate) struct WakePanic(Option<Box<dyn Any + Send>>);
+
+impl WakePanic {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    pub(crate) fn resume(mut self) {
+        if let Some(panic) = self.0.take() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn record(&mut self, panic: Box<dyn Any + Send>) {
+        if self.0.is_none() {
+            self.0 = Some(panic);
+        } else {
+            drop_panic_safely(panic);
+        }
+    }
+}
+
+impl Drop for WakePanic {
+    fn drop(&mut self) {
+        if let Some(panic) = self.0.take() {
+            drop_panic_safely(panic);
+        }
+    }
 }
 
 impl WakeList {
@@ -36,7 +78,14 @@ impl WakeList {
         self.curr += 1;
     }
 
+    #[allow(dead_code)]
     pub(crate) fn wake_all(&mut self) {
+        let mut panic = WakePanic::new();
+        self.wake_all_collecting_panic(&mut panic);
+        panic.resume();
+    }
+
+    pub(crate) fn wake_all_collecting_panic(&mut self, first_panic: &mut WakePanic) {
         struct DropGuard {
             start: *mut Waker,
             end: *mut Waker,
@@ -62,7 +111,6 @@ impl WakeList {
             self.curr = 0;
             DropGuard { start, end }
         };
-        let mut first_panic = None;
         while !ptr::eq(guard.start, guard.end) {
             // SAFETY: `start` is always initialized if `start != end`.
             let waker = unsafe { ptr::read(guard.start) };
@@ -73,19 +121,8 @@ impl WakeList {
             if let Err(panic) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| waker.wake()))
             {
-                if first_panic.is_none() {
-                    first_panic = Some(panic);
-                } else {
-                    // Drop any subsequent panic payload inside `catch_unwind` to
-                    // avoid aborting if its `Drop` impl also panics.
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                        drop(panic);
-                    }));
-                }
+                first_panic.record(panic);
             }
-        }
-        if let Some(panic) = first_panic {
-            std::panic::resume_unwind(panic);
         }
     }
 }
