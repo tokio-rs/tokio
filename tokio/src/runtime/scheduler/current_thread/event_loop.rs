@@ -1,6 +1,6 @@
-//! Running the `current_thread` scheduler from a host event loop: one
-//! batch, after a driver turn that never waits, or a wait that runs no
-//! tasks. See `runtime::event_loop`.
+//! Running the `current_thread` scheduler from a host event loop: a turn
+//! of the driver, which waits in a park, then a batch, which a park alone
+//! leaves out. See `runtime::event_loop`.
 //!
 //! The host's idle time is the scheduler's park: `parked` is set while the
 //! loop is neither ticked nor parked, so that the first remote wakeup of an
@@ -16,11 +16,6 @@
 //! re-check for work before it sleeps, so the wakeup only queues, leaving
 //! `parked` for the first wakeup from elsewhere. An `EventLoop` may move
 //! between a turn and its `next_sleep`, so no thread is the host's there.
-//!
-//! A tick is told whether to turn the driver before its batch: the event
-//! loop leaves the turn out straight after one that ran no tasks and left
-//! some ready, so a park that wakes for I/O and the tick that follows it
-//! turn the driver once.
 
 use super::{Context, Core, CoreGuard, CurrentThread, Handle};
 use crate::loom::sync::Arc;
@@ -31,11 +26,11 @@ use std::thread;
 use std::time::Duration;
 
 impl CurrentThread {
-    /// A zero-timeout driver turn if `poll`, then up to `max_tasks` tasks.
-    /// Returns how many ran and whether tasks remain in the local queue.
-    /// Must be called inside `enter_runtime`.
-    pub(crate) fn tick(&self, handle: &Arc<Handle>, poll: bool, max_tasks: usize) -> (usize, bool) {
-        self.host_core(handle).tick(poll, max_tasks)
+    /// A zero-timeout driver turn, then up to `max_tasks` tasks. Returns how
+    /// many ran and whether tasks remain in the local queue. Must be called
+    /// inside `enter_runtime`.
+    pub(crate) fn tick(&self, handle: &Arc<Handle>, max_tasks: usize) -> (usize, bool) {
+        self.host_core(handle).tick(max_tasks)
     }
 
     /// Waits in the driver for a wakeup, a timer, or `timeout`, without
@@ -44,6 +39,18 @@ impl CurrentThread {
     /// inside `enter_runtime`.
     pub(crate) fn park(&self, handle: &Arc<Handle>, timeout: Option<Duration>) -> bool {
         self.host_core(handle).park(timeout)
+    }
+
+    /// A park, then up to `max_tasks` tasks, with no driver turn in
+    /// between. Returns as `tick` does. Must be called inside
+    /// `enter_runtime`.
+    pub(crate) fn park_and_tick(
+        &self,
+        handle: &Arc<Handle>,
+        timeout: Option<Duration>,
+        max_tasks: usize,
+    ) -> (usize, bool) {
+        self.host_core(handle).park_and_tick(timeout, max_tasks)
     }
 
     fn host_core(&self, handle: &Arc<Handle>) -> CoreGuard<'_> {
@@ -158,6 +165,15 @@ impl<'a> Turn<'a> {
         let unparked = handle.shared.woken.swap(false, AcqRel);
         Turn { handle, unparked }
     }
+
+    /// A park's timeout: an unpark since the last turn ends its wait.
+    fn bound(&self, timeout: Option<Duration>) -> Option<Duration> {
+        if self.unparked {
+            Some(Duration::ZERO)
+        } else {
+            timeout
+        }
+    }
 }
 
 impl Drop for Turn<'_> {
@@ -172,17 +188,36 @@ impl Drop for Turn<'_> {
 }
 
 impl CoreGuard<'_> {
-    fn tick(self, poll: bool, max_tasks: usize) -> (usize, bool) {
+    fn tick(self, max_tasks: usize) -> (usize, bool) {
+        self.batch(max_tasks, |context, core, _| {
+            context.park_yield(core, &context.handle)
+        })
+    }
+
+    fn park(self, timeout: Option<Duration>) -> bool {
+        self.enter(|core, context| {
+            let turn = Turn::begin(&context.handle);
+            context.park_timeout(core, &context.handle, turn.bound(timeout))
+        })
+    }
+
+    fn park_and_tick(self, timeout: Option<Duration>, max_tasks: usize) -> (usize, bool) {
+        self.batch(max_tasks, |context, core, turn| {
+            let (core, _) = context.park_timeout(core, &context.handle, turn.bound(timeout));
+            core
+        })
+    }
+
+    /// The driver's turn, for I/O readiness and due timers, then the batch
+    /// that consumes what they wake.
+    fn batch(
+        self,
+        max_tasks: usize,
+        driver: impl FnOnce(&Context, Box<Core>, &Turn<'_>) -> Box<Core>,
+    ) -> (usize, bool) {
         let ret = self.enter(|core, context| {
-            let handle = &context.handle;
-            let _turn = Turn::begin(handle);
-            // The driver's turn: I/O readiness and due timers, ahead of the
-            // batch that consumes what they wake.
-            let core = if poll {
-                context.park_yield(core, handle)
-            } else {
-                core
-            };
+            let turn = Turn::begin(&context.handle);
+            let core = driver(context, core, &turn);
             let (core, ran) = context.run_batch(core, max_tasks);
             let local = !core.tasks.is_empty();
             (core, ran.map(|ran| (ran, local)))
@@ -194,19 +229,6 @@ impl CoreGuard<'_> {
                 "a spawned task panicked and the runtime is configured to shut down on unhandled panic"
             ),
         }
-    }
-
-    fn park(self, timeout: Option<Duration>) -> bool {
-        self.enter(|core, context| {
-            let handle = &context.handle;
-            let turn = Turn::begin(handle);
-            let timeout = if turn.unparked {
-                Some(Duration::ZERO)
-            } else {
-                timeout
-            };
-            context.park_timeout(core, handle, timeout)
-        })
     }
 }
 

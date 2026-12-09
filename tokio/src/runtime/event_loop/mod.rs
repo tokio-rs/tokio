@@ -7,6 +7,7 @@
 //! the time until the soonest timer, and the host calls [`EventLoop::tick`]
 //! when either fires, for one zero-timeout turn of the driver and one batch
 //! of tasks. A host that would rather block can do so in
+//! [`EventLoop::park_and_tick`], whose turn of the driver waits, or in
 //! [`EventLoop::park`], which waits in the driver without running tasks.
 //!
 //! Everything that would unpark a native runtime's thread notifies the host:
@@ -28,7 +29,6 @@ use crate::util::rand::RngSeed;
 use crate::util::trace::SpawnMeta;
 
 use std::future::Future;
-use std::mem;
 #[cfg(unix)]
 use std::os::fd::BorrowedFd;
 use std::time::Duration;
@@ -147,9 +147,10 @@ fn host_turn<R>(f: impl FnOnce() -> R) -> R {
 /// # Ok(()) }
 /// ```
 ///
-/// For a host that gives tokio the thread's wait, [`park`](Self::park)
-/// blocks in the driver for I/O, a timer, or a wakeup, and is the way to
-/// wait for I/O where `event_fd` is `None`. An [`Unparker`] interrupts it.
+/// For a host that gives tokio the thread's wait,
+/// [`park_and_tick`](Self::park_and_tick) blocks in the driver for I/O, a
+/// timer, or a wakeup, and is the way to wait for I/O where `event_fd` is
+/// `None`. An [`Unparker`] interrupts it.
 ///
 /// ```
 /// use tokio::runtime::Builder;
@@ -162,8 +163,7 @@ fn host_turn<R>(f: impl FnOnce() -> R) -> R {
 /// let done = el.handle().spawn(async { 1 + 1 });
 ///
 /// while !done.is_finished() {
-///     el.park(None);
-///     el.tick(64);
+///     el.park_and_tick(None, 64);
 /// }
 /// # Ok(()) }
 /// ```
@@ -197,10 +197,6 @@ struct Core<R> {
     /// Whether the last tick or park left tasks in the local queue. The
     /// local queue only changes while the loop is ticked or parked.
     local_ready: bool,
-    /// Whether the last turn was of the driver alone, in a park or a
-    /// zero-task tick, and left tasks ready: the tick that runs them does
-    /// not turn the driver again.
-    driver_fresh: bool,
     /// The random number generator's state between turns.
     rng_seed: RngSeed,
 }
@@ -237,7 +233,6 @@ impl<R: Scheduler> Core<R> {
         Core {
             runtime,
             local_ready: false,
-            driver_fresh: false,
             rng_seed,
         }
     }
@@ -249,18 +244,14 @@ impl<R: Scheduler> Core<R> {
     fn tick(&mut self, max_tasks: usize) -> usize {
         let runtime = &self.runtime;
         let handle = runtime.handle();
-        // A zero-task tick is for the driver's turn, so it always takes it.
-        let driver_fresh = mem::take(&mut self.driver_fresh);
-        let poll = max_tasks == 0 || !driver_fresh;
         let (ran, local_ready) = host_turn(|| {
             context::enter_runtime_with_seed(&handle.inner, false, &mut self.rng_seed, |_| {
                 runtime
                     .current_thread()
-                    .tick(handle.inner.as_current_thread(), poll, max_tasks)
+                    .tick(handle.inner.as_current_thread(), max_tasks)
             })
         });
         self.local_ready = local_ready;
-        self.driver_fresh = max_tasks == 0 && self.has_ready_tasks();
         ran
     }
 
@@ -273,13 +264,21 @@ impl<R: Scheduler> Core<R> {
                     .current_thread()
                     .park(handle.inner.as_current_thread(), timeout)
             });
-        self.driver_fresh = self.has_ready_tasks();
     }
 
-    /// Whether tasks are queued. An `Unparker::unpark` is work for
-    /// `next_sleep` to report, with no task to run for it.
-    fn has_ready_tasks(&self) -> bool {
-        self.local_ready || self.handle().inner.as_current_thread().has_remote_tasks()
+    fn park_and_tick(&mut self, timeout: Option<Duration>, max_tasks: usize) -> usize {
+        let runtime = &self.runtime;
+        let handle = runtime.handle();
+        let (ran, local_ready) =
+            context::enter_runtime_with_seed(&handle.inner, false, &mut self.rng_seed, |_| {
+                runtime.current_thread().park_and_tick(
+                    handle.inner.as_current_thread(),
+                    timeout,
+                    max_tasks,
+                )
+            });
+        self.local_ready = local_ready;
+        ran
     }
 
     fn next_sleep(&self) -> Option<Duration> {
@@ -346,9 +345,7 @@ macro_rules! event_loop_methods {
 
         /// Polls the I/O driver without blocking, then polls up to
         /// `max_tasks` ready tasks. Returns the number of tasks polled.
-        /// The driver is not polled straight after a [`park`](Self::park)
-        /// or a zero-task tick that left tasks ready: this tick runs those.
-        /// `max_tasks == 0` always polls the driver, and runs no tasks.
+        /// `max_tasks == 0` polls the driver, and runs no tasks.
         ///
         /// Call this on a wakeup or when [`next_sleep`](Self::next_sleep) has
         /// elapsed, and again while `next_sleep` is `Some(ZERO)`. A wakeup
@@ -446,6 +443,21 @@ macro_rules! event_loop_methods {
         /// loop's own tasks.
         pub fn park(&mut self, timeout: Option<Duration>) {
             self.core.park(timeout);
+        }
+
+        /// Waits as [`park`](Self::park) does, then polls up to `max_tasks`
+        /// ready tasks. Returns the number of tasks polled.
+        ///
+        /// The wait is the driver's poll, so the tasks it wakes run without
+        /// a second one. A `park` followed by a [`tick`](Self::tick) polls
+        /// the driver twice: the host may have waited on
+        /// [`event_fd`](Self::event_fd) in between.
+        ///
+        /// # Panics
+        ///
+        /// Panics as [`tick`](Self::tick) does.
+        pub fn park_and_tick(&mut self, timeout: Option<Duration>, max_tasks: usize) -> usize {
+            self.core.park_and_tick(timeout, max_tasks)
         }
 
         /// Returns an [`Unparker`] that wakes this loop from any thread.

@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, LocalEventLoop};
 use tokio::sync::oneshot;
 
+mod support {
+    pub mod event_loop;
+}
+
 extern "C" {
     /// Emscripten's `ASYNCIFY` build mode; 2 is JSPI.
     fn emscripten_has_asyncify() -> i32;
@@ -57,8 +61,8 @@ fn post_tick(after: Duration) {
     unsafe { emscripten_async_call(host_tick, std::ptr::null_mut(), after.as_millis() as i32) }
 }
 
-/// Hands the loop to the host and waits, suspended without any runtime
-/// entered, until a timer task on it has run.
+/// Hands the loop to the host and yields to it, suspended without any
+/// runtime entered, until a task on it has run.
 fn run_hosted(builder: &mut Builder) {
     let el = builder
         .on_work_available(|| post_tick(Duration::ZERO))
@@ -67,7 +71,7 @@ fn run_hosted(builder: &mut Builder) {
     let done = Rc::new(Cell::new(false));
     let d = done.clone();
     el.spawn_local(async move {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
         d.set(true);
     });
     HOSTED.with(|hosted| *hosted.borrow_mut() = Some(el));
@@ -79,13 +83,14 @@ fn run_hosted(builder: &mut Builder) {
             start.elapsed() < Duration::from_secs(5),
             "the hosted loop stalled"
         );
-        // SAFETY: an Emscripten API; under JSPI it suspends this activation.
-        unsafe { emscripten_sleep(5) };
+        // SAFETY: an Emscripten API; under JSPI it suspends this activation
+        // for a turn of the host loop.
+        unsafe { emscripten_sleep(0) };
     }
     HOSTED.with(|hosted| hosted.borrow_mut().take());
 }
 
-// A tick ends with a zero-duration turn of the time driver's park, which
+// A tick begins with a zero-duration turn of the time driver's park, which
 // must not suspend: a host callback has nothing to suspend.
 #[test]
 fn tick_from_host_callback() {
@@ -116,32 +121,10 @@ fn io_driver_exposes_event_fd() {
     assert!(el.event_fd().is_some());
 }
 
+/// The only test in this file that waits.
 #[test]
-fn timers_fire_when_driven_by_next_sleep() {
-    let mut el = Builder::new_current_thread()
-        .enable_time()
-        .build_local_event_loop(Default::default())
-        .unwrap();
-    let done = Rc::new(Cell::new(false));
-    let d = done.clone();
-    el.spawn_local(async move {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        d.set(true);
-    });
-
-    let start = Instant::now();
-    loop {
-        el.tick(64);
-        if done.get() {
-            break;
-        }
-        match el.next_sleep() {
-            Some(Duration::ZERO) => {}
-            Some(timeout) => std::thread::sleep(timeout),
-            None => panic!("a pending timer bounds next_sleep"),
-        }
-    }
-    assert!(start.elapsed() >= Duration::from_millis(10));
+fn timers_fire_on_the_real_clock() {
+    support::event_loop::timers_fire_on_the_real_clock();
 }
 
 #[test]
