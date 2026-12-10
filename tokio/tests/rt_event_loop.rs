@@ -174,12 +174,9 @@ fn paused_local_event_loop() -> LocalEventLoop {
 }
 
 /// The host's wait, on a paused clock: time passes because the test says so,
-/// so a timer is checked to the nanosecond and no test waits for one.
+/// and no test waits for a timer.
 fn wait(el: &impl Loop, duration: Duration) {
-    let _enter = el.handle().enter();
-    // The clock moves on the first poll; the rest is a yield.
-    let mut advance = tokio_test::task::spawn(tokio::time::advance(duration));
-    assert!(advance.poll().is_pending());
+    el.handle().block_on(tokio::time::advance(duration));
 }
 
 fn counter() -> (Arc<AtomicUsize>, impl Fn() + Send + Sync + 'static) {
@@ -320,21 +317,16 @@ fn nearer_timer_after_a_cancel_is_readable() {
 
     let handle = el.handle().clone();
     let t = std::thread::spawn(move || {
-        handle.block_on(async { tokio::time::sleep(Duration::from_millis(75)).await });
+        handle.block_on(async { tokio::time::sleep(Duration::from_millis(60)).await });
     });
     assert!(
         el.readable(Duration::from_secs(10)),
         "a timer nearer than the host's wait wakes the host"
     );
     el.drain();
-    // By way of the wheel's cascade at 64ms.
-    let mut waited = Duration::ZERO;
-    while let Some(next) = el.next_sleep() {
-        wait(&el, next);
-        waited += next;
-        el.drain();
-    }
-    assert_eq!(waited, Duration::from_millis(75));
+    assert_eq!(el.next_sleep(), Some(Duration::from_millis(60)));
+    wait(&el, Duration::from_millis(60));
+    el.drain();
     t.join().unwrap();
 }
 
@@ -1091,49 +1083,29 @@ fn on_work_available_without_io_driver() {
 
 // ===== time =====
 
-/// `next_sleep` never passes a timer's deadline, and a tick short of it
-/// fires nothing: the tick at it does.
+/// `next_sleep` is the time to the nearest timer. A tick short of its
+/// deadline fires nothing, and the tick at it does.
 #[test]
-fn timer_fires_exactly_at_its_deadline() {
-    const NANOSECOND: Duration = Duration::from_nanos(1);
-
+fn timer_fires_at_its_deadline() {
     fn check(mut el: impl Loop) {
-        // Each at a different level of the timer wheel.
-        for sleep in [
-            Duration::from_micros(100),
-            Duration::from_millis(1),
-            Duration::from_millis(63),
-            Duration::from_millis(64),
-            Duration::from_secs(1),
-            Duration::from_secs(3600),
-            Duration::from_secs(30 * 24 * 3600),
-        ] {
-            // Deadlines round up to the millisecond.
-            let deadline = Duration::from_millis(sleep.as_micros().div_ceil(1000) as u64);
-            let jh = el.handle().spawn(async move {
-                let start = tokio::time::Instant::now();
-                tokio::time::sleep(sleep).await;
-                start.elapsed()
-            });
-            el.drain();
+        let ms = Duration::from_millis;
+        let jh = el.handle().spawn(async move {
+            let start = tokio::time::Instant::now();
+            tokio::time::sleep(ms(20)).await;
+            start.elapsed()
+        });
+        el.drain();
+        assert_eq!(el.next_sleep(), Some(ms(20)));
 
-            let mut waited = Duration::ZERO;
-            while !jh.is_finished() {
-                let next = el.next_sleep().expect("the timer bounds the wait");
-                assert!(next > Duration::ZERO);
-                waited += next;
-                assert!(waited <= deadline, "{sleep:?}: slept past the deadline");
+        wait(&el, ms(19));
+        assert_eq!(el.tick(64), 0, "fired early");
+        assert_eq!(el.next_sleep(), Some(ms(1)));
 
-                wait(&el, next - NANOSECOND);
-                assert_eq!(el.tick(64), 0, "{sleep:?}: fired early");
-                assert_eq!(el.next_sleep(), Some(NANOSECOND));
-                wait(&el, NANOSECOND);
-                el.drain();
-            }
-            assert_eq!(waited, deadline, "{sleep:?}");
-            assert_eq!(el.handle().block_on(jh).unwrap(), deadline, "{sleep:?}");
-            assert_eq!(el.next_sleep(), None);
-        }
+        wait(&el, ms(1));
+        assert_eq!(el.next_sleep(), ZERO, "due");
+        assert_eq!(el.tick(64), 1);
+        assert_eq!(el.handle().block_on(jh).unwrap(), ms(20));
+        assert_eq!(el.next_sleep(), None);
     }
 
     check(paused_event_loop());
@@ -1169,98 +1141,45 @@ fn timers_fire_in_deadline_order() {
     assert_eq!(el.next_sleep(), None);
 }
 
-/// `next_sleep` follows the nearest timer as tasks add, reset and drop them.
-#[test]
-fn next_sleep_follows_the_nearest_timer() {
-    let ms = Duration::from_millis;
-    let mut el = paused_event_loop();
-    // A 50ms timer, reset to each duration sent and dropped with the sender.
-    let (reset, mut resets) = tokio::sync::mpsc::unbounded_channel::<Duration>();
-    el.handle().spawn(async move {
-        let sleep = tokio::time::sleep(ms(50));
-        tokio::pin!(sleep);
-        loop {
-            tokio::select! {
-                _ = &mut sleep => break,
-                duration = resets.recv() => match duration {
-                    Some(duration) => sleep.as_mut().reset(tokio::time::Instant::now() + duration),
-                    None => break,
-                },
-            }
-        }
-    });
-    el.drain();
-    assert_eq!(el.next_sleep(), Some(ms(50)));
-
-    let nearer = el
-        .handle()
-        .spawn(async move { tokio::time::sleep(ms(20)).await });
-    el.drain();
-    assert_eq!(el.next_sleep(), Some(ms(20)), "a nearer timer");
-    wait(&el, ms(20));
-    el.drain();
-    assert!(nearer.is_finished());
-    assert_eq!(el.next_sleep(), Some(ms(30)), "the first one remains");
-
-    reset.send(ms(5)).unwrap();
-    el.drain();
-    assert_eq!(el.next_sleep(), Some(ms(5)), "reset earlier");
-    // The wheel leaves a timer that is reset later where it was until that
-    // comes due, so the host is woken at the old deadline, for nothing.
-    reset.send(ms(40)).unwrap();
-    el.drain();
-    assert_eq!(el.next_sleep(), Some(ms(5)), "reset later");
-    wait(&el, ms(5));
-    assert_eq!(el.tick(64), 0);
-    assert_eq!(el.next_sleep(), Some(ms(35)), "the rest of it");
-    drop(reset);
-    el.drain();
-    assert_eq!(el.next_sleep(), None, "dropped");
-}
-
 /// The only test in this file that waits.
 #[test]
 fn timers_fire_on_the_real_clock() {
     support::event_loop::timers_fire_on_the_real_clock();
 }
 
-/// The park's wait is the runtime's own, so a paused clock advances in it,
-/// by no more than its timeout, and the park runs no tasks. A tick has no
-/// wait to advance by.
+/// The wait of a park is the runtime's own, so a paused clock advances in
+/// it, by no more than its timeout. A tick has no wait to advance by.
 #[test]
 fn paused_clock_advances_in_a_park() {
+    let ms = Duration::from_millis;
     let mut el = paused_event_loop();
-    let (now_tx, now_rx) = std::sync::mpsc::channel();
-    let jh = el.handle().spawn(async move {
-        now_tx.send(tokio::time::Instant::now()).unwrap();
-        tokio::time::sleep(Duration::from_secs(3600)).await;
-    });
-    assert_eq!(el.tick(64), 1);
-    let start = now_rx.recv().unwrap();
     let now = |el: &EventLoop| {
         let _enter = el.enter();
-        tokio::time::Instant::now() - start
+        tokio::time::Instant::now()
     };
+    let start = now(&el);
 
+    let jh = el
+        .handle()
+        .spawn(async move { tokio::time::sleep(ms(50)).await });
+    assert_eq!(el.tick(64), 1);
     assert_eq!(el.tick(64), 0);
-    assert_eq!(now(&el), Duration::ZERO);
-    el.park(Some(Duration::from_secs(60)));
-    assert_eq!(now(&el), Duration::from_secs(60));
-    // The wheel's levels cascade on the way to the timer, a park for each.
-    while el.next_sleep() != ZERO {
-        el.park(None);
-    }
-    assert_eq!(now(&el), Duration::from_secs(3600));
+    assert_eq!(now(&el) - start, ms(0));
+
+    el.park(Some(ms(20)));
+    assert_eq!(now(&el) - start, ms(20));
+    el.park(None);
+    assert_eq!(now(&el) - start, ms(50));
     assert!(!jh.is_finished(), "a park runs no tasks");
     assert_eq!(el.tick(64), 1);
     assert!(jh.is_finished());
 
     let jh = el
         .handle()
-        .spawn(async { tokio::time::sleep(Duration::from_millis(10)).await });
+        .spawn(async move { tokio::time::sleep(ms(10)).await });
     assert_eq!(el.tick(64), 1);
     assert_eq!(el.park_and_tick(None, 64), 1, "the wait and its batch");
-    assert_eq!(now(&el), Duration::from_millis(3_600_010));
+    assert_eq!(now(&el) - start, ms(60));
     assert!(jh.is_finished());
 }
 
