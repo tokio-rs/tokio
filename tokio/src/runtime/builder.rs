@@ -1238,8 +1238,7 @@ impl Builder {
         ///
         /// let jh = el.handle().spawn(async { 1 + 1 });
         /// while !jh.is_finished() {
-        ///     el.park(None);
-        ///     el.tick(64);
+        ///     el.park_and_tick(None, 64);
         /// }
         /// ```
         ///
