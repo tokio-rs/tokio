@@ -46,7 +46,9 @@ fn completion_waker_drop_can_cancel_another_op() {
     }
 
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
-    runtime.block_on(tokio::fs::File::open("/dev/null")).unwrap();
+    runtime
+        .block_on(tokio::fs::File::open("/dev/null"))
+        .unwrap();
 
     let enter = runtime.enter();
     let mut other: OpenFuture = Box::pin(tokio::fs::File::open("/dev/null"));
