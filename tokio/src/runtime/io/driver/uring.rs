@@ -38,9 +38,15 @@ pub(crate) enum RegisterResult {
     Pushed { index: usize, error: io::Error },
 }
 
+pub(crate) enum DeferredCompletion {
+    Wake(Waker),
+    Drop(Lifecycle),
+}
+
 pub(crate) struct UringContext {
     pub(crate) uring: Option<io_uring::IoUring>,
     pub(crate) ops: slab::Slab<Lifecycle>,
+    pub(crate) deferred: Vec<DeferredCompletion>,
 }
 
 impl UringContext {
@@ -48,6 +54,7 @@ impl UringContext {
         Self {
             ops: Slab::new(),
             uring: None,
+            deferred: Vec::new(),
         }
     }
 
@@ -59,8 +66,19 @@ impl UringContext {
         self.uring.as_mut().expect("io_uring not initialized")
     }
 
+    /// Process queued user-owned resources only after releasing the io_uring mutex.
+    pub(crate) fn process_deferred(deferred: Vec<DeferredCompletion>) {
+        for completion in deferred {
+            match completion {
+                DeferredCompletion::Wake(waker) => waker.wake(),
+                DeferredCompletion::Drop(lifecycle) => drop(lifecycle),
+            }
+        }
+    }
+
     pub(crate) fn dispatch_completions(&mut self) {
         let ops = &mut self.ops;
+        let deferred = &mut self.deferred;
         let Some(uring) = self.uring.as_mut() else {
             // Uring is not initialized yet.
             return;
@@ -78,7 +96,7 @@ impl UringContext {
                     else {
                         unreachable!()
                     };
-                    waker.wake_by_ref();
+                    deferred.push(DeferredCompletion::Wake(waker));
                 }
                 Some(Lifecycle::Cancelled(cancel_data)) => {
                     if let CancelData::Open(_) = cancel_data {
@@ -89,8 +107,8 @@ impl UringContext {
                             unsafe { OwnedFd::from_raw_fd(fd as i32) };
                         }
                     }
-                    // Op future was cancelled, so we discard the result.
-                    ops.remove(idx);
+                    // Release cancelled buffers only after the uring lock is dropped.
+                    deferred.push(DeferredCompletion::Drop(ops.remove(idx)));
                 }
                 Some(other) => {
                     panic!("unexpected lifecycle for slot {idx}: {other:?}");
@@ -290,6 +308,7 @@ impl Handle {
         // Uring is initialized.
 
         let mut guard = self.get_uring().lock();
+        let result = (|| {
         let ctx = &mut *guard;
         let index = ctx.ops.insert(Lifecycle::Waiting(waker));
         let entry = entry.user_data(index as u64);
@@ -298,7 +317,7 @@ impl Handle {
         // reached the kernel and we can drop the slot before returning.
         let submit_before_push = |ctx: &mut UringContext| -> io::Result<()> {
             if let Err(e) = ctx.submit() {
-                ctx.remove_op(index);
+                ctx.deferred.push(DeferredCompletion::Drop(ctx.remove_op(index)));
                 return Err(e);
             }
             Ok(())
@@ -327,6 +346,14 @@ impl Handle {
         }
 
         RegisterResult::Submitted(index)
+        })();
+
+        // Completion wakers and cancelled buffers can cancel other ops on drop.
+        // Running them under the ring mutex would deadlock when they re-lock it.
+        let deferred = mem::take(&mut guard.deferred);
+        drop(guard);
+        UringContext::process_deferred(deferred);
+        result
     }
 
     pub(crate) fn cancel_op<T: Cancellable>(&self, index: usize, data: Option<T>) {
