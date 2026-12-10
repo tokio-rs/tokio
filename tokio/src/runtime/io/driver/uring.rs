@@ -317,7 +317,8 @@ impl Handle {
         // reached the kernel and we can drop the slot before returning.
         let submit_before_push = |ctx: &mut UringContext| -> io::Result<()> {
             if let Err(e) = ctx.submit() {
-                ctx.deferred.push(DeferredCompletion::Drop(ctx.remove_op(index)));
+                let removed = ctx.remove_op(index);
+                ctx.deferred.push(DeferredCompletion::Drop(removed));
                 return Err(e);
             }
             Ok(())
