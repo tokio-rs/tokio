@@ -806,3 +806,52 @@ fn rt() -> runtime::Runtime {
         .build()
         .unwrap()
 }
+
+#[test]
+#[cfg(all(panic = "unwind", not(target_os = "wasi")))]
+fn local_set_spawn_local_panicking_waker() {
+    use std::future::Future;
+    use std::panic::{self, AssertUnwindSafe};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
+
+    struct PanicsOnWake;
+    impl Wake for PanicsOnWake {
+        fn wake(self: Arc<Self>) {
+            panic!("LocalSet waker panics on wake");
+        }
+    }
+
+    let mut local = LocalSet::new();
+    // Keep the `LocalSet` pending so the poll below registers our waker.
+    local.spawn_local(pending::<()>());
+
+    let waker = Waker::from(Arc::new(PanicsOnWake));
+    let _ = Pin::new(&mut local).poll(&mut Context::from_waker(&waker));
+
+    // Spawning from outside the `LocalSet` wakes the registered outer waker.
+    // A panic there must not unwind out of `spawn_local`, and the spawned
+    // task must still be returned and runnable.
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran2 = ran.clone();
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        local.spawn_local(async move {
+            ran2.store(true, SeqCst);
+        })
+    }));
+    assert!(result.is_ok(), "spawn_local propagated the panicking waker");
+    let join = result.unwrap();
+
+    // Drive the `LocalSet` with a noop waker until the spawned task runs.
+    let noop = futures::task::noop_waker_ref();
+    for _ in 0..10 {
+        let _ = Pin::new(&mut local).poll(&mut Context::from_waker(noop));
+        if ran.load(SeqCst) {
+            break;
+        }
+    }
+    assert!(ran.load(SeqCst), "spawned task never ran");
+    drop(join);
+    drop(local);
+}
