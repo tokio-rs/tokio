@@ -474,6 +474,31 @@ fn park_and_tick_runs_what_its_wait_woke() {
     assert_eq!(el.park_and_tick(None, 64), 0);
 }
 
+/// A turn that fills the driver's event batch may have left more, so
+/// `next_sleep` is zero and a park does not wait.
+#[cfg(unix)]
+#[test]
+fn park_does_not_wait_with_events_left_to_poll() {
+    use std::io::Write;
+
+    let mut el = Builder::new_current_thread()
+        .enable_all()
+        .max_io_events_per_tick(1)
+        .build_event_loop()
+        .unwrap();
+    let (jh, mut peer) = reader(&el);
+    el.drain();
+    peer.write_all(b"x").unwrap();
+    assert_eq!(el.tick(64), 1);
+    assert!(jh.is_finished());
+    assert_eq!(el.next_sleep(), ZERO, "the batch was full");
+
+    let start = Instant::now();
+    el.park(Some(Duration::from_secs(5)));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(el.next_sleep(), None, "nothing was left");
+}
+
 /// An unpark carries no task: the tick after the park it ends turns the
 /// driver as any other does.
 #[cfg(unix)]
@@ -1170,7 +1195,7 @@ fn spawn_blocking_holds_a_paused_clock() {
 /// The only test in this file that waits.
 #[test]
 fn timers_fire_on_the_real_clock() {
-    support::event_loop::timers_fire_on_the_real_clock();
+    support::event_loop::timers_fire_on_the_real_clock(true);
 }
 
 /// A park's wait is the driver's, where a paused clock advances by no more

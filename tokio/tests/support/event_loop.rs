@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Builder;
 
 /// The one event loop test that waits on the real clock: every other timer
-/// test pauses it.
-pub fn timers_fire_on_the_real_clock() {
+/// test pauses it. `park` is whether the target can wait in a park.
+pub fn timers_fire_on_the_real_clock(park: bool) {
     const SLEEP: Duration = Duration::from_millis(5);
 
     let mut el = Builder::new_current_thread()
@@ -29,6 +29,9 @@ pub fn timers_fire_on_the_real_clock() {
         }
     }
     assert!(start.elapsed() >= SLEEP);
+    if !park {
+        return;
+    }
 
     // A host that waits in `park_and_tick`.
     let start = Instant::now();

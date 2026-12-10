@@ -43,6 +43,21 @@ fn host_turn<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+// A park's wait is a suspension there. Without JSPI it could only spin,
+// holding the host loop that delivers the events it waits for.
+#[cfg(all(target_os = "emscripten", not(target_feature = "atomics")))]
+fn assert_can_park() {
+    assert!(
+        crate::runtime::jspi::jspi_enabled(),
+        "cannot park an event loop on wasm32-unknown-emscripten: it suspends \
+         on the host event loop, which needs the build to link `-sJSPI`. \
+         Call `tick` from a host callback instead"
+    );
+}
+
+#[cfg(not(all(target_os = "emscripten", not(target_feature = "atomics"))))]
+fn assert_can_park() {}
+
 /// A runtime driven by a host event loop instead of by parking a thread.
 ///
 /// Built with [`Builder::build_event_loop`] from a `current_thread` builder.
@@ -256,6 +271,7 @@ impl<R: Scheduler> Core<R> {
     }
 
     fn park(&mut self, timeout: Option<Duration>) {
+        assert_can_park();
         let runtime = &self.runtime;
         let handle = runtime.handle();
         self.local_ready =
@@ -267,6 +283,7 @@ impl<R: Scheduler> Core<R> {
     }
 
     fn park_and_tick(&mut self, timeout: Option<Duration>, max_tasks: usize) -> usize {
+        assert_can_park();
         let runtime = &self.runtime;
         let handle = runtime.handle();
         let (ran, local_ready) =
@@ -450,10 +467,15 @@ macro_rules! event_loop_methods {
         /// where the I/O driver is enabled on a target that exposes no
         /// descriptor, the only way to wait for I/O.
         ///
+        /// On Emscripten a park suspends the calling JSPI activation, for a
+        /// turn of the host loop even when it does not wait. A host callback
+        /// has none to suspend, and calls [`tick`](Self::tick) instead.
+        ///
         /// # Panics
         ///
         /// Panics if called from within a runtime, including from one of this
-        /// loop's own tasks.
+        /// loop's own tasks, and on Emscripten if the build does not link
+        /// `-sJSPI`.
         pub fn park(&mut self, timeout: Option<Duration>) {
             self.core.park(timeout);
         }
@@ -468,7 +490,7 @@ macro_rules! event_loop_methods {
         ///
         /// # Panics
         ///
-        /// Panics as [`tick`](Self::tick) does.
+        /// Panics as [`tick`](Self::tick) and [`park`](Self::park) do.
         pub fn park_and_tick(&mut self, timeout: Option<Duration>, max_tasks: usize) -> usize {
             self.core.park_and_tick(timeout, max_tasks)
         }
