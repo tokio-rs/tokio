@@ -216,8 +216,13 @@ impl CoreGuard<'_> {
         driver: impl FnOnce(&Context, Box<Core>, &Turn<'_>) -> Box<Core>,
     ) -> (usize, bool) {
         let ret = self.enter(|core, context| {
+            // Before the driver's turn, which may wait.
+            if core.unhandled_panic {
+                return (core, Err(Panicked));
+            }
             let turn = Turn::begin(&context.handle);
             let core = driver(context, core, &turn);
+            let core = context.auto_advance(core, &turn);
             let (core, ran) = context.run_batch(core, max_tasks);
             let local = !core.tasks.is_empty();
             (core, ran.map(|ran| (ran, local)))
@@ -233,6 +238,30 @@ impl CoreGuard<'_> {
 }
 
 impl Context {
+    /// With nothing to run, a runtime waits for its next timer, and a paused
+    /// clock is advanced to it instead. A park that waits does that in the
+    /// driver; a tick has no wait, and neither has a park whose timeout
+    /// the paused timer made zero, so it is done here, ahead of the batch.
+    #[cfg(feature = "test-util")]
+    fn auto_advance(&self, core: Box<Core>, turn: &Turn<'_>) -> Box<Core> {
+        if turn.unparked || self.has_pending_work(&core) {
+            return core;
+        }
+        let driver = &self.handle.driver;
+        // The timers that fire schedule their tasks into the core.
+        let (core, ()) = self.enter(core, || {
+            if let Some(time) = &driver.time {
+                time.auto_advance(&driver.clock);
+            }
+        });
+        core
+    }
+
+    #[cfg(not(feature = "test-util"))]
+    fn auto_advance(&self, core: Box<Core>, _turn: &Turn<'_>) -> Box<Core> {
+        core
+    }
+
     /// `Context::park` with a bound, returning whether tasks are in the
     /// local queue.
     fn park_timeout(

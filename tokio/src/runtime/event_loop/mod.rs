@@ -118,7 +118,7 @@ fn host_turn<R>(f: impl FnOnce() -> R) -> R {
 /// host sleeps on that queue with `next_sleep` as the timeout. This suffices
 /// without the I/O driver, as here; with it, I/O readiness reaches neither
 /// the callback nor the queue, so where `event_fd` is `None` the host waits
-/// in `park` instead.
+/// in `park_and_tick` instead.
 ///
 /// ```
 /// use std::sync::mpsc;
@@ -293,7 +293,14 @@ impl<R: Scheduler> Core<R> {
         }
         #[cfg(feature = "time")]
         {
-            driver.time.as_ref()?.next_timeout(&driver.clock)
+            let timeout = driver.time.as_ref()?.next_timeout(&driver.clock)?;
+            // The next tick advances a paused clock to the timer, which
+            // leaves the host no wait to take.
+            #[cfg(feature = "test-util")]
+            if driver.clock.state() == crate::time::ClockState::Paused {
+                return Some(Duration::ZERO);
+            }
+            Some(timeout)
         }
         #[cfg(not(feature = "time"))]
         {
@@ -346,6 +353,12 @@ macro_rules! event_loop_methods {
         /// Polls the I/O driver without blocking, then polls up to
         /// `max_tasks` ready tasks. Returns the number of tasks polled.
         /// `max_tasks == 0` polls the driver, and runs no tasks.
+        ///
+        /// On a paused clock (`test-util`), a tick with nothing to run
+        /// advances the clock to the next timer, as a `park` does, and
+        /// [`next_sleep`](Self::next_sleep) is `Some(ZERO)` while a timer is
+        /// pending. A `spawn_blocking` task holds the clock back, and
+        /// `next_sleep` is then the time to the timer.
         ///
         /// Call this on a wakeup or when [`next_sleep`](Self::next_sleep) has
         /// elapsed, and again while `next_sleep` is `Some(ZERO)`. A wakeup
