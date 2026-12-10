@@ -7,11 +7,12 @@ license = "MIT"
 publish = false
 
 [features]
-full = ["tokio/full"]
+full = ["tokio/full", "dep:tokio-macros"]
 rt = ["tokio/rt", "tokio/macros"]
 
 [dependencies]
 tokio = { version = "1.0.0", path = "../tokio", optional = true }
+tokio-macros = { path = "../tokio-macros", optional = true }
 
 [dev-dependencies]
 trybuild = "1.0"
