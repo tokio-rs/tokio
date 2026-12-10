@@ -12,6 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
@@ -124,7 +125,24 @@ fn io_driver_exposes_event_fd() {
 /// The only test in this file that waits.
 #[test]
 fn timers_fire_on_the_real_clock() {
-    support::event_loop::timers_fire_on_the_real_clock();
+    support::event_loop::timers_fire_on_the_real_clock(jspi_linked());
+}
+
+// A park's wait is a suspension. Without JSPI it would hold the host loop
+// that delivers its events instead.
+#[test]
+fn park_panics_without_jspi() {
+    if jspi_linked() || cfg!(not(panic = "unwind")) {
+        return;
+    }
+    let mut el = Builder::new_current_thread()
+        .enable_time()
+        .build_local_event_loop(Default::default())
+        .unwrap();
+    el.spawn_local(async {});
+    assert!(catch_unwind(AssertUnwindSafe(|| el.park(Some(Duration::ZERO)))).is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| el.park_and_tick(None, 64))).is_err());
+    assert_eq!(el.tick(64), 1);
 }
 
 #[test]

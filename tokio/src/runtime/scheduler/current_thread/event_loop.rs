@@ -279,12 +279,16 @@ impl Context {
 
         // As in `Context::park`: `parked` is set before the re-check, so a
         // remote wakeup either unparks the driver or is seen here. The time
-        // driver bounds the wait by its next expiration; ready work bounds
-        // it to a zero-timeout turn.
-        let wait = timeout != Some(Duration::ZERO) && !self.has_pending_work(&core) && {
-            handle.shared.parked.swap(true, AcqRel);
-            !self.has_pending_work(&core)
-        };
+        // driver bounds the wait by its next expiration; ready work, or
+        // events the last turn may have left, bound it to a zero-timeout
+        // turn.
+        let wait = timeout != Some(Duration::ZERO)
+            && !handle.driver.has_io_backlog()
+            && !self.has_pending_work(&core)
+            && {
+                handle.shared.parked.swap(true, AcqRel);
+                !self.has_pending_work(&core)
+            };
 
         if wait {
             core.metrics.about_to_park();
