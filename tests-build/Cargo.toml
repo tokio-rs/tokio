@@ -12,7 +12,7 @@ rt = ["tokio/rt", "tokio/macros"]
 
 [dependencies]
 tokio = { version = "1.0.0", path = "../tokio", optional = true }
-tokio-macros = { path = "../tokio-macros", optional = true }
+tokio-macros = { version = "~2.7.0", path = "../tokio-macros", optional = true }
 
 [dev-dependencies]
 trybuild = "1.0"
