@@ -4,29 +4,34 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use tokio::runtime::Builder;
+use tokio::runtime::{Builder, LocalEventLoop};
 
 /// The one event loop test that waits on the real clock: every other timer
 /// test pauses it. A timer fires for a host that sleeps for `next_sleep` by
-/// itself, and another for a host that waits in `park`.
+/// itself, and another for a host that waits in `park_and_tick`.
 pub fn timers_fire_on_the_real_clock() {
+    const SLEEP: Duration = Duration::from_millis(5);
+
     let mut el = Builder::new_current_thread()
         .enable_time()
         .build_local_event_loop(Default::default())
         .unwrap();
-    let fired = Rc::new(Cell::new(0));
-    for ms in [5, 10] {
+    let fired = Rc::new(Cell::new(false));
+    // One timer per host: a host that oversleeps would fire two at once.
+    let sleep = |el: &LocalEventLoop| {
         let fired = fired.clone();
+        fired.set(false);
         el.spawn_local(async move {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
-            fired.set(fired.get() + 1);
+            tokio::time::sleep(SLEEP).await;
+            fired.set(true);
         });
-    }
-    let start = Instant::now();
+        Instant::now()
+    };
 
+    let start = sleep(&el);
     loop {
         el.tick(64);
-        if fired.get() == 1 {
+        if fired.get() {
             break;
         }
         match el.next_sleep() {
@@ -35,10 +40,11 @@ pub fn timers_fire_on_the_real_clock() {
             None => panic!("a pending timer bounds next_sleep"),
         }
     }
-    assert!(start.elapsed() >= Duration::from_millis(5));
+    assert!(start.elapsed() >= SLEEP);
 
-    while fired.get() < 2 {
+    let start = sleep(&el);
+    while !fired.get() {
         el.park_and_tick(None, 64);
     }
-    assert!(start.elapsed() >= Duration::from_millis(10));
+    assert!(start.elapsed() >= SLEEP);
 }
