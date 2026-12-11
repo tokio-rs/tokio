@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
+use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Poll;
@@ -745,7 +746,7 @@ impl LocalSet {
         // Spawning via the free fn `spawn` does not require this, as it can
         // only be called from *within* a future executing on the `LocalSet` —
         // in that case, the `LocalSet` must already be awake.
-        self.context.shared.waker.wake();
+        self.context.shared.wake();
         handle
     }
 
@@ -1084,6 +1085,19 @@ impl<T: Future> Future for RunUntil<'_, T> {
 }
 
 impl Shared {
+    /// Wake the `LocalSet` task.
+    ///
+    /// The waker belongs to whoever polls the `LocalSet`, so it may panic.
+    /// Catch the panic: it must not unwind out of `Waker::wake` (and out of
+    /// e.g. `LocalSet::spawn_local` or task scheduling). This is the master
+    /// counterpart of #8870, which fixed the same two `schedule` wake calls
+    /// on the `tokio-1.51.x` branch only.
+    fn wake(&self) {
+        let _ = panic::catch_unwind(AssertUnwindSafe(|| {
+            self.waker.wake();
+        }));
+    }
+
     /// Schedule the provided task on the scheduler.
     fn schedule(&self, task: task::Notified<Arc<Self>>) {
         CURRENT.with(|localdata| {
@@ -1107,7 +1121,7 @@ impl Shared {
                     }
                     // We still have to wake the `LocalSet`, because it isn't
                     // currently being polled.
-                    self.waker.wake();
+                    self.wake();
                 }
 
                 // We are *not* on the thread that owns the `LocalSet`, so we
@@ -1121,7 +1135,7 @@ impl Shared {
                     if let Some(queue) = lock.as_mut() {
                         queue.push_back(task);
                         drop(lock);
-                        self.waker.wake();
+                        self.wake();
                     }
                 }
             }
