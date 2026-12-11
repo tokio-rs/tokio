@@ -567,10 +567,9 @@ impl Trailer {
         }
     }
 
-    pub(super) unsafe fn set_waker(&self, waker: Option<Waker>) {
-        self.waker.with_mut(|ptr| {
-            *ptr = waker;
-        });
+    pub(super) unsafe fn set_waker(&self, waker: Option<Waker>) -> Option<Waker> {
+        self.waker
+            .with_mut(|ptr| std::mem::replace(&mut *ptr, waker))
     }
 
     pub(super) unsafe fn will_wake(&self, waker: &Waker) -> bool {
