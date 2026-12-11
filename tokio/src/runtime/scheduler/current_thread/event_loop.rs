@@ -195,15 +195,15 @@ impl CoreGuard<'_> {
     }
 
     fn park(self, timeout: Option<Duration>) -> bool {
-        self.enter(|core, context| {
-            let turn = Turn::begin(&context.handle);
-            context.park_timeout(core, &context.handle, turn.bound(timeout))
+        self.turn(|context, core, turn| {
+            let (core, local) = context.park_timeout(core, turn.bound(timeout));
+            (core, Ok(local))
         })
     }
 
     fn park_and_tick(self, timeout: Option<Duration>, max_tasks: usize) -> (usize, bool) {
         self.batch(max_tasks, |context, core, turn| {
-            let (core, _) = context.park_timeout(core, &context.handle, turn.bound(timeout));
+            let (core, _) = context.park_timeout(core, turn.bound(timeout));
             core
         })
     }
@@ -215,17 +215,27 @@ impl CoreGuard<'_> {
         max_tasks: usize,
         driver: impl FnOnce(&Context, Box<Core>, &Turn<'_>) -> Box<Core>,
     ) -> (usize, bool) {
+        self.turn(|context, core, turn| {
+            let core = driver(context, core, turn);
+            let core = context.auto_advance(core, turn);
+            let (core, ran) = context.run_batch(core, max_tasks);
+            let local = !core.tasks.is_empty();
+            (core, ran.map(|ran| (ran, local)))
+        })
+    }
+
+    /// A tick or park. A runtime that an unhandled panic shut down refuses
+    /// either, before the driver's turn, which may wait.
+    fn turn<R>(
+        self,
+        f: impl FnOnce(&Context, Box<Core>, &Turn<'_>) -> (Box<Core>, Result<R, Panicked>),
+    ) -> R {
         let ret = self.enter(|core, context| {
-            // Before the driver's turn, which may wait.
             if core.unhandled_panic {
                 return (core, Err(Panicked));
             }
             let turn = Turn::begin(&context.handle);
-            let core = driver(context, core, &turn);
-            let core = context.auto_advance(core, &turn);
-            let (core, ran) = context.run_batch(core, max_tasks);
-            let local = !core.tasks.is_empty();
-            (core, ran.map(|ran| (ran, local)))
+            f(context, core, &turn)
         });
 
         match ret {
@@ -267,9 +277,9 @@ impl Context {
     fn park_timeout(
         &self,
         mut core: Box<Core>,
-        handle: &Handle,
         timeout: Option<Duration>,
     ) -> (Box<Core>, bool) {
+        let handle = &self.handle;
         let mut driver = core.driver.take().expect("driver missing");
 
         if let Some(f) = &handle.shared.config.before_park {

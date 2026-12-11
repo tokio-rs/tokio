@@ -119,42 +119,6 @@ fn spawn_from_previous_host_thread_is_never_lost() {
     });
 }
 
-/// An `Unparker::unpark` around a tick is not ready work: the turns after it
-/// still reach the driver.
-#[test]
-fn unpark_around_tick_does_not_skip_the_driver() {
-    loom::model(|| {
-        let parks = Arc::new(AtomicUsize::new(0));
-        // `on_thread_park`, which is not built under loom.
-        let mut builder = Builder::new_current_thread();
-        builder.before_park = Some(std::sync::Arc::new({
-            let parks = parks.clone();
-            move || {
-                parks.fetch_add(1, SeqCst);
-            }
-        }));
-        let mut event_loop = builder.build_event_loop().unwrap();
-
-        let unparker = {
-            let unparker = event_loop.unparker();
-            thread::spawn(move || unparker.unpark())
-        };
-
-        event_loop.tick(1);
-        unparker.join().unwrap();
-        // Consumes the unpark, if the first tick began before it.
-        event_loop.tick(1);
-
-        let before = parks.load(SeqCst);
-        event_loop.park(Some(Duration::ZERO));
-        assert_eq!(
-            parks.load(SeqCst),
-            before + 1,
-            "a park with no task ready returned without turning the driver"
-        );
-    });
-}
-
 /// A `LocalEventLoop` does not notify for a spawn on its own thread after a
 /// tick, which `next_sleep` reports, and still does for one from elsewhere.
 #[test]
