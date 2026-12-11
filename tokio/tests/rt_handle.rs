@@ -134,7 +134,7 @@ fn has_time_with_enable_time() {
 }
 
 #[test]
-#[cfg(all(feature = "time", not(target_os = "wasi")))]
+#[cfg(all(feature = "time", feature = "rt-multi-thread", not(target_os = "wasi")))]
 fn has_time_multi_thread() {
     let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
     assert!(!rt.handle().has_time());
