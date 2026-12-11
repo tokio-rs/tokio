@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "tokio"
-version = "1.51.6"
+version = "1.51.7"
 dependencies = [
  "async-stream",
  "backtrace",
