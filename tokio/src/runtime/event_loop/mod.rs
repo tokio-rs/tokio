@@ -3,8 +3,8 @@
 //! The scheduler drives to a fixed point, then waits. A native runtime waits
 //! by parking its thread in the driver; an event loop leaves the wait to the
 //! host. It exposes what the host needs to wait on its behalf, a descriptor
-//! that becomes readable when the loop has work, a callback for the same, and
-//! the time until the soonest timer, and the host calls [`EventLoop::tick`]
+//! that becomes readable when the loop has work, a callback for its wakeups
+//! other than I/O, and the time until the soonest timer, and the host calls [`EventLoop::tick`]
 //! when either fires, for one zero-timeout turn of the driver and one batch
 //! of tasks. A host that would rather block can do so in
 //! [`EventLoop::park_and_tick`], whose turn of the driver waits, or in
@@ -23,9 +23,8 @@
 
 use crate::runtime::local_runtime::LocalRuntime;
 use crate::runtime::scheduler::current_thread::CurrentThread;
-use crate::runtime::{context, EnterGuard, Handle, Runtime};
+use crate::runtime::{context, AutoBox, EnterGuard, Handle, Runtime};
 use crate::task::JoinHandle;
-use crate::util::rand::RngSeed;
 use crate::util::trace::SpawnMeta;
 
 use std::future::Future;
@@ -212,8 +211,6 @@ struct Core<R> {
     /// Whether the last tick or park left tasks in the local queue. The
     /// local queue only changes while the loop is ticked or parked.
     local_ready: bool,
-    /// The random number generator's state between turns.
-    rng_seed: RngSeed,
 }
 
 /// `Runtime` or `LocalRuntime`, built `current_thread`.
@@ -242,13 +239,10 @@ impl Scheduler for LocalRuntime {
 
 impl<R: Scheduler> Core<R> {
     fn new(runtime: R) -> Core<R> {
-        let handle = &runtime.handle().inner;
-        handle.as_current_thread().set_host_idle();
-        let rng_seed = handle.seed_generator().next_seed();
+        runtime.handle().inner.as_current_thread().set_host_idle();
         Core {
             runtime,
             local_ready: false,
-            rng_seed,
         }
     }
 
@@ -260,7 +254,7 @@ impl<R: Scheduler> Core<R> {
         let runtime = &self.runtime;
         let handle = runtime.handle();
         let (ran, local_ready) = host_turn(|| {
-            context::enter_runtime_with_seed(&handle.inner, false, &mut self.rng_seed, |_| {
+            context::enter_runtime(&handle.inner, false, |_| {
                 runtime
                     .current_thread()
                     .tick(handle.inner.as_current_thread(), max_tasks)
@@ -275,7 +269,7 @@ impl<R: Scheduler> Core<R> {
         let runtime = &self.runtime;
         let handle = runtime.handle();
         self.local_ready =
-            context::enter_runtime_with_seed(&handle.inner, false, &mut self.rng_seed, |_| {
+            context::enter_runtime(&handle.inner, false, |_| {
                 runtime
                     .current_thread()
                     .park(handle.inner.as_current_thread(), timeout)
@@ -287,7 +281,7 @@ impl<R: Scheduler> Core<R> {
         let runtime = &self.runtime;
         let handle = runtime.handle();
         let (ran, local_ready) =
-            context::enter_runtime_with_seed(&handle.inner, false, &mut self.rng_seed, |_| {
+            context::enter_runtime(&handle.inner, false, |_| {
                 runtime.current_thread().park_and_tick(
                     handle.inner.as_current_thread(),
                     timeout,
@@ -334,12 +328,14 @@ impl<R: Scheduler> Core<R> {
 
 /// Wakes a parked [`EventLoop`] or [`LocalEventLoop`] from any thread.
 ///
-/// Obtained from [`EventLoop::unparker`]. An `unpark` makes the current or
-/// next [`park`](EventLoop::park) return, and notifies the host as a wakeup
+/// Obtained from [`EventLoop::unparker`]. An `unpark` ends the current
+/// [`park`](EventLoop::park), or is taken by the next tick or park to begin,
+/// and a park that takes it does not wait. It notifies the host as a wakeup
 /// that carries work does: through [`event_fd`](EventLoop::event_fd) and
 /// [`on_work_available`] if the host is idle, and through
 /// [`next_sleep`](EventLoop::next_sleep), which reports `Some(ZERO)` until
-/// a tick or park that begins after it consumes it.
+/// that tick or park. A tick takes it as a park does, so a host checks what
+/// it is unparked for after its last tick and before it parks.
 ///
 /// [`on_work_available`]: crate::runtime::Builder::on_work_available
 #[derive(Clone, Debug)]
@@ -348,7 +344,8 @@ pub struct Unparker {
 }
 
 impl Unparker {
-    /// Wakes the event loop: a current or future `park` returns.
+    /// Wakes the event loop: the current `park` returns, or the next tick or
+    /// park takes the unpark, and a park that takes it does not wait.
     pub fn unpark(&self) {
         self.handle.inner.as_current_thread().unpark_host();
     }
@@ -426,7 +423,8 @@ macro_rules! event_loop_methods {
         }
 
         /// The I/O driver's descriptor, readable when the loop has work other
-        /// than a timer, for the host to add to its own wait set.
+        /// than a timer, for the host to add to its own wait set. The host
+        /// only waits on it.
         ///
         /// This is the reactor's own `epoll` or `kqueue` descriptor, readable
         /// while it has pending events: I/O readiness and signals directly,
@@ -471,11 +469,14 @@ macro_rules! event_loop_methods {
         /// turn of the host loop even when it does not wait. A host callback
         /// has none to suspend, and calls [`tick`](Self::tick) instead.
         ///
+        /// On a paused clock (`test-util`) a park advances the clock by the
+        /// time it would have waited, to the next timer or by `timeout` if
+        /// that is nearer, and waits only with neither.
+        ///
         /// # Panics
         ///
-        /// Panics if called from within a runtime, including from one of this
-        /// loop's own tasks, and on Emscripten if the build does not link
-        /// `-sJSPI`.
+        /// Panics as [`tick`](Self::tick) does, and on Emscripten if the
+        /// build does not link `-sJSPI`.
         pub fn park(&mut self, timeout: Option<Duration>) {
             self.core.park(timeout);
         }
@@ -486,7 +487,8 @@ macro_rules! event_loop_methods {
         /// The wait is the driver's poll, so the tasks it wakes run without
         /// a second one. A `park` followed by a [`tick`](Self::tick) polls
         /// the driver twice: the host may have waited on
-        /// [`event_fd`](Self::event_fd) in between.
+        /// [`event_fd`](Self::event_fd) in between. A paused clock advances
+        /// as it does in a `park` and then a `tick`.
         ///
         /// # Panics
         ///
@@ -553,9 +555,16 @@ impl LocalEventLoop {
         F::Output: 'static,
     {
         let meta = SpawnMeta::new_unnamed(std::mem::size_of::<F>());
+        let handle = self.core.handle();
         // SAFETY: `LocalEventLoop` is `!Send`, so this is the thread that
         // built the runtime, and `tick` polls only on that thread.
-        unsafe { self.core.handle().spawn_local_named(future, meta) }
+        unsafe {
+            if AutoBox::<F>::SHOULD_BOX {
+                handle.spawn_local_named(Box::pin(future), meta)
+            } else {
+                handle.spawn_local_named(future, meta)
+            }
+        }
     }
 
     event_loop_methods!();

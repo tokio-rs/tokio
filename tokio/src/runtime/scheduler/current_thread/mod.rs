@@ -283,6 +283,11 @@ impl CurrentThread {
     pub(crate) fn shutdown(&mut self, handle: &scheduler::Handle) {
         let handle = handle.as_current_thread();
 
+        // An event loop's host is not notified from here on: of the wakes
+        // between the tasks dropped below, or of a wakeup after them.
+        #[cfg(tokio_unstable)]
+        handle.shared.parked.swap(false, AcqRel);
+
         // Avoid a double panic if we are currently panicking and
         // the lock may be poisoned.
 

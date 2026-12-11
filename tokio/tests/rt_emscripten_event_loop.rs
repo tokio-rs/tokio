@@ -17,7 +17,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 
-use tokio::runtime::{Builder, LocalEventLoop};
+use tokio::runtime::{Builder, LocalEventLoop, Unparker};
 use tokio::sync::oneshot;
 
 mod support {
@@ -109,6 +109,49 @@ fn tick_from_host_callback_with_io_driver() {
         return;
     }
     run_hosted(Builder::new_current_thread().enable_all());
+}
+
+thread_local! {
+    static UNPARKER: RefCell<Option<Unparker>> = const { RefCell::new(None) };
+}
+
+extern "C" fn host_unpark(_: *mut c_void) {
+    if let Some(unparker) = UNPARKER.with(|unparker| unparker.borrow_mut().take()) {
+        unparker.unpark();
+    }
+}
+
+/// Parks straight after a tick, with an unpark posted to the host loop: a
+/// host callback is another activation on the park's own thread.
+fn unpark_from_host_callback(builder: &mut Builder) {
+    let mut el = builder.build_local_event_loop(Default::default()).unwrap();
+    el.tick(64);
+    UNPARKER.with(|unparker| *unparker.borrow_mut() = Some(el.unparker()));
+    // SAFETY: schedules `host_unpark` on the host loop; it takes no argument.
+    unsafe { emscripten_async_call(host_unpark, std::ptr::null_mut(), 0) };
+
+    let start = Instant::now();
+    el.park(Some(Duration::from_secs(5)));
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+// The park is suspended on the parker's promise, which the unpark settles.
+#[test]
+fn host_callback_unparks_a_park() {
+    if !jspi_linked() {
+        return;
+    }
+    unpark_from_host_callback(Builder::new_current_thread().enable_time());
+}
+
+// The park is suspended in `epoll_wait`, which the driver's waker ends.
+#[cfg(feature = "net")]
+#[test]
+fn host_callback_unparks_a_park_with_io_driver() {
+    if !jspi_linked() {
+        return;
+    }
+    unpark_from_host_callback(Builder::new_current_thread().enable_all());
 }
 
 // The reactor is an epoll set, whose descriptor the host listens on.

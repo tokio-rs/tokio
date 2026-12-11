@@ -1293,9 +1293,11 @@ impl Builder {
         /// [`next_sleep`] instead, so a host that ticks until that is not
         /// `Some(ZERO)` sees each transition from idle to having work once.
         ///
-        /// It may be invoked from any thread, from within the runtime's
-        /// scheduling and timer internals, and must not call into the runtime
-        /// or tick the loop itself: it should post a tick to the host.
+        /// It runs on the thread that makes the wakeup, inside its spawn,
+        /// wake or unpark, from within the runtime's scheduling and timer
+        /// internals. It must not call into the runtime, tick the loop
+        /// itself, or take a lock that thread may hold: it should post a tick
+        /// to the host.
         ///
         /// This is for a host whose wait is not descriptor-based, such as a
         /// parent executor that sleeps on a futex, and for an event loop

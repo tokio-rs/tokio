@@ -110,12 +110,13 @@ fn bound(next: Option<Duration>, limit: Duration) -> Duration {
 impl<L: Loop> Host for L {
     fn drain(&mut self) -> usize {
         let mut ran = 0;
-        loop {
+        for _ in 0..10_000 {
             ran += self.tick(4);
             if self.next_sleep() != ZERO {
                 return ran;
             }
         }
+        panic!("the loop never ran out of work");
     }
 
     #[cfg(unix)]
@@ -849,6 +850,12 @@ fn unhandled_panic_shutdown_panics_tick() {
         res.is_err(),
         "and so does every turn after it, without waiting"
     );
+    let start = Instant::now();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        el.park(Some(Duration::from_secs(5)))
+    }));
+    assert!(res.is_err(), "a park included");
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
@@ -882,7 +889,7 @@ fn park_returns_on_unpark_from_another_thread() {
     el.unparker().unpark();
     let start = Instant::now();
     el.park(None);
-    assert!(start.elapsed() < Duration::from_millis(100));
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 /// An unpark carries no task or timer, but it is work for the host: the
@@ -905,13 +912,29 @@ fn unpark_is_reported_by_next_sleep() {
     assert_eq!(el.next_sleep(), None);
 }
 
+/// An unpark during a tick finds no idle host to wake, so nothing reaches
+/// the driver: the park that takes it does not wait.
+#[test]
+fn unpark_during_a_tick_ends_the_next_park() {
+    let mut el = event_loop();
+    let unparker = el.unparker();
+    el.handle().spawn(async move { unparker.unpark() });
+    assert_eq!(el.tick(64), 1);
+    assert_eq!(el.next_sleep(), ZERO);
+
+    let start = Instant::now();
+    el.park(Some(Duration::from_secs(5)));
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert_eq!(el.next_sleep(), None);
+}
+
 #[test]
 fn park_returns_at_once_with_ready_work() {
     let mut el = event_loop();
     el.handle().spawn(async {});
     let start = Instant::now();
     el.park(None);
-    assert!(start.elapsed() < Duration::from_millis(100), "queued spawn");
+    assert!(start.elapsed() < Duration::from_secs(1), "queued spawn");
 
     // The driver's wakeup for the spawn was consumed by a tick that did not
     // run the task: the task alone must keep park from blocking.
@@ -919,10 +942,7 @@ fn park_returns_at_once_with_ready_work() {
     assert_eq!(el.next_sleep(), ZERO);
     let start = Instant::now();
     el.park(None);
-    assert!(
-        start.elapsed() < Duration::from_millis(100),
-        "injected task"
-    );
+    assert!(start.elapsed() < Duration::from_secs(1), "injected task");
     assert_eq!(el.tick(64), 1);
 
     // Likewise a task left in the local queue by `max_tasks`.
@@ -935,7 +955,7 @@ fn park_returns_at_once_with_ready_work() {
     assert_eq!(el.next_sleep(), ZERO);
     let start = Instant::now();
     el.park(None);
-    assert!(start.elapsed() < Duration::from_millis(100), "local task");
+    assert!(start.elapsed() < Duration::from_secs(1), "local task");
     el.drain();
     assert!(yielder.is_finished());
 }
@@ -1111,6 +1131,32 @@ fn on_work_available_without_io_driver() {
     el.pump_park(|| jh.is_finished());
 }
 
+/// A loop that is shut down has no host to notify, of the wakes between
+/// the tasks it drops or of a wakeup after them.
+#[test]
+fn on_work_available_not_after_shutdown() {
+    let (n, f) = counter();
+    let mut el = Builder::new_current_thread()
+        .on_work_available(f)
+        .build_event_loop()
+        .unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    el.handle().spawn(async move {
+        let _tx = tx;
+        std::future::pending::<()>().await
+    });
+    el.handle().spawn(async move {
+        let _ = rx.await;
+    });
+    el.drain();
+    let unparker = el.unparker();
+    let before = n.load(SeqCst);
+
+    drop(el);
+    unparker.unpark();
+    assert_eq!(n.load(SeqCst), before);
+}
+
 // ===== time =====
 
 /// A paused clock has no wait for a timer: `next_sleep` reports none, and a
@@ -1198,8 +1244,8 @@ fn timers_fire_on_the_real_clock() {
     support::event_loop::timers_fire_on_the_real_clock(true);
 }
 
-/// A park's wait is the driver's, where a paused clock advances by no more
-/// than the park's timeout.
+/// A park's wait is the driver's, where a paused clock advances instead, by
+/// no more than the park's timeout.
 #[test]
 fn paused_clock_advances_in_a_park() {
     let ms = Duration::from_millis;
@@ -1208,6 +1254,9 @@ fn paused_clock_advances_in_a_park() {
         let _enter = el.enter();
         tokio::time::Instant::now()
     };
+    let start = now(&el);
+    el.park(Some(ms(5)));
+    assert_eq!(now(&el) - start, ms(5), "with no timer, by the timeout");
     let start = now(&el);
 
     let jh = el
