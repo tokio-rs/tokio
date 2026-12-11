@@ -1,3 +1,18 @@
+# 1.53.4 (December 11th, 2026)
+
+### Fixed
+
+- rt: abort if dropping a caught panic payload panics ([#8869])
+- rt: handle panicking join wakers in task harness ([#8867])
+- rt: handle panicking `LocalSet` waker in `wake_by_val` ([#8870])
+- rt: keep `current_thread` driver when a waker panics during park ([#8880])
+- rt: keep `JOIN_WAKER` consistent when replacing waker panics ([#8868])
+
+### Fixed (unstable)
+
+- io: release cancelled `io_uring` resources outside the ring lock ([#8785])
+- rt: fix `io_uring` shutdown errors ([#8634])
+
 # 1.53.3 (October 13th, 2026)
 
 ### Added
