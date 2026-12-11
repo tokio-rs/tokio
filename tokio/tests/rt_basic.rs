@@ -265,6 +265,55 @@ fn runtime_usable_after_waker_panics_in_driver() {
 }
 
 #[test]
+#[cfg(panic = "unwind")]
+fn runtime_usable_after_park_callbacks_panic() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::Arc;
+
+    let panic_on_park = Arc::new(AtomicBool::new(true));
+    let panic_on_unpark = Arc::new(AtomicBool::new(true));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .on_thread_park({
+            let panic_on_park = panic_on_park.clone();
+            move || {
+                if panic_on_park.swap(false, Ordering::SeqCst) {
+                    panic!("on_thread_park panicked");
+                }
+            }
+        })
+        .on_thread_unpark({
+            let panic_on_unpark = panic_on_unpark.clone();
+            move || {
+                if panic_on_unpark.swap(false, Ordering::SeqCst) {
+                    panic!("on_thread_unpark panicked");
+                }
+            }
+        })
+        .build()
+        .unwrap();
+
+    // First block_on panics in `on_thread_park`.
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+    }));
+    assert!(res.is_err());
+
+    // Second block_on parks and panics in `on_thread_unpark`.
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+    }));
+    assert!(res.is_err());
+
+    // Runtime remains usable afterwards.
+    rt.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+    assert!(!panic_on_park.load(Ordering::SeqCst));
+    assert!(!panic_on_unpark.load(Ordering::SeqCst));
+}
+
+#[test]
 fn spawn_two() {
     let rt = rt();
 
