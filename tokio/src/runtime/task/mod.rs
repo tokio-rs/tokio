@@ -186,6 +186,7 @@ mod error;
 pub use self::error::JoinError;
 
 mod harness;
+pub(crate) use self::harness::catch_unwind;
 use self::harness::Harness;
 
 mod id;

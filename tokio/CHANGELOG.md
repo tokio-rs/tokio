@@ -232,6 +232,29 @@ This release reverts the LIFO slot stealing change introduced in 1.51.0
 [#8035]: https://github.com/tokio-rs/tokio/pull/8035
 [#8040]: https://github.com/tokio-rs/tokio/pull/8040
 
+# 1.51.7 (December 11th, 2026)
+
+### Fixed
+
+- rt: abort if dropping a caught panic payload panics ([#8869])
+- rt: handle panicking join wakers in task harness ([#8867])
+- rt: handle panicking `LocalSet` waker in `wake_by_val` ([#8870])
+- rt: keep `current_thread` driver when a waker panics during park ([#8880])
+- rt: keep `JOIN_WAKER` consistent when replacing waker panics ([#8868])
+
+### Fixed (unstable)
+
+- io: release cancelled `io_uring` resources outside the ring lock ([#8785])
+- rt: fix `io_uring` shutdown errors ([#8634])
+
+[#8634]: https://github.com/tokio-rs/tokio/pull/8634
+[#8785]: https://github.com/tokio-rs/tokio/pull/8785
+[#8867]: https://github.com/tokio-rs/tokio/pull/8867
+[#8868]: https://github.com/tokio-rs/tokio/pull/8868
+[#8869]: https://github.com/tokio-rs/tokio/pull/8869
+[#8870]: https://github.com/tokio-rs/tokio/pull/8870
+[#8880]: https://github.com/tokio-rs/tokio/pull/8880
+
 # 1.51.6 (October 13th, 2026)
 
 ### Added
