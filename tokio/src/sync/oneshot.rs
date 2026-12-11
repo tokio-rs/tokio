@@ -1311,6 +1311,16 @@ impl<T> Inner<T> {
             }
         }
 
+        if prev.is_tx_task_set() {
+            State::unset_tx_task(&self.state);
+            // SAFETY: The receiver only accesses `tx_task` (via
+            // `wake_by_ref`) in `close()` if `CLOSED` was set before
+            // `VALUE_SENT`. Since `prev` shows that `CLOSED` was not set
+            // when we set `VALUE_SENT`, the receiver will never access
+            // `tx_task`. Therefore, we have exclusive access here.
+            unsafe { self.tx_task.drop_task() };
+        }
+
         true
     }
 
