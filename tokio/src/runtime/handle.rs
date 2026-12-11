@@ -466,6 +466,25 @@ impl Handle {
         }
     }
 
+    cfg_time! {
+        /// Returns `true` if this runtime has its time driver enabled.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use tokio::runtime::Builder;
+        ///
+        /// let rt = Builder::new_current_thread().build().unwrap();
+        /// assert!(!rt.handle().has_time());
+        ///
+        /// let rt = Builder::new_current_thread().enable_time().build().unwrap();
+        /// assert!(rt.handle().has_time());
+        /// ```
+        pub fn has_time(&self) -> bool {
+            self.inner.driver().has_time()
+        }
+    }
+
     /// Returns the [`Id`] of the current `Runtime`.
     ///
     /// # Examples
