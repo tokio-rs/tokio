@@ -1221,10 +1221,11 @@ impl Core {
             return false;
         }
 
-        // When the final worker transitions **out** of searching to parked, it
-        // must check all the queues one last time in case work materialized
-        // between the last work scan and transitioning out of searching.
-        let is_last_searcher = worker.handle.shared.idle.transition_worker_to_parked(
+        // When no searching workers remain after this transition, check all
+        // queues one last time in case work materialized while all workers
+        // still counted as unparked (including when this worker was refused
+        // permission to search and all searchers finished before it parked).
+        let no_searchers_left = worker.handle.shared.idle.transition_worker_to_parked(
             &worker.handle.shared,
             worker.index,
             self.is_searching,
@@ -1234,7 +1235,7 @@ impl Core {
         // only.
         self.is_searching = false;
 
-        if is_last_searcher {
+        if no_searchers_left {
             worker.handle.notify_if_work_pending();
         }
 

@@ -907,6 +907,98 @@ fn different_runtime_names() {
     assert_ne!(rt1.handle().name().unwrap(), rt2.handle().name().unwrap());
 }
 
+#[test]
+#[cfg(target_has_atomic = "64")]
+#[cfg_attr(miri, ignore)]
+fn parked_worker_checks_injected_queue_after_failed_search() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{mpsc, Barrier};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let armed = Arc::new(AtomicBool::new(false));
+    let park_held = Arc::new(AtomicBool::new(false));
+    let unpark_count = Arc::new(AtomicUsize::new(0));
+    let w1_arrived = Arc::new(Barrier::new(2));
+    let w1_release = Arc::new(Barrier::new(2));
+    let w2_arrived = Arc::new(Barrier::new(2));
+    let w2_release = Arc::new(Barrier::new(2));
+
+    let runtime = runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .on_thread_park({
+            let armed = armed.clone();
+            let park_held = park_held.clone();
+            let w1_arrived = w1_arrived.clone();
+            let w1_release = w1_release.clone();
+            move || {
+                if armed.load(Ordering::SeqCst) && !park_held.swap(true, Ordering::SeqCst) {
+                    w1_arrived.wait();
+                    w1_release.wait();
+                }
+            }
+        })
+        .on_thread_unpark({
+            let armed = armed.clone();
+            let unpark_count = unpark_count.clone();
+            let w2_arrived = w2_arrived.clone();
+            let w2_release = w2_release.clone();
+            move || {
+                if armed.load(Ordering::SeqCst) && unpark_count.fetch_add(1, Ordering::SeqCst) == 1
+                {
+                    w2_arrived.wait();
+                    w2_release.wait();
+                }
+            }
+        })
+        .build()
+        .unwrap();
+
+    // Wait for both workers to park initially.
+    let metrics = runtime.metrics();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (0..metrics.num_workers()).any(|w| metrics.worker_park_unpark_count(w) % 2 == 0) {
+        assert!(Instant::now() < deadline, "workers did not park");
+        thread::sleep(Duration::from_millis(1));
+    }
+    armed.store(true, Ordering::SeqCst);
+
+    // Wake worker 1. It runs `async {}`, wakes worker 2 (which is held while
+    // still searching), fails to become searching, and is held before parking.
+    runtime.spawn(async {});
+    w1_arrived.wait();
+    w2_arrived.wait();
+
+    // Release worker 2 so it picks up a blocking task (leaving 0 searchers).
+    let (started_tx, started_rx) = mpsc::channel();
+    let (unblock_tx, unblock_rx) = mpsc::channel();
+    runtime.spawn(async move {
+        started_tx.send(()).unwrap();
+        let _ = unblock_rx.recv();
+    });
+    w2_release.wait();
+    started_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("blocking task did not start on worker 2");
+
+    // Both workers are still unparked and 0 are searching, so this task is
+    // injected without waking either worker.
+    let (done_tx, done_rx) = mpsc::channel();
+    runtime.spawn(async move {
+        let _ = done_tx.send(());
+    });
+
+    // Release worker 1 to finish parking; it must still check the injection
+    // queue and wake itself to run the injected task.
+    w1_release.wait();
+    let res = done_rx.recv_timeout(Duration::from_secs(1));
+
+    let _ = unblock_tx.send(());
+    runtime.shutdown_timeout(Duration::from_secs(2));
+
+    res.expect("injected task was stranded while one worker was parked");
+}
+
 fn rt() -> runtime::Runtime {
     runtime::Runtime::new().unwrap()
 }
