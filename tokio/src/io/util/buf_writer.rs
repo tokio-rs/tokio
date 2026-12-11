@@ -213,11 +213,11 @@ impl<W: AsyncWrite> AsyncWrite for BufWriter<W> {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SeekState {
-    /// `start_seek` has not been called.
+    /// No seek is in progress.
     Init,
-    /// `start_seek` has been called, but `poll_complete` has not yet been called.
+    /// The seek has not yet been submitted to the inner writer.
     Start(SeekFrom),
-    /// Waiting for completion of `poll_complete`.
+    /// The inner writer has started the seek but has not yet completed it.
     Pending,
 }
 

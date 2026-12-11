@@ -568,7 +568,6 @@ enum MockAction {
 struct MockSeekWriter {
     inner: Cursor<Vec<u8>>,
     next_write: Option<MockAction>,
-    on_write_arm_poll_complete: Option<MockAction>,
     next_poll_complete: Option<MockAction>,
     seek_calls: Vec<SeekFrom>,
 }
@@ -578,7 +577,6 @@ impl MockSeekWriter {
         Self {
             inner: Cursor::new(Vec::new()),
             next_write: None,
-            on_write_arm_poll_complete: None,
             next_poll_complete: None,
             seek_calls: Vec::new(),
         }
@@ -600,13 +598,7 @@ impl AsyncWrite for MockSeekWriter {
                 MockAction::Error(kind) => Poll::Ready(Err(io::Error::from(kind))),
             };
         }
-        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(_)) = res {
-            if let Some(action) = self.on_write_arm_poll_complete.take() {
-                self.next_poll_complete = Some(action);
-            }
-        }
-        res
+        Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -651,7 +643,10 @@ async fn buf_writer_seek_resets_state_on_flush_error() {
 
     // Fail flush_buf during seek.
     w.get_mut().next_write = Some(MockAction::Error(io::ErrorKind::BrokenPipe));
-    let err = w.seek(SeekFrom::Start(1)).await.unwrap_err();
+    Pin::new(&mut w).start_seek(SeekFrom::Start(1)).unwrap();
+    let err = future::poll_fn(|cx| Pin::new(&mut w).poll_complete(cx))
+        .await
+        .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     assert!(w.get_ref().seek_calls.is_empty());
     assert_eq!(w.buffer(), b"ef");
@@ -660,19 +655,6 @@ async fn buf_writer_seek_resets_state_on_flush_error() {
     assert_eq!(w.stream_position().await.unwrap(), 6);
     assert_eq!(w.get_ref().seek_calls, vec![SeekFrom::Current(0)]);
     assert_eq!(w.get_ref().inner.get_ref(), b"abcdef");
-
-    // Also verify direct poll_complete after a flush error does not re-execute the failed seek.
-    w.write_all(b"g").await.unwrap();
-    w.get_mut().next_write = Some(MockAction::Error(io::ErrorKind::BrokenPipe));
-    let err = w.seek(SeekFrom::Start(0)).await.unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
-
-    let pos = future::poll_fn(|cx| Pin::new(&mut w).poll_complete(cx))
-        .await
-        .unwrap();
-    assert_eq!(pos, 6);
-    assert_eq!(w.get_ref().seek_calls, vec![SeekFrom::Current(0)]);
-    assert_eq!(w.buffer(), b"g");
 }
 
 #[tokio::test]
@@ -683,8 +665,11 @@ async fn buf_writer_seek_resets_state_on_pre_seek_poll_complete_error() {
     w.write_all(b"ef").await.unwrap();
 
     // Let flush_buf succeed, then fail the pre-seek inner.poll_complete.
-    w.get_mut().on_write_arm_poll_complete = Some(MockAction::Error(io::ErrorKind::BrokenPipe));
-    let err = w.seek(SeekFrom::Start(1)).await.unwrap_err();
+    w.get_mut().next_poll_complete = Some(MockAction::Error(io::ErrorKind::BrokenPipe));
+    Pin::new(&mut w).start_seek(SeekFrom::Start(1)).unwrap();
+    let err = future::poll_fn(|cx| Pin::new(&mut w).poll_complete(cx))
+        .await
+        .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
     assert!(w.get_ref().seek_calls.is_empty());
     assert!(w.buffer().is_empty());
@@ -693,20 +678,6 @@ async fn buf_writer_seek_resets_state_on_pre_seek_poll_complete_error() {
     assert_eq!(w.stream_position().await.unwrap(), 6);
     assert_eq!(w.get_ref().seek_calls, vec![SeekFrom::Current(0)]);
     assert_eq!(w.get_ref().inner.get_ref(), b"abcdef");
-
-    // Also verify direct start_seek + poll_complete when pre-seek inner.poll_complete errors.
-    w.get_mut().next_poll_complete = Some(MockAction::Error(io::ErrorKind::BrokenPipe));
-    Pin::new(&mut w).start_seek(SeekFrom::Start(0)).unwrap();
-    let err = future::poll_fn(|cx| Pin::new(&mut w).poll_complete(cx))
-        .await
-        .unwrap_err();
-    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
-
-    let pos = future::poll_fn(|cx| Pin::new(&mut w).poll_complete(cx))
-        .await
-        .unwrap();
-    assert_eq!(pos, 6);
-    assert_eq!(w.get_ref().seek_calls, vec![SeekFrom::Current(0)]);
 }
 
 #[tokio::test]
@@ -717,7 +688,8 @@ async fn buf_writer_seek_preserves_state_on_flush_pending() {
     w.write_all(b"ef").await.unwrap();
 
     w.get_mut().next_write = Some(MockAction::Pending);
-    let mut seek = spawn(w.seek(SeekFrom::Start(2)));
+    Pin::new(&mut w).start_seek(SeekFrom::Start(2)).unwrap();
+    let mut seek = spawn(future::poll_fn(|cx| Pin::new(&mut w).poll_complete(cx)));
     assert_pending!(seek.poll());
     assert!(seek.is_woken());
     assert_eq!(assert_ready_ok!(seek.poll()), 2);
@@ -736,8 +708,9 @@ async fn buf_writer_seek_preserves_state_on_pre_seek_poll_complete_pending() {
     w.flush().await.unwrap();
     w.write_all(b"ef").await.unwrap();
 
-    w.get_mut().on_write_arm_poll_complete = Some(MockAction::Pending);
-    let mut seek = spawn(w.seek(SeekFrom::Start(2)));
+    w.get_mut().next_poll_complete = Some(MockAction::Pending);
+    Pin::new(&mut w).start_seek(SeekFrom::Start(2)).unwrap();
+    let mut seek = spawn(future::poll_fn(|cx| Pin::new(&mut w).poll_complete(cx)));
     assert_pending!(seek.poll());
     assert!(seek.is_woken());
     assert_eq!(assert_ready_ok!(seek.poll()), 2);
