@@ -504,6 +504,29 @@ fn worker_poll_count_histogram() {
 }
 
 #[test]
+fn poll_time_histogram_without_busy_duration() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .disable_busy_duration_metric()
+        .enable_metrics_poll_time_histogram()
+        .build()
+        .unwrap();
+    let metrics = rt.metrics();
+    rt.block_on(async {
+        for _ in 0..5 {
+            tokio::spawn(async {}).await.unwrap();
+        }
+    });
+    drop(rt);
+
+    let polls: u64 = (0..metrics.poll_time_histogram_num_buckets())
+        .map(|bucket| metrics.poll_time_histogram_bucket_count(0, bucket))
+        .sum();
+    assert_eq!(polls, 5);
+    assert_eq!(Duration::ZERO, metrics.worker_total_busy_duration(0));
+}
+
+#[test]
 fn worker_poll_count_histogram_range() {
     let max = Duration::from_nanos(u64::MAX);
 
