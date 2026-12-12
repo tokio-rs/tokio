@@ -1312,12 +1312,12 @@ impl<T> Inner<T> {
         }
 
         if prev.is_tx_task_set() {
-            State::unset_tx_task(&self.state);
-            // SAFETY: The receiver only accesses `tx_task` (via
-            // `wake_by_ref`) in `close()` if `CLOSED` was set before
-            // `VALUE_SENT`. Since `prev` shows that `CLOSED` was not set
-            // when we set `VALUE_SENT`, the receiver will never access
-            // `tx_task`. Therefore, we have exclusive access here.
+            // SAFETY: `set_complete` cleared `TX_TASK_SET` in the same
+            // CAS that set `VALUE_SENT`. The receiver only accesses
+            // `tx_task` (via `wake_by_ref`) in `close()` if `CLOSED` was
+            // set before `VALUE_SENT`. Since `prev` shows that `CLOSED` was
+            // not set when we set `VALUE_SENT`, the receiver will never
+            // access `tx_task`. Therefore, we have exclusive access here.
             unsafe { self.tx_task.drop_task() };
         }
 
@@ -1537,6 +1537,9 @@ impl State {
         // `poll_recv` or `try_recv` call is occurring concurrently, both
         // threads may try to access the `UnsafeCell` if we were to set the
         // `VALUE_SENT` bit on a closed channel.
+        //
+        // The same CAS clears `TX_TASK_SET`, so that `complete` can release
+        // the sender's waker without a second atomic operation.
         let mut state = cell.load(Ordering::Relaxed);
         loop {
             if State(state).is_closed() {
@@ -1547,7 +1550,7 @@ impl State {
             // fences yet.
             match cell.compare_exchange_weak(
                 state,
-                state | VALUE_SENT,
+                (state | VALUE_SENT) & !TX_TASK_SET,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
