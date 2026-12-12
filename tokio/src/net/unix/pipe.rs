@@ -289,6 +289,10 @@ impl Default for OpenOptions {
     }
 }
 
+fn closed_err() -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, "pipe sender has been shut down")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PipeEnd {
     Sender,
@@ -367,13 +371,14 @@ enum PipeEnd {
 /// [`ENXIO`]: https://docs.rs/libc/latest/libc/constant.ENXIO.html
 #[derive(Debug)]
 pub struct Sender {
-    io: PollEvented<mio_pipe::Sender>,
+    // `None` after `shutdown()` has closed the pipe, mirroring `ChildStdin`.
+    io: Option<PollEvented<mio_pipe::Sender>>,
 }
 
 impl Sender {
     fn from_mio(mio_tx: mio_pipe::Sender) -> io::Result<Sender> {
         let io = PollEvented::new_with_interest(mio_tx, Interest::WRITABLE)?;
-        Ok(Sender { io })
+        Ok(Sender { io: Some(io) })
     }
 
     /// Creates a new `Sender` from a [`File`].
@@ -521,7 +526,8 @@ impl Sender {
     /// consumed by an attempt to write that fails with `WouldBlock` or
     /// `Poll::Pending`.
     pub async fn ready(&self, interest: Interest) -> io::Result<Ready> {
-        let event = self.io.registration().readiness(interest).await?;
+        let io = self.io.as_ref().ok_or_else(closed_err)?;
+        let event = io.registration().readiness(interest).await?;
         Ok(event.ready)
     }
 
@@ -598,7 +604,10 @@ impl Sender {
     ///
     /// This function may encounter any standard I/O error except `WouldBlock`.
     pub fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.io.registration().poll_write_ready(cx).map_ok(|_| ())
+        match self.io.as_ref() {
+            Some(io) => io.registration().poll_write_ready(cx).map_ok(|_| ()),
+            None => Poll::Ready(Err(closed_err())),
+        }
     }
 
     /// Tries to write a buffer to the pipe, returning how many bytes were
@@ -665,9 +674,9 @@ impl Sender {
     ///
     /// [`WouldBlock`]: std::io::ErrorKind::WouldBlock
     pub fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
-        self.io
-            .registration()
-            .try_io(Interest::WRITABLE, || (&*self.io).write(buf))
+        let io = self.io.as_ref().ok_or_else(closed_err)?;
+        io.registration()
+            .try_io(Interest::WRITABLE, || (&**io).write(buf))
     }
 
     /// Tries to write several buffers to the pipe, returning how many bytes
@@ -741,9 +750,9 @@ impl Sender {
     ///
     /// [`WouldBlock`]: std::io::ErrorKind::WouldBlock
     pub fn try_write_vectored(&self, buf: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        self.io
-            .registration()
-            .try_io(Interest::WRITABLE, || (&*self.io).write_vectored(buf))
+        let io = self.io.as_ref().ok_or_else(closed_err)?;
+        io.registration()
+            .try_io(Interest::WRITABLE, || (&**io).write_vectored(buf))
     }
 
     /// Tries to write from the socket using a user-provided IO operation.
@@ -773,9 +782,9 @@ impl Sender {
     /// [`writable()`]: Self::writable()
     /// [`ready()`]: Self::ready()
     pub fn try_io<R>(&self, f: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
-        self.io
-            .registration()
-            .try_io(Interest::WRITABLE, || self.io.try_io(f))
+        let io = self.io.as_ref().ok_or_else(closed_err)?;
+        io.registration()
+            .try_io(Interest::WRITABLE, || io.try_io(f))
     }
 
     /// Converts the pipe into an [`OwnedFd`] in blocking mode.
@@ -794,7 +803,8 @@ impl Sender {
     /// perform the conversion. The returned file descriptor will be in nonblocking
     /// mode.
     pub fn into_nonblocking_fd(self) -> io::Result<OwnedFd> {
-        let mio_pipe = self.io.into_inner()?;
+        let io = self.io.ok_or_else(closed_err)?;
+        let mio_pipe = io.into_inner()?;
 
         // Safety: the pipe is now deregistered from the event loop
         // and we are the only owner of this pipe end.
@@ -810,7 +820,10 @@ impl AsyncWrite for Sender {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.io.poll_write(cx, buf)
+        match self.get_mut().io.as_mut() {
+            Some(io) => Pin::new(io).poll_write(cx, buf),
+            None => Poll::Ready(Err(closed_err())),
+        }
     }
 
     fn poll_write_vectored(
@@ -818,7 +831,10 @@ impl AsyncWrite for Sender {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        self.io.poll_write_vectored(cx, bufs)
+        match self.get_mut().io.as_mut() {
+            Some(io) => Pin::new(io).poll_write_vectored(cx, bufs),
+            None => Poll::Ready(Err(closed_err())),
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -830,13 +846,19 @@ impl AsyncWrite for Sender {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Dropping the `PollEvented` closes the file descriptor, so the
+        // reader sees EOF. This mirrors `ChildStdin` since #8619.
+        drop(self.get_mut().io.take());
         Poll::Ready(Ok(()))
     }
 }
 
 impl AsRawFd for Sender {
     fn as_raw_fd(&self) -> RawFd {
-        self.io.as_raw_fd()
+        self.io
+            .as_ref()
+            .expect("pipe sender has been shut down")
+            .as_raw_fd()
     }
 }
 

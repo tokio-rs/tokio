@@ -683,3 +683,34 @@ async fn read_every_packet_of_a_packet_mode_pipe() -> io::Result<()> {
 
     Ok(())
 }
+
+// `shutdown()` on the writing end closes the pipe, so the reader sees EOF
+// and further writes fail.
+//
+// https://github.com/tokio-rs/tokio/issues/8899
+#[tokio::test]
+async fn shutdown_closes_pipe() -> io::Result<()> {
+    use std::time::Duration;
+
+    let (mut tx, mut rx) = pipe::pipe()?;
+
+    tx.write_all(b"hi").await?;
+    tx.shutdown().await?;
+
+    // The reader should see EOF once the buffered data is drained.
+    let mut buf = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), rx.read_to_end(&mut buf))
+        .await
+        .expect("read_to_end timed out, shutdown did not close the pipe")?;
+    assert_eq!(n, 2);
+    assert_eq!(buf, b"hi");
+
+    // Writing after shutdown should fail.
+    let err = assert_err!(tx.write_all(b"after").await);
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+    // Shutting down again is fine.
+    tx.shutdown().await?;
+
+    Ok(())
+}
