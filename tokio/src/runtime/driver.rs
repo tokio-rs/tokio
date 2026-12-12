@@ -132,6 +132,10 @@ impl Handle {
             f(self.time.as_ref())
         }
 
+        pub(crate) fn has_time(&self) -> bool {
+            self.time.is_some()
+        }
+
         pub(crate) fn clock(&self) -> &Clock {
             &self.clock
         }
