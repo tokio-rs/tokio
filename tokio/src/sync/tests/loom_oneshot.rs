@@ -211,3 +211,29 @@ fn drop_rx_after_poll() {
         rx_thread.join().unwrap();
     });
 }
+
+#[test]
+fn send_after_poll_closed() {
+    // Test that tx_task is properly deallocated when the sender sends after
+    // `poll_closed` (which sets tx_task), while the receiver is concurrently
+    // dropped.
+    loom::model(|| {
+        let (mut tx, rx) = oneshot::channel::<i32>();
+
+        // Poll once to set tx_task before entering the parallel part of the
+        // test.
+        block_on(poll_fn(|cx| {
+            let _ = tx.poll_closed(cx);
+            Ready(())
+        }));
+
+        // Drop the receiver concurrently with the sender trying to send.
+        let rx_thread = thread::spawn(move || {
+            drop(rx);
+        });
+
+        let _ = tx.send(1);
+
+        rx_thread.join().unwrap();
+    });
+}

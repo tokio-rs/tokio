@@ -244,6 +244,45 @@ fn drops_tasks() {
 }
 
 #[test]
+fn drops_tx_task_on_sender_drop() {
+    let (mut tx, rx) = oneshot::channel::<i32>();
+    let mut tx_task = task::spawn(());
+
+    assert_pending!(tx_task.enter(|cx, _| tx.poll_closed(cx)));
+    assert_eq!(2, tx_task.waker_ref_count());
+
+    drop(tx);
+    assert_eq!(1, tx_task.waker_ref_count());
+    drop(rx);
+}
+
+#[test]
+fn drops_tx_task_on_send() {
+    let (mut tx, mut rx) = oneshot::channel::<i32>();
+    let mut tx_task = task::spawn(());
+
+    assert_pending!(tx_task.enter(|cx, _| tx.poll_closed(cx)));
+    assert_eq!(2, tx_task.waker_ref_count());
+
+    assert_ok!(tx.send(1));
+    assert_eq!(1, tx_task.waker_ref_count());
+    assert_eq!(Ok(1), rx.try_recv());
+}
+
+#[test]
+fn drops_rx_task_on_receiver_drop() {
+    let (tx, mut rx) = oneshot::channel::<i32>();
+    let mut rx_task = task::spawn(());
+
+    assert_pending!(rx_task.enter(|cx, _| Pin::new(&mut rx).poll(cx)));
+    assert_eq!(2, rx_task.waker_ref_count());
+
+    drop(rx);
+    assert_eq!(1, rx_task.waker_ref_count());
+    drop(tx);
+}
+
+#[test]
 fn receiver_changes_task() {
     let (tx, mut rx) = oneshot::channel();
 
