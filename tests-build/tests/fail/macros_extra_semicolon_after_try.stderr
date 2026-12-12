@@ -1,0 +1,13 @@
+error[E0308]: mismatched types
+ --> tests/fail/macros_extra_semicolon_after_try.rs:4:46
+  |
+4 |   async fn extra_semicolon() -> Result<(), ()> {
+  |  ______________________________________________^
+5 | |     Ok(())?;
+6 | |     Ok(());
+  | |           - help: remove this semicolon to return this value
+7 | | }
+  | |_^ expected `Result<(), ()>`, found `()`
+  |
+  = note:   expected enum `Result<(), ()>`
+          found unit type `()`

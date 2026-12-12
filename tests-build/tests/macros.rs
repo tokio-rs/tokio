@@ -10,6 +10,9 @@ fn compile_fail_full() {
     t.pass("tests/pass/macros_main_return.rs");
 
     #[cfg(feature = "full")]
+    t.pass("tests/pass/macros_main_method.rs");
+
+    #[cfg(feature = "full")]
     t.pass("tests/pass/macros_main_loop.rs");
 
     #[cfg(feature = "full")]
@@ -38,6 +41,9 @@ fn compile_fail_full() {
 
     #[cfg(feature = "full")]
     t.compile_fail("tests/fail/macros_type_mismatch.rs");
+
+    #[cfg(feature = "full")]
+    t.compile_fail("tests/fail/macros_extra_semicolon_after_try.rs");
 
     #[cfg(all(feature = "rt", not(feature = "full")))]
     t.compile_fail("tests/fail/macros_core_no_default.rs");
