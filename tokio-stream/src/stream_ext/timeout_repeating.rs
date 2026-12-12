@@ -15,7 +15,7 @@ pin_project! {
         #[pin]
         stream: Fuse<S>,
         #[pin]
-        interval: Interval,
+        interval: Option<Interval>,
     }
 }
 
@@ -23,7 +23,7 @@ impl<S: Stream> TimeoutRepeating<S> {
     pub(super) fn new(stream: S, interval: Interval) -> Self {
         TimeoutRepeating {
             stream: Fuse::new(stream),
-            interval,
+            interval: Some(interval),
         }
     }
 }
@@ -33,18 +33,23 @@ impl<S: Stream> Stream for TimeoutRepeating<S> {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut me = self.project();
-
-        match me.stream.poll_next(cx) {
-            Poll::Ready(v) => {
-                if v.is_some() {
-                    me.interval.reset();
-                }
-                return Poll::Ready(v.map(Ok));
-            }
-            Poll::Pending => {}
+        let Some(mut interval) = me.interval.as_mut().as_pin_mut() else {
+            return Poll::Ready(None);
         };
 
-        ready!(me.interval.poll_tick(cx));
+        match me.stream.poll_next(cx) {
+            Poll::Ready(Some(item)) => {
+                interval.reset();
+                return Poll::Ready(Some(Ok(item)));
+            }
+            Poll::Ready(None) => {
+                me.interval.set(None);
+                return Poll::Ready(None);
+            }
+            Poll::Pending => {}
+        }
+
+        ready!(interval.poll_tick(cx));
         Poll::Ready(Some(Err(Elapsed::new())))
     }
 
