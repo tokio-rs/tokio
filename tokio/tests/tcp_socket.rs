@@ -234,6 +234,14 @@ test!(
     set_tclass_v6(96)
 );
 
+#[cfg(target_os = "linux")]
+#[cfg(not(miri))] // Miri doesn't support IP_FREEBIND.
+test!(IPv4 freebind_v4, set_freebind_v4(true));
+
+#[cfg(target_os = "linux")]
+#[cfg(not(miri))] // Miri doesn't support IPV6_FREEBIND.
+test!(IPv6 freebind_v6, set_freebind_v6(true));
+
 #[cfg(not(any(
     target_os = "fuchsia",
     target_os = "redox",
