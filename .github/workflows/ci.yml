@@ -830,6 +830,21 @@ jobs:
           cargo update -Z minimal-versions
           cargo hack check --all-features --ignore-private
 
+  windows-bindings:
+    needs: basics
+    name: check Windows bindings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust ${{ env.rust_stable }}
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ env.rust_stable }}
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Windows bindings
+        run: cargo test -p tests-build --test windows_bindings -- --ignored
+
   fmt:
     name: fmt
     runs-on: ubuntu-latest

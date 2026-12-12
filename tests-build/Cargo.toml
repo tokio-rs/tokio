@@ -15,6 +15,7 @@ tokio = { version = "1.0.0", path = "../tokio", optional = true }
 
 [dev-dependencies]
 trybuild = "1.0"
+windows-bindgen = "0.103"
 
 [lints]
 workspace = true
