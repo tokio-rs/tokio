@@ -3,7 +3,8 @@
 //! without it the wait panics (see `rt_emscripten_block_on`), so every test
 //! here returns early unless the build linked JSPI.
 //!
-//! NOTE: This is the only Emscripten test file with real timer tests.
+//! NOTE: Real timer tests are kept to this file, `rt_emscripten_block_on`
+//! and the one in `support::event_loop`.
 
 #![cfg(all(
     target_os = "emscripten",

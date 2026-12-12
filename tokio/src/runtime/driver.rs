@@ -218,6 +218,23 @@ cfg_io_driver! {
             }
         }
     }
+
+    impl Handle {
+        cfg_event_loop! {
+            /// Whether the I/O driver's last turn may have left events in
+            /// the kernel.
+            pub(crate) fn has_io_backlog(&self) -> bool {
+                self.io.as_ref().is_some_and(|io| io.has_backlog())
+            }
+
+            /// The reactor's descriptor, if the I/O driver is enabled and
+            /// has one.
+            #[cfg(unix)]
+            pub(crate) fn event_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+                self.io.as_ref()?.registry_fd()
+            }
+        }
+    }
 }
 
 cfg_not_io_driver! {
@@ -248,6 +265,19 @@ cfg_not_io_driver! {
         /// This is not a "real" driver, so it is not considered enabled.
         pub(crate) fn is_enabled(&self) -> bool {
             false
+        }
+    }
+
+    impl Handle {
+        cfg_event_loop! {
+            pub(crate) fn has_io_backlog(&self) -> bool {
+                false
+            }
+
+            #[cfg(unix)]
+            pub(crate) fn event_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+                None
+            }
         }
     }
 }
