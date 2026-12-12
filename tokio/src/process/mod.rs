@@ -1482,6 +1482,15 @@ impl Child {
 /// Shutting down this stream closes its pipe after pending writes finish. Further
 /// writes and conversions to [`Stdio`] or an owned file descriptor or handle
 /// return an error. Accessing the file descriptor or handle after shutdown panics.
+///
+/// On Windows, writes are performed as ordinary blocking writes on a thread
+/// from Tokio's [blocking thread pool], and it is impossible to cancel a write
+/// once it has been started. Dropping this handle, or a future that is waiting
+/// for a write to complete, does not stop the write. Runtime shutdown waits for
+/// such writes to finish, so a write that blocks because the child is not
+/// reading its stdin can make shutdown hang.
+///
+/// [blocking thread pool]: fn@crate::task::spawn_blocking
 #[derive(Debug)]
 pub struct ChildStdin {
     inner: imp::ChildStdin,
@@ -1491,6 +1500,15 @@ pub struct ChildStdin {
 ///
 /// This type implements the `AsyncRead` trait to read data from the stdout
 /// handle of a child process asynchronously.
+///
+/// On Windows, reads are performed as ordinary blocking reads on a thread from
+/// Tokio's [blocking thread pool], and it is impossible to cancel a read once
+/// it has been started. Dropping this handle, or a future that is waiting for a
+/// read to complete, does not stop the read. Runtime shutdown waits for such
+/// reads to finish, so a read that blocks because the child does not write to
+/// its stdout or close it can make shutdown hang.
+///
+/// [blocking thread pool]: fn@crate::task::spawn_blocking
 #[derive(Debug)]
 pub struct ChildStdout {
     inner: imp::ChildStdout,
@@ -1500,6 +1518,15 @@ pub struct ChildStdout {
 ///
 /// This type implements the `AsyncRead` trait to read data from the stderr
 /// handle of a child process asynchronously.
+///
+/// On Windows, reads are performed as ordinary blocking reads on a thread from
+/// Tokio's [blocking thread pool], and it is impossible to cancel a read once
+/// it has been started. Dropping this handle, or a future that is waiting for a
+/// read to complete, does not stop the read. Runtime shutdown waits for such
+/// reads to finish, so a read that blocks because the child does not write to
+/// its stderr or close it can make shutdown hang.
+///
+/// [blocking thread pool]: fn@crate::task::spawn_blocking
 #[derive(Debug)]
 pub struct ChildStderr {
     inner: imp::ChildStderr,
