@@ -111,6 +111,29 @@ async fn completed_chunk_cancels_timeout() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn drained_remainder_cancels_timeout() {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let chunks = stream::wrappers::UnboundedReceiverStream::new(rx)
+        .chunks_timeout(2, Duration::from_secs(2));
+    let mut chunks = task::spawn(chunks);
+
+    tx.send(1).unwrap();
+    assert_pending!(chunks.poll_next());
+    assert_eq!(chunks.enter(|_, stream| stream.into_remainder()), vec![1]);
+
+    time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        !chunks.is_woken(),
+        "drained chunk left its timer registered"
+    );
+
+    tx.send(2).unwrap();
+    assert_pending!(chunks.poll_next());
+    time::sleep(Duration::from_secs(3)).await;
+    tokio_test::assert_ready_eq!(chunks.poll_next(), Some(vec![2]));
+}
+
+#[tokio::test(start_paused = true)]
 async fn end_of_stream_cancels_timeout() {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let chunks = stream::wrappers::UnboundedReceiverStream::new(rx)
