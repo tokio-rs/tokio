@@ -48,6 +48,25 @@ fn num_alive_tasks() {
 }
 
 #[test]
+fn task_counts_across_shards() {
+    let rt = threaded();
+    let metrics = rt.metrics();
+    for _ in 0..64 {
+        drop(rt.spawn(std::future::pending::<()>()));
+    }
+
+    assert_eq!(64, metrics.num_alive_tasks());
+    #[cfg(tokio_unstable)]
+    assert_eq!(64, metrics.spawned_tasks_count());
+
+    drop(rt);
+
+    assert_eq!(0, metrics.num_alive_tasks());
+    #[cfg(tokio_unstable)]
+    assert_eq!(64, metrics.spawned_tasks_count());
+}
+
+#[test]
 fn global_queue_depth_current_thread() {
     use std::thread;
 
