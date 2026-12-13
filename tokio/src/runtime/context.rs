@@ -57,6 +57,14 @@ struct Context {
     #[cfg(feature = "rt")]
     runtime: Cell<EnterRuntime>,
 
+    /// Waker the runtime is currently polling a future with, if any.
+    #[cfg(all(
+        feature = "rt",
+        target_os = "wasi",
+        not(any(target_env = "p1", target_env = "p2"))
+    ))]
+    poll_waker: Cell<*const Waker>,
+
     #[cfg(any(feature = "rt", feature = "macros"))]
     rng: Cell<Option<FastRand>>,
 
@@ -104,6 +112,8 @@ tokio_thread_local! {
             // within a runtime.
             #[cfg(feature = "rt")]
             runtime: Cell::new(EnterRuntime::NotEntered),
+            #[cfg(all(feature = "rt", target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
+            poll_waker: Cell::new(std::ptr::null()),
 
             #[cfg(any(feature = "rt", feature = "macros"))]
             rng: Cell::new(None),
@@ -169,8 +179,51 @@ cfg_rt! {
         with_scheduler(|ctx| ctx.and_then(|c| c.worker_index()))
     }
 
+    /// Restores the previously recorded poll waker on drop.
+    #[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
+    pub(crate) struct PollWakerGuard(*const Waker);
+
+    #[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
+    impl Drop for PollWakerGuard {
+        fn drop(&mut self) {
+            let _ = CONTEXT.try_with(|c| c.poll_waker.set(self.0));
+        }
+    }
+
+    /// Records the waker the runtime polls a future with for the guard's lifetime.
+    ///
+    /// On `wasm32-wasip3` another driver can poll futures nested inside a
+    /// runtime poll. `defer` uses this record to tell the two apart.
+    #[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
+    pub(crate) fn enter_poll(waker: &Waker) -> PollWakerGuard {
+        let prev = CONTEXT
+            .try_with(|c| c.poll_waker.replace(waker as *const Waker))
+            .unwrap_or(std::ptr::null());
+        PollWakerGuard(prev)
+    }
+
+    #[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
+    fn is_polled_by_runtime(waker: &Waker) -> bool {
+        CONTEXT
+            .try_with(|c| {
+                let ptr = c.poll_waker.get();
+                // SAFETY: the pointer is set by `enter_poll` and restored when
+                // its guard drops, so it is valid while non-null.
+                !ptr.is_null() && unsafe { &*ptr }.will_wake(waker)
+            })
+            .unwrap_or(false)
+    }
+
     #[track_caller]
     pub(crate) fn defer(waker: &Waker) {
+        // A waker the runtime did not poll with belongs to another driver, which
+        // never drains this runtime's deferred list. Wake it immediately.
+        #[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
+        if !is_polled_by_runtime(waker) {
+            waker.wake_by_ref();
+            return;
+        }
+
         with_scheduler(|maybe_scheduler| {
             if let Some(scheduler) = maybe_scheduler {
                 scheduler.defer(waker);
