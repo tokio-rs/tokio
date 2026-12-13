@@ -714,3 +714,26 @@ async fn shutdown_closes_pipe() -> io::Result<()> {
 
     Ok(())
 }
+
+// `as_raw_fd()` and `as_fd()` panic once the sender has been shut down,
+// since shutdown closes the file descriptor and there is nothing left
+// to borrow. Same behaviour as `ChildStdin`.
+#[tokio::test]
+#[should_panic(expected = "pipe sender has been shut down")]
+async fn as_raw_fd_panics_after_shutdown() {
+    use std::os::fd::AsRawFd;
+
+    let (mut tx, _rx) = pipe::pipe().unwrap();
+    tx.shutdown().await.unwrap();
+    tx.as_raw_fd();
+}
+
+#[tokio::test]
+#[should_panic(expected = "pipe sender has been shut down")]
+async fn as_fd_panics_after_shutdown() {
+    use std::os::fd::AsFd;
+
+    let (mut tx, _rx) = pipe::pipe().unwrap();
+    tx.shutdown().await.unwrap();
+    tx.as_fd();
+}
