@@ -184,7 +184,7 @@ async fn shutdown_retries_interrupted_wait() {
             0
         );
         signal.recv().await.unwrap();
-        // After signal delivry, another wait proves shutdown retried before we release the FIFO.
+        // After signal delivery, another wait proves shutdown retried before we release the FIFO.
         wait_for_uring_enter().await;
     }))
     .await;

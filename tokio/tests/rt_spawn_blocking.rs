@@ -41,7 +41,7 @@ fn issue_8056_regression_test() {
     // task to the queue, it chose between "wake an idle worker" and "spawn a
     // new worker", by reading the `num_idle_threads` `AtomicUsize`. The
     // `num_idle_threads` counter was incremented by a worker before it calls
-    // `wait_for_task`, and was deremented after `Inner::run` after
+    // `wait_for_task`, and was decremented after `Inner::run` after
     // `wait_for_task` had already returned a `Task`.
     //
     // In that window, the counter indicates a worker is idle even though it

@@ -46,6 +46,71 @@ async fn compat_file_seek() -> futures_util::io::Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct SeekFailsOnce {
+    started: Vec<SeekFrom>,
+    pending: Option<u64>,
+    yielded: bool,
+    position: u64,
+}
+
+impl tokio::io::AsyncRead for SeekFailsOnce {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        unreachable!("this test only seeks")
+    }
+}
+
+impl tokio::io::AsyncSeek for SeekFailsOnce {
+    fn start_seek(mut self: Pin<&mut Self>, pos: SeekFrom) -> io::Result<()> {
+        let SeekFrom::Start(offset) = pos else {
+            panic!("expected an absolute seek");
+        };
+        assert!(self.pending.replace(offset).is_none());
+        self.started.push(pos);
+        Ok(())
+    }
+
+    fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        if self.pending.is_some() && !self.yielded {
+            self.yielded = true;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        if let Some(offset) = self.pending.take() {
+            if self.started.len() == 1 {
+                return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+            }
+            self.position = offset;
+        }
+        Poll::Ready(Ok(self.position))
+    }
+}
+
+#[test]
+fn tokio_to_futures_retries_seek_after_completion_error() {
+    use futures_io::AsyncSeek as _;
+    use tokio_test::{assert_pending, assert_ready_err, assert_ready_ok};
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    let mut seeker = SeekFailsOnce::default().compat();
+    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    let pos = SeekFrom::Start(8);
+
+    assert_pending!(Pin::new(&mut seeker).poll_seek(&mut cx, pos));
+    // A different seek first finishes the abandoned operation and sees its error.
+    let err = assert_ready_err!(Pin::new(&mut seeker).poll_seek(&mut cx, SeekFrom::Start(16)));
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        assert_ready_ok!(Pin::new(&mut seeker).poll_seek(&mut cx, pos)),
+        8
+    );
+    assert_eq!(seeker.get_ref().started, [pos, pos]);
+}
+
 struct VectoredWriter {
     bufs: Vec<Vec<u8>>,
     result: Poll<Result<usize, io::ErrorKind>>,

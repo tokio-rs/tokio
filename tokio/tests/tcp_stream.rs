@@ -182,8 +182,6 @@ async fn try_read_write() {
 
 #[test]
 fn buffer_not_included_in_future() {
-    use std::mem;
-
     const N: usize = 4096;
 
     let fut = async {
@@ -201,7 +199,7 @@ fn buffer_not_included_in_future() {
         }
     };
 
-    let n = mem::size_of_val(&fut);
+    let n = size_of_val(&fut);
     assert!(n < 1000);
 }
 

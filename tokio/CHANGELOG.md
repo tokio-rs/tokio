@@ -1,3 +1,18 @@
+# 1.54.2 (December 11th, 2026)
+
+### Fixed
+
+- rt: abort if dropping a caught panic payload panics ([#8869])
+- rt: handle panicking join wakers in task harness ([#8867])
+- rt: handle panicking `LocalSet` waker in `wake_by_val` ([#8870])
+- rt: keep `current_thread` driver when a waker panics during park ([#8880])
+- rt: keep `JOIN_WAKER` consistent when replacing waker panics ([#8868])
+
+### Fixed (unstable)
+
+- io: release cancelled `io_uring` resources outside the ring lock ([#8785])
+- rt: fix `io_uring` shutdown errors ([#8634])
+
 # 1.54.1 (October 21st, 2026)
 
 ### Fixed
@@ -8,7 +23,7 @@
 
 # 1.54.0 (October 19th, 2026)
 
-The 1.54.0 release includes all changes up to 1.53.3.
+The 1.54.0 release includes all changes up to 1.53.3, but changes in 1.53.4 are not included.
 
 The MSRV is increased to 1.85. ([#8514])
 
@@ -163,6 +178,21 @@ The MSRV is increased to 1.85. ([#8514])
 [#8627]: https://github.com/tokio-rs/tokio/pull/8627
 [#8628]: https://github.com/tokio-rs/tokio/pull/8628
 [#8663]: https://github.com/tokio-rs/tokio/pull/8663
+
+# 1.53.4 (December 11th, 2026)
+
+### Fixed
+
+- rt: abort if dropping a caught panic payload panics ([#8869])
+- rt: handle panicking join wakers in task harness ([#8867])
+- rt: handle panicking `LocalSet` waker in `wake_by_val` ([#8870])
+- rt: keep `current_thread` driver when a waker panics during park ([#8880])
+- rt: keep `JOIN_WAKER` consistent when replacing waker panics ([#8868])
+
+### Fixed (unstable)
+
+- io: release cancelled `io_uring` resources outside the ring lock ([#8785])
+- rt: fix `io_uring` shutdown errors ([#8634])
 
 # 1.53.3 (October 13th, 2026)
 
@@ -401,6 +431,29 @@ The 1.52.0 release includes all changes up to 1.51.1, but changes in 1.51.2 and 
 [#8030]: https://github.com/tokio-rs/tokio/pull/8030
 [#8035]: https://github.com/tokio-rs/tokio/pull/8035
 [#8040]: https://github.com/tokio-rs/tokio/pull/8040
+
+# 1.51.7 (December 11th, 2026)
+
+### Fixed
+
+- rt: abort if dropping a caught panic payload panics ([#8869])
+- rt: handle panicking join wakers in task harness ([#8867])
+- rt: handle panicking `LocalSet` waker in `wake_by_val` ([#8870])
+- rt: keep `current_thread` driver when a waker panics during park ([#8880])
+- rt: keep `JOIN_WAKER` consistent when replacing waker panics ([#8868])
+
+### Fixed (unstable)
+
+- io: release cancelled `io_uring` resources outside the ring lock ([#8785])
+- rt: fix `io_uring` shutdown errors ([#8634])
+
+[#8634]: https://github.com/tokio-rs/tokio/pull/8634
+[#8785]: https://github.com/tokio-rs/tokio/pull/8785
+[#8867]: https://github.com/tokio-rs/tokio/pull/8867
+[#8868]: https://github.com/tokio-rs/tokio/pull/8868
+[#8869]: https://github.com/tokio-rs/tokio/pull/8869
+[#8870]: https://github.com/tokio-rs/tokio/pull/8870
+[#8880]: https://github.com/tokio-rs/tokio/pull/8880
 
 # 1.51.6 (October 13th, 2026)
 

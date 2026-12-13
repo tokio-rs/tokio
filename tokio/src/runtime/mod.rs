@@ -653,7 +653,7 @@ cfg_rt! {
 
     impl<T> AutoBox<T> {
         /// `true` if a value of type `T` is larger than [`BOX_FUTURE_THRESHOLD`].
-        pub(crate) const SHOULD_BOX: bool = std::mem::size_of::<T>() > BOX_FUTURE_THRESHOLD;
+        pub(crate) const SHOULD_BOX: bool = size_of::<T>() > BOX_FUTURE_THRESHOLD;
     }
 
     mod thread_id;

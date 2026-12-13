@@ -431,7 +431,7 @@ mod tests {
         let id = task::Id::next();
         let fut = blocking_task::<F, BlockingTask<F>>(
             BlockingTask::new(f),
-            SpawnMeta::new_unnamed(std::mem::size_of::<F>()),
+            SpawnMeta::new_unnamed(size_of::<F>()),
             id.as_u64(),
         );
         let (task, _) = task::unowned(
