@@ -44,9 +44,11 @@ where
         let prev_runtime = c.runtime.get();
 
         // On wasip3 another driver can run a nested `block_on` on the thread
-        // that is already driving this runtime, so nesting is allowed.
+        // that is already driving this runtime, so nesting is allowed. A
+        // multi-thread worker stays excluded: blocking it strands the tasks in
+        // its local queue, which deadlocks the nested call.
         #[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
-        let nested_allowed = true;
+        let nested_allowed = !c.scheduler.with(|s| s.is_some_and(is_multi_thread_worker));
         #[cfg(not(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2")))))]
         let nested_allowed = false;
 
@@ -87,6 +89,15 @@ where
             asynchronous tasks. If you are in an async function, use \
             `.await` on the future instead of blocking on it."
     );
+}
+
+#[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
+fn is_multi_thread_worker(context: &scheduler::Context) -> bool {
+    match context {
+        scheduler::Context::CurrentThread(_) => false,
+        #[cfg(feature = "rt-multi-thread")]
+        scheduler::Context::MultiThread(_) => true,
+    }
 }
 
 impl fmt::Debug for EnterRuntimeGuard {

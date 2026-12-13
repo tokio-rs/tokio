@@ -667,7 +667,7 @@ impl Handle {
     /// Drives `future` with the core borrowed from an outer `block_on` of this
     /// runtime on the current thread.
     ///
-    /// On wasip3 a nested `block_on` can run while the outer one holds the
+    /// On `wasip3` a nested `block_on` can run while the outer one holds the
     /// core. Without the core, timers and spawned tasks never make progress.
     /// Returns `None` when no outer `block_on` of this runtime holds the core.
     #[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
