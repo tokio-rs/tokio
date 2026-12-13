@@ -449,6 +449,18 @@ impl Task {
     /// # Safety
     ///
     /// The caller must do the necessary synchronization to ensure that
+    /// the [`Self::0`] contains the valid [`Waker`] during the call, and
+    /// must treat it as uninitialized afterwards.
+    unsafe fn take_task(&self) -> Waker {
+        self.0.with_mut(|ptr| {
+            let ptr: *mut Waker = unsafe { (*ptr).as_mut_ptr() };
+            unsafe { ptr.read() }
+        })
+    }
+
+    /// # Safety
+    ///
+    /// The caller must do the necessary synchronization to ensure that
     /// the [`Self::0`] contains the valid [`Waker`] during the call.
     unsafe fn set_task(&self, cx: &mut Context<'_>) {
         self.0.with_mut(|ptr| {
@@ -1304,6 +1316,19 @@ impl<T> Inner<T> {
             return false;
         }
 
+        // Taken before waking the receiver, so it is dropped even if that panics.
+        let tx_task = if prev.is_tx_task_set() {
+            // SAFETY: `set_complete` cleared `TX_TASK_SET` in the same
+            // CAS that set `VALUE_SENT`. The receiver only accesses
+            // `tx_task` (via `wake_by_ref`) in `close()` if `CLOSED` was
+            // set before `VALUE_SENT`. Since `prev` shows that `CLOSED` was
+            // not set when we set `VALUE_SENT`, the receiver will never
+            // access `tx_task`. Therefore, we have exclusive access here.
+            Some(unsafe { self.tx_task.take_task() })
+        } else {
+            None
+        };
+
         if prev.is_rx_task_set() {
             // TODO: Consume waker?
             unsafe {
@@ -1311,16 +1336,7 @@ impl<T> Inner<T> {
             }
         }
 
-        if prev.is_tx_task_set() {
-            // SAFETY: `set_complete` cleared `TX_TASK_SET` in the same
-            // CAS that set `VALUE_SENT`. The receiver only accesses
-            // `tx_task` (via `wake_by_ref`) in `close()` if `CLOSED` was
-            // set before `VALUE_SENT`. Since `prev` shows that `CLOSED` was
-            // not set when we set `VALUE_SENT`, the receiver will never
-            // access `tx_task`. Therefore, we have exclusive access here.
-            unsafe { self.tx_task.drop_task() };
-        }
-
+        drop(tx_task);
         true
     }
 
