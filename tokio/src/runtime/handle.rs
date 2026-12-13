@@ -371,6 +371,20 @@ impl Handle {
         // Enter the runtime context. This sets the current driver handles and
         // prevents blocking an existing runtime.
         context::enter_runtime(&self.inner, true, |blocking| {
+            #[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
+            {
+                // Only the current-thread scheduler exists on this target.
+                let scheduler::Handle::CurrentThread(handle) = &self.inner;
+                let mut future = std::pin::pin!(future);
+                if let Some(out) =
+                    scheduler::current_thread::Handle::block_on_nested(handle, future.as_mut())
+                {
+                    return out;
+                }
+                blocking.block_on(future).expect("failed to park thread")
+            }
+
+            #[cfg(not(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2")))))]
             blocking.block_on(future).expect("failed to park thread")
         })
     }

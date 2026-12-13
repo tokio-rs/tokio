@@ -27,6 +27,10 @@ pub(crate) struct EnterRuntimeGuard {
 
     // Tracks the previous random number generator seed
     old_seed: RngSeed,
+
+    // The state to restore when the guard drops. Differs from `NotEntered`
+    // only for a nested entry on wasip3.
+    prev_runtime: EnterRuntime,
 }
 
 /// Marks the current thread as being within the dynamic extent of an
@@ -37,13 +41,23 @@ where
     F: FnOnce(&mut BlockingRegionGuard) -> R,
 {
     let maybe_guard = CONTEXT.with(|c| {
-        if c.runtime.get().is_entered() {
+        let prev_runtime = c.runtime.get();
+
+        // On wasip3 another driver can run a nested `block_on` on the thread
+        // that is already driving this runtime, so nesting is allowed.
+        #[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
+        let nested_allowed = true;
+        #[cfg(not(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2")))))]
+        let nested_allowed = false;
+
+        if prev_runtime.is_entered() && !nested_allowed {
             None
         } else {
-            // Set the entered flag
-            c.runtime.set(EnterRuntime::Entered {
-                allow_block_in_place,
-            });
+            if !prev_runtime.is_entered() {
+                c.runtime.set(EnterRuntime::Entered {
+                    allow_block_in_place,
+                });
+            }
 
             // Generate a new seed
             let rng_seed = handle.seed_generator().next_seed();
@@ -57,6 +71,7 @@ where
                 blocking: BlockingRegionGuard::new(),
                 handle: c.set_current(handle),
                 old_seed,
+                prev_runtime,
             })
         }
     });
@@ -84,7 +99,7 @@ impl Drop for EnterRuntimeGuard {
     fn drop(&mut self) {
         CONTEXT.with(|c| {
             assert!(c.runtime.get().is_entered());
-            c.runtime.set(EnterRuntime::NotEntered);
+            c.runtime.set(self.prev_runtime);
             // Replace the previous RNG seed
             let mut rng = c.rng.get().unwrap_or_else(FastRand::new);
             rng.replace_seed(self.old_seed.clone());

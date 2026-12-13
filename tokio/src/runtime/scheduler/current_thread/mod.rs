@@ -220,26 +220,31 @@ impl CurrentThread {
                         .worker_metrics
                         .set_thread_id(thread::current().id());
                     return core.block_on(future);
-                } else {
-                    let notified = self.notify.notified();
-                    pin!(notified);
+                }
 
-                    if let Some(out) = blocking
-                        .block_on(poll_fn(|cx| {
-                            if notified.as_mut().poll(cx).is_ready() {
-                                return Ready(None);
-                            }
+                #[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
+                if let Some(out) = Handle::block_on_nested(handle, future.as_mut()) {
+                    return out;
+                }
 
-                            if let Ready(out) = future.as_mut().poll(cx) {
-                                return Ready(Some(out));
-                            }
+                let notified = self.notify.notified();
+                pin!(notified);
 
-                            Pending
-                        }))
-                        .expect("Failed to `Enter::block_on`")
-                    {
-                        return out;
-                    }
+                if let Some(out) = blocking
+                    .block_on(poll_fn(|cx| {
+                        if notified.as_mut().poll(cx).is_ready() {
+                            return Ready(None);
+                        }
+
+                        if let Ready(out) = future.as_mut().poll(cx) {
+                            return Ready(Some(out));
+                        }
+
+                        Pending
+                    }))
+                    .expect("Failed to `Enter::block_on`")
+                {
+                    return out;
                 }
             }
         })
@@ -254,7 +259,7 @@ impl CurrentThread {
                 core: RefCell::new(Some(core)),
                 defer: Defer::new(),
             }),
-            scheduler: self,
+            return_to: ReturnCore::Scheduler(self),
         })
     }
 
@@ -659,6 +664,46 @@ impl Handle {
         self.shared.inject.pop()
     }
 
+    /// Drives `future` with the core borrowed from an outer `block_on` of this
+    /// runtime on the current thread.
+    ///
+    /// On wasip3 a nested `block_on` can run while the outer one holds the
+    /// core. Without the core, timers and spawned tasks never make progress.
+    /// Returns `None` when no outer `block_on` of this runtime holds the core.
+    #[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
+    pub(crate) fn block_on_nested<F: Future>(
+        me: &Arc<Self>,
+        future: Pin<&mut F>,
+    ) -> Option<F::Output> {
+        crate::runtime::context::with_scheduler(|maybe_scheduler| {
+            let outer = match maybe_scheduler {
+                Some(scheduler::Context::CurrentThread(outer))
+                    if Arc::ptr_eq(&outer.handle, me) =>
+                {
+                    outer
+                }
+                _ => return None,
+            };
+            let core = outer.core.borrow_mut().take()?;
+
+            let guard = CoreGuard {
+                context: scheduler::Context::CurrentThread(Context {
+                    handle: me.clone(),
+                    core: RefCell::new(Some(core)),
+                    defer: Defer::new(),
+                }),
+                return_to: ReturnCore::Outer(&outer.core),
+            };
+            let out = guard.block_on(future);
+
+            // The nested loop may consume a wakeup meant for the outer
+            // `block_on` future, so make sure the outer loop polls it again.
+            me.shared.woken.store(true, Release);
+
+            Some(out)
+        })
+    }
+
     /// Returns a waker for the handle, without increasing its refcount.
     fn waker_ref(me: &Arc<Self>) -> WakerRef<'_> {
         // Set woken to true when enter block_on, ensure outer future
@@ -904,7 +949,19 @@ impl Drop for DriverGuard<'_> {
 /// `CurrentThread`, even if the future panics.
 struct CoreGuard<'a> {
     context: scheduler::Context,
-    scheduler: &'a CurrentThread,
+    return_to: ReturnCore<'a>,
+}
+
+/// Where a `CoreGuard` places the core when it drops.
+enum ReturnCore<'a> {
+    /// The scheduler slot, so that other threads can steal it.
+    Scheduler(&'a CurrentThread),
+    /// The context of an outer `block_on` that lent the core to a nested one.
+    #[cfg_attr(
+        not(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2")))),
+        allow(dead_code)
+    )]
+    Outer(&'a RefCell<Option<Box<Core>>>),
 }
 
 impl CoreGuard<'_> {
@@ -1012,12 +1069,17 @@ impl Drop for CoreGuard<'_> {
         let context = self.context.expect_current_thread();
 
         if let Some(core) = context.core.borrow_mut().take() {
-            // Replace old scheduler back into the state to allow
-            // other threads to pick it up and drive it.
-            self.scheduler.core.set(core);
+            match self.return_to {
+                ReturnCore::Scheduler(scheduler) => {
+                    // Replace old scheduler back into the state to allow
+                    // other threads to pick it up and drive it.
+                    scheduler.core.set(core);
 
-            // Wake up other possible threads that could steal the driver.
-            self.scheduler.notify.notify_one();
+                    // Wake up other possible threads that could steal the driver.
+                    scheduler.notify.notify_one();
+                }
+                ReturnCore::Outer(outer) => *outer.borrow_mut() = Some(core),
+            }
         }
     }
 }
