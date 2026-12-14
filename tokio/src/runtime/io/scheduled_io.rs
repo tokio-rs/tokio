@@ -373,10 +373,7 @@ impl ScheduledIo {
     }
 
     pub(crate) fn clear_readiness(&self, event: ReadyEvent) {
-        // This consumes the current readiness state **except** for closed
-        // states. Closed states are excluded because they are final states.
-        let mask_no_closed = event.ready - Ready::READ_CLOSED - Ready::WRITE_CLOSED;
-        self.set_readiness(Tick::Clear(event.tick), |curr| curr - mask_no_closed);
+        self.set_readiness(Tick::Clear(event.tick), |curr| curr - event.ready);
     }
 
     pub(crate) fn clear_wakers(&self) {
@@ -628,6 +625,23 @@ mod tests {
         io.clear_readiness(event);
 
         assert!(io.ready_event(Interest::READABLE).ready.is_readable());
+    }
+
+    #[test]
+    fn clear_readiness_clears_closed_bits_only_when_requested() {
+        let io = ScheduledIo::default();
+        io.set_readiness(Tick::Set, |curr| curr | Ready::READABLE | Ready::READ_CLOSED);
+        let event = io.ready_event(Interest::READABLE);
+
+        // Clearing only READABLE preserves READ_CLOSED (used by speculative short reads).
+        io.clear_readiness(event.with_ready(Ready::READABLE));
+        let remaining = io.ready_event(Interest::READABLE).ready;
+        assert!(!remaining.contains(Ready::READABLE));
+        assert!(remaining.is_read_closed());
+
+        // Clearing the full event (including READ_CLOSED on WouldBlock) clears it.
+        io.clear_readiness(event);
+        assert!(io.ready_event(Interest::READABLE).ready.is_empty());
     }
 }
 
