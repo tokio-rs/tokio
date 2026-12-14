@@ -27,9 +27,10 @@ use std::time::Duration;
 
 impl CurrentThread {
     /// A zero-timeout driver turn, then up to `max_tasks` tasks. Returns how
-    /// many ran and whether tasks remain in the local queue. Must be called
-    /// inside `enter_runtime`.
-    pub(crate) fn tick(&self, handle: &Arc<Handle>, max_tasks: usize) -> (usize, bool) {
+    /// many ran and whether tasks remain in the local queue, or `None` if a
+    /// task panicked and the runtime is configured to shut down. Must be
+    /// called inside `enter_runtime`.
+    pub(crate) fn tick(&self, handle: &Arc<Handle>, max_tasks: usize) -> Option<(usize, bool)> {
         self.host_core(handle).tick(max_tasks)
     }
 
@@ -37,7 +38,7 @@ impl CurrentThread {
     /// running tasks; with work already ready, the driver's turn does not
     /// wait. Returns whether tasks are in the local queue. Must be called
     /// inside `enter_runtime`.
-    pub(crate) fn park(&self, handle: &Arc<Handle>, timeout: Option<Duration>) -> bool {
+    pub(crate) fn park(&self, handle: &Arc<Handle>, timeout: Option<Duration>) -> Option<bool> {
         self.host_core(handle).park(timeout)
     }
 
@@ -49,7 +50,7 @@ impl CurrentThread {
         handle: &Arc<Handle>,
         timeout: Option<Duration>,
         max_tasks: usize,
-    ) -> (usize, bool) {
+    ) -> Option<(usize, bool)> {
         self.host_core(handle).park_and_tick(timeout, max_tasks)
     }
 
@@ -115,16 +116,10 @@ impl Handle {
     }
 }
 
-/// A task panicked and the runtime is configured to shut down.
-struct Panicked;
-
 impl Context {
-    /// Runs up to `max_tasks` tasks.
-    fn run_batch(
-        &self,
-        mut core: Box<Core>,
-        max_tasks: usize,
-    ) -> (Box<Core>, Result<usize, Panicked>) {
+    /// Runs up to `max_tasks` tasks. `None` if one panicked and the runtime
+    /// is configured to shut down.
+    fn run_batch(&self, mut core: Box<Core>, max_tasks: usize) -> (Box<Core>, Option<usize>) {
         let handle = &self.handle;
         core.metrics.start_processing_scheduled_tasks();
 
@@ -141,12 +136,12 @@ impl Context {
 
         core.metrics.end_processing_scheduled_tasks();
         if core.unhandled_panic {
-            return (core, Err(Panicked));
+            return (core, None);
         }
         // Deferred wakers (`yield_now`) are released where a park would; the
         // core must be in the context for their schedules to reach it.
         let (core, ()) = self.enter(core, || self.defer.wake());
-        (core, Ok(ran))
+        (core, Some(ran))
     }
 }
 
@@ -188,20 +183,20 @@ impl Drop for Turn<'_> {
 }
 
 impl CoreGuard<'_> {
-    fn tick(self, max_tasks: usize) -> (usize, bool) {
+    fn tick(self, max_tasks: usize) -> Option<(usize, bool)> {
         self.batch(max_tasks, |context, core, _| {
             context.park_yield(core, &context.handle)
         })
     }
 
-    fn park(self, timeout: Option<Duration>) -> bool {
+    fn park(self, timeout: Option<Duration>) -> Option<bool> {
         self.turn(|context, core, turn| {
             let (core, local) = context.park_timeout(core, turn.bound(timeout));
-            (core, Ok(local))
+            (core, Some(local))
         })
     }
 
-    fn park_and_tick(self, timeout: Option<Duration>, max_tasks: usize) -> (usize, bool) {
+    fn park_and_tick(self, timeout: Option<Duration>, max_tasks: usize) -> Option<(usize, bool)> {
         self.batch(max_tasks, |context, core, turn| {
             let (core, _) = context.park_timeout(core, turn.bound(timeout));
             core
@@ -214,7 +209,7 @@ impl CoreGuard<'_> {
         self,
         max_tasks: usize,
         driver: impl FnOnce(&Context, Box<Core>, &Turn<'_>) -> Box<Core>,
-    ) -> (usize, bool) {
+    ) -> Option<(usize, bool)> {
         self.turn(|context, core, turn| {
             let core = driver(context, core, turn);
             let core = context.auto_advance(core, turn);
@@ -228,22 +223,15 @@ impl CoreGuard<'_> {
     /// either, before the driver's turn, which may wait.
     fn turn<R>(
         self,
-        f: impl FnOnce(&Context, Box<Core>, &Turn<'_>) -> (Box<Core>, Result<R, Panicked>),
-    ) -> R {
-        let ret = self.enter(|core, context| {
+        f: impl FnOnce(&Context, Box<Core>, &Turn<'_>) -> (Box<Core>, Option<R>),
+    ) -> Option<R> {
+        self.enter(|core, context| {
             if core.unhandled_panic {
-                return (core, Err(Panicked));
+                return (core, None);
             }
             let turn = Turn::begin(&context.handle);
             f(context, core, &turn)
-        });
-
-        match ret {
-            Ok(ret) => ret,
-            Err(Panicked) => panic!(
-                "a spawned task panicked and the runtime is configured to shut down on unhandled panic"
-            ),
-        }
+        })
     }
 }
 
@@ -274,13 +262,8 @@ impl Context {
 
     /// `Context::park` with a bound, returning whether tasks are in the
     /// local queue.
-    fn park_timeout(
-        &self,
-        mut core: Box<Core>,
-        timeout: Option<Duration>,
-    ) -> (Box<Core>, bool) {
+    fn park_timeout(&self, mut core: Box<Core>, timeout: Option<Duration>) -> (Box<Core>, bool) {
         let handle = &self.handle;
-        let mut driver = core.driver.take().expect("driver missing");
 
         if let Some(f) = &handle.shared.config.before_park {
             let (c, ()) = self.enter(core, || f());
@@ -304,14 +287,14 @@ impl Context {
             core.metrics.about_to_park();
             core.submit_metrics(handle);
 
-            core = self.park_internal(core, handle, &mut driver, timeout);
+            core = self.park_internal(core, handle, timeout);
 
             core.metrics.unparked();
             core.submit_metrics(handle);
         } else {
             core.submit_metrics(handle);
 
-            core = self.park_internal(core, handle, &mut driver, Some(Duration::ZERO));
+            core = self.park_internal(core, handle, Some(Duration::ZERO));
         }
         handle.shared.parked.swap(false, AcqRel);
 
@@ -320,7 +303,6 @@ impl Context {
             core = c;
         }
 
-        core.driver = Some(driver);
         let local = !core.tasks.is_empty();
         (core, local)
     }

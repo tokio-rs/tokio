@@ -859,6 +859,21 @@ fn unhandled_panic_shutdown_panics_tick() {
 }
 
 #[test]
+fn work_queued_by_a_tick_that_unwinds_is_reported() {
+    let mut el = Builder::new_current_thread()
+        .on_after_task_poll(|_| {
+            tokio::spawn(async {});
+            panic!("hook panicked");
+        })
+        .build_event_loop()
+        .unwrap();
+    el.handle().spawn(async {});
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| el.tick(1)));
+    assert!(res.is_err());
+    assert_eq!(el.next_sleep(), ZERO);
+}
+
+#[test]
 fn tick_inside_a_runtime_panics() {
     let mut el = event_loop();
     let rt = Builder::new_current_thread().build().unwrap();

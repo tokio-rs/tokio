@@ -21,8 +21,9 @@
 //!
 //! [`on_work_available`]: crate::runtime::Builder::on_work_available
 
+use crate::loom::sync::Arc;
 use crate::runtime::local_runtime::LocalRuntime;
-use crate::runtime::scheduler::current_thread::CurrentThread;
+use crate::runtime::scheduler::current_thread::{self, CurrentThread};
 use crate::runtime::{context, AutoBox, EnterGuard, Handle, Runtime};
 use crate::task::JoinHandle;
 use crate::util::trace::SpawnMeta;
@@ -251,45 +252,42 @@ impl<R: Scheduler> Core<R> {
     }
 
     fn tick(&mut self, max_tasks: usize) -> usize {
-        let runtime = &self.runtime;
-        let handle = runtime.handle();
-        let (ran, local_ready) = host_turn(|| {
-            context::enter_runtime(&handle.inner, false, |_| {
-                runtime
-                    .current_thread()
-                    .tick(handle.inner.as_current_thread(), max_tasks)
-            })
-        });
-        self.local_ready = local_ready;
-        ran
+        host_turn(|| self.turn(|scheduler, handle| scheduler.tick(handle, max_tasks)))
     }
 
     fn park(&mut self, timeout: Option<Duration>) {
         assert_can_park();
-        let runtime = &self.runtime;
-        let handle = runtime.handle();
-        self.local_ready =
-            context::enter_runtime(&handle.inner, false, |_| {
-                runtime
-                    .current_thread()
-                    .park(handle.inner.as_current_thread(), timeout)
-            });
+        self.turn(|scheduler, handle| scheduler.park(handle, timeout).map(|local| ((), local)))
     }
 
     fn park_and_tick(&mut self, timeout: Option<Duration>, max_tasks: usize) -> usize {
         assert_can_park();
-        let runtime = &self.runtime;
-        let handle = runtime.handle();
-        let (ran, local_ready) =
-            context::enter_runtime(&handle.inner, false, |_| {
-                runtime.current_thread().park_and_tick(
-                    handle.inner.as_current_thread(),
-                    timeout,
-                    max_tasks,
-                )
-            });
-        self.local_ready = local_ready;
-        ran
+        self.turn(|scheduler, handle| scheduler.park_and_tick(handle, timeout, max_tasks))
+    }
+
+    /// A tick or park, which returns its result and whether it left tasks in
+    /// the local queue, or `None` if a task panicked and the runtime is
+    /// configured to shut down.
+    fn turn<T>(
+        &mut self,
+        f: impl FnOnce(&CurrentThread, &Arc<current_thread::Handle>) -> Option<(T, bool)>,
+    ) -> T {
+        // A turn that unwinds may have queued tasks.
+        self.local_ready = true;
+        let handle = self.runtime.handle();
+        let ret = context::enter_runtime(&handle.inner, false, |_| {
+            f(
+                self.runtime.current_thread(),
+                handle.inner.as_current_thread(),
+            )
+        });
+        self.local_ready = matches!(ret, Some((_, true)));
+        match ret {
+            Some((ret, _)) => ret,
+            None => panic!(
+                "a spawned task panicked and the runtime is configured to shut down on unhandled panic"
+            ),
+        }
     }
 
     fn next_sleep(&self) -> Option<Duration> {
