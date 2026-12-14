@@ -41,6 +41,7 @@ use crate::util::trace;
 #[derive(Debug)]
 pub struct Barrier {
     state: Mutex<BarrierState>,
+    waker: watch::Sender<usize>,
     wait: watch::Receiver<usize>,
     n: usize,
     #[cfg(all(tokio_unstable, feature = "tracing"))]
@@ -49,7 +50,6 @@ pub struct Barrier {
 
 #[derive(Debug)]
 struct BarrierState {
-    waker: watch::Sender<usize>,
     arrived: usize,
     generation: usize,
 }
@@ -99,10 +99,10 @@ impl Barrier {
 
         Barrier {
             state: Mutex::new(BarrierState {
-                waker,
                 arrived: 0,
                 generation: 1,
             }),
+            waker,
             n,
             wait,
             #[cfg(all(tokio_unstable, feature = "tracing"))]
@@ -146,7 +146,7 @@ impl Barrier {
         // the asynchronous counter-parts, so we should use them where possible [citation needed].
         // NOTE: the extra scope here is so that the compiler doesn't think `state` is held across
         // a yield point, and thus marks the returned future as !Send.
-        let generation = {
+        let (generation, is_leader) = {
             let mut state = self.state.lock();
             let generation = state.generation;
             state.arrived += 1;
@@ -161,7 +161,7 @@ impl Barrier {
                 target: "runtime::resource::async_op::state_update",
                 arrived = true,
             );
-            if state.arrived == self.n {
+            let is_leader = if state.arrived == self.n {
                 #[cfg(all(tokio_unstable, feature = "tracing"))]
                 tracing::trace!(
                     target: "runtime::resource::async_op::state_update",
@@ -176,15 +176,28 @@ impl Barrier {
                 // immediately.
                 state.arrived = 0;
                 state.generation += 1;
-                state
-                    .waker
-                    .send(generation)
-                    .expect("there is at least one receiver");
-                return BarrierWaitResult(true);
-            }
-
-            generation
+                true
+            } else {
+                false
+            };
+            (generation, is_leader)
         };
+
+        if is_leader {
+            // Wake the other tasks after releasing the lock: a waker that
+            // calls `wait` on this barrier when woken would deadlock on it.
+            // A later generation may already have been published, so never
+            // move the value backwards.
+            self.waker.send_if_modified(|published| {
+                if *published < generation {
+                    *published = generation;
+                    true
+                } else {
+                    false
+                }
+            });
+            return BarrierWaitResult(true);
+        }
 
         // we're going to have to wait for the last of the generation to arrive
         let mut wait = self.wait.clone();

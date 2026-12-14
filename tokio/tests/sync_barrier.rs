@@ -112,6 +112,58 @@ fn panicking_waker_does_not_break_barrier() {
 }
 
 #[test]
+fn waker_can_wait_on_the_barrier_when_woken() {
+    use futures::task::noop_waker_ref;
+    use std::future::Future;
+    use std::pin::{pin, Pin};
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Wake, Waker};
+    use tokio::sync::BarrierWaitResult;
+
+    type WaitFuture = Pin<Box<dyn Future<Output = BarrierWaitResult> + Send>>;
+
+    // Waits on the barrier again when woken, as a task that its waker polls
+    // inline would.
+    struct WaitOnWake {
+        barrier: Arc<Barrier>,
+        next: Mutex<Option<WaitFuture>>,
+    }
+
+    impl Wake for WaitOnWake {
+        fn wake(self: Arc<Self>) {
+            let barrier = self.barrier.clone();
+            let mut next: WaitFuture = Box::pin(async move { barrier.wait().await });
+            assert_pending!(next
+                .as_mut()
+                .poll(&mut Context::from_waker(noop_waker_ref())));
+            *self.next.lock().unwrap() = Some(next);
+        }
+    }
+
+    let barrier = Arc::new(Barrier::new(2));
+    let task = Arc::new(WaitOnWake {
+        barrier: barrier.clone(),
+        next: Mutex::new(None),
+    });
+    let waker = Waker::from(task.clone());
+    let mut w1 = pin!(barrier.wait());
+    assert_pending!(w1.as_mut().poll(&mut Context::from_waker(&waker)));
+
+    // The leader wakes the waiter, whose waker joins the next cohort.
+    let mut w2 = spawn(barrier.wait());
+    assert!(assert_ready!(w2.poll()).is_leader());
+
+    // The next cohort is released as usual.
+    let mut next = task.next.lock().unwrap().take().expect("waker ran");
+    let mut w3 = spawn(barrier.wait());
+    assert!(assert_ready!(w3.poll()).is_leader());
+    let res = assert_ready!(next
+        .as_mut()
+        .poll(&mut Context::from_waker(noop_waker_ref())));
+    assert!(!res.is_leader());
+}
+
+#[test]
 fn lots() {
     let b = Barrier::new(100);
 
