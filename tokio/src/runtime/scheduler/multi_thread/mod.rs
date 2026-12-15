@@ -86,9 +86,76 @@ impl MultiThread {
     where
         F: Future,
     {
+        #[cfg(tokio_unstable)]
+        if let scheduler::Handle::MultiThread(mt_handle) = handle {
+            if mt_handle.is_unhandled_panic_shutdown_runtime() {
+                return self.block_on_unhandled_panic(handle, mt_handle, future);
+            }
+        }
+
         crate::runtime::context::enter_runtime(handle, true, |blocking| {
             blocking.block_on(future).expect("failed to park thread")
         })
+    }
+
+    #[cfg(tokio_unstable)]
+    fn block_on_unhandled_panic<F>(
+        &self,
+        handle: &scheduler::Handle,
+        mt_handle: &Handle,
+        future: F,
+    ) -> F::Output
+    where
+        F: Future,
+    {
+        struct WaiterGuard<'a> {
+            handle: &'a Handle,
+            id: Option<usize>,
+        }
+
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(id) = self.id.take() {
+                    self.handle.unregister_unhandled_panic_waker(id);
+                }
+            }
+        }
+
+        let res = crate::runtime::context::enter_runtime(handle, true, |blocking| {
+            let mut fut = std::pin::pin!(future);
+            let mut guard = WaiterGuard {
+                handle: mt_handle,
+                id: None,
+            };
+
+            blocking
+                .block_on(std::future::poll_fn(|cx| {
+                    if let std::task::Poll::Ready(v) = fut.as_mut().poll(cx) {
+                        return std::task::Poll::Ready(Some(v));
+                    }
+
+                    if mt_handle.is_unhandled_panic() {
+                        return std::task::Poll::Ready(None);
+                    }
+
+                    if guard.id.is_none() {
+                        match mt_handle.register_unhandled_panic_waker(cx.waker().clone()) {
+                            Some(id) => guard.id = Some(id),
+                            None => return std::task::Poll::Ready(None),
+                        }
+                    }
+
+                    std::task::Poll::Pending
+                }))
+                .expect("failed to park thread")
+        });
+
+        match res {
+            Some(v) => v,
+            None => panic!(
+                "a spawned task panicked and the runtime is configured to shut down on unhandled panic"
+            ),
+        }
     }
 
     pub(crate) fn shutdown(&mut self, handle: &scheduler::Handle) {

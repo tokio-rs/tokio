@@ -122,6 +122,15 @@ impl task::Schedule for Arc<Handle> {
     fn yield_now(&self, task: Notified<Self>) {
         self.schedule_task(task, true);
     }
+
+    cfg_unstable! {
+        fn unhandled_panic(&self) {
+            if self.is_unhandled_panic_shutdown_runtime() {
+                self.shutdown();
+                self.trigger_unhandled_panic();
+            }
+        }
+    }
 }
 
 impl Handle {
