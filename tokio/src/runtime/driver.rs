@@ -42,6 +42,7 @@ pub(crate) struct Cfg {
     pub(crate) nevents: usize,
     pub(crate) nevents_busy: Option<usize>,
     pub(crate) timer_flavor: crate::runtime::TimerFlavor,
+    pub(crate) timer_resolution: Duration,
 }
 
 impl Driver {
@@ -51,8 +52,13 @@ impl Driver {
 
         let clock = create_clock(cfg.enable_pause_time, cfg.start_paused);
 
-        let (time_driver, time_handle) =
-            create_time_driver(cfg.enable_time, cfg.timer_flavor, io_stack, &clock);
+        let (time_driver, time_handle) = create_time_driver(
+            cfg.enable_time,
+            cfg.timer_flavor,
+            cfg.timer_resolution,
+            io_stack,
+            &clock,
+        );
 
         Ok((
             Self { inner: time_driver },
@@ -319,18 +325,19 @@ cfg_time! {
     fn create_time_driver(
         enable: bool,
         timer_flavor: crate::runtime::TimerFlavor,
+        resolution: Duration,
         io_stack: IoStack,
         clock: &Clock,
     ) -> (TimeDriver, TimeHandle) {
         if enable {
             match timer_flavor {
                 crate::runtime::TimerFlavor::Traditional => {
-                    let (driver, handle) = crate::runtime::time::Driver::new(io_stack, clock);
+                    let (driver, handle) = crate::runtime::time::Driver::new(io_stack, clock, resolution);
                     (TimeDriver::Enabled { driver }, Some(handle))
                 }
                 #[cfg(all(tokio_unstable, feature = "rt-multi-thread"))]
                 crate::runtime::TimerFlavor::Alternative => {
-                    (TimeDriver::EnabledAlt(io_stack), Some(crate::runtime::time::Driver::new_alt(clock)))
+                    (TimeDriver::EnabledAlt(io_stack), Some(crate::runtime::time::Driver::new_alt(clock, resolution)))
                 }
             }
         } else {
@@ -378,6 +385,7 @@ cfg_not_time! {
     fn create_time_driver(
         _enable: bool,
         _timer_flavor: crate::runtime::TimerFlavor,
+        _resolution: Duration,
         io_stack: IoStack,
         _clock: &Clock,
     ) -> (TimeDriver, TimeHandle) {

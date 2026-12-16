@@ -8,7 +8,7 @@
 
 mod entry;
 pub(crate) use entry::TimerEntry;
-use entry::{TimerHandle, TimerShared, MAX_SAFE_MILLIS_DURATION};
+use entry::{TimerHandle, TimerShared, MAX_SAFE_TICK};
 
 mod handle;
 pub(crate) use self::handle::Handle;
@@ -47,8 +47,9 @@ use std::{num::NonZeroU64, ptr::NonNull};
 /// or `park_timeout`. The time driver will perform no work unless `park` or
 /// `park_timeout` is called repeatedly.
 ///
-/// The driver has a resolution of one millisecond. Any unit of time that falls
-/// between milliseconds are rounded up to the next millisecond.
+/// The driver has a resolution of one millisecond unless the runtime builder
+/// sets another (`Builder::timer_resolution`, an unstable API). A deadline that
+/// falls between ticks is rounded up to the next tick.
 ///
 /// When an instance is dropped, any outstanding [`Sleep`][sleep] instance that has not
 /// elapsed will be notified with an error. At this point, calling `poll` on the
@@ -67,9 +68,9 @@ use std::{num::NonZeroU64, ptr::NonNull};
 /// levels go up, the slots of the associated wheel represent larger intervals
 /// of time. At each level, the wheel has 64 slots. Each slot covers a range of
 /// time equal to the wheel at the lower level. At level zero, each slot
-/// represents one millisecond of time.
+/// represents one tick, one millisecond by default.
 ///
-/// The wheels are:
+/// With the default resolution, the wheels are:
 ///
 /// * Level 0: 64 x 1 millisecond slots.
 /// * Level 1: 64 x 64 millisecond slots.
@@ -103,6 +104,11 @@ enum Inner {
         /// True if the driver is being shutdown.
         is_shutdown: AtomicBool,
 
+        /// The length of one tick in nanoseconds. It sits beside `is_shutdown`
+        /// rather than in the handle's `TimeSource` so that the handle keeps its
+        /// size and layout.
+        tick_nanos: u32,
+
         // When `true`, a call to `park_timeout` should immediately return and time
         // should not advance. One reason for this to be `true` is if the task
         // passed to `Runtime::block_on` called `task::yield_now()`.
@@ -117,6 +123,9 @@ enum Inner {
     Alternative {
         /// True if the driver is being shutdown.
         is_shutdown: AtomicBool,
+
+        /// The length of one tick in nanoseconds.
+        tick_nanos: u32,
     },
 }
 
@@ -136,17 +145,16 @@ impl Driver {
     /// thread and `time_source` to get the current time and convert to ticks.
     ///
     /// Specifying the source of time is useful when testing.
-    pub(crate) fn new(park: IoStack, clock: &Clock) -> (Driver, Handle) {
-        let time_source = TimeSource::new(clock);
-
+    pub(crate) fn new(park: IoStack, clock: &Clock, resolution: Duration) -> (Driver, Handle) {
         let handle = Handle {
-            time_source,
+            start_time: clock.now(),
             inner: Inner::Traditional {
                 state: Mutex::new(InnerState {
                     next_wake: None,
                     wheel: wheel::Wheel::new(),
                 }),
                 is_shutdown: AtomicBool::new(false),
+                tick_nanos: TimeSource::tick_nanos(resolution),
 
                 #[cfg(feature = "test-util")]
                 did_wake: AtomicBool::new(false),
@@ -159,13 +167,12 @@ impl Driver {
     }
 
     #[cfg(all(tokio_unstable, feature = "rt-multi-thread"))]
-    pub(crate) fn new_alt(clock: &Clock) -> Handle {
-        let time_source = TimeSource::new(clock);
-
+    pub(crate) fn new_alt(clock: &Clock, resolution: Duration) -> Handle {
         Handle {
-            time_source,
+            start_time: clock.now(),
             inner: Inner::Alternative {
                 is_shutdown: AtomicBool::new(false),
+                tick_nanos: TimeSource::tick_nanos(resolution),
             },
         }
     }
@@ -217,9 +224,10 @@ impl Driver {
         match next_wake {
             Some(when) => {
                 let now = rt_handle.clock().now();
-                // Keep the remaining duration precise. Mio rounds positive epoll/IOCP
-                // timeouts up to milliseconds and preserves nanoseconds for kqueue.
-                let mut duration = handle.time_source.duration_until_tick(when, now);
+                // Keep the remaining duration precise. The I/O driver may round it
+                // up to the granularity of its wait (whole milliseconds for
+                // `epoll_wait` and IOCP), but never down.
+                let mut duration = handle.time_source().duration_until_tick(when, now);
 
                 if duration > Duration::from_millis(0) {
                     if let Some(limit) = limit {
@@ -478,6 +486,15 @@ impl Inner {
             Inner::Traditional { is_shutdown, .. } => is_shutdown.load(Ordering::SeqCst),
             #[cfg(all(tokio_unstable, feature = "rt-multi-thread"))]
             Inner::Alternative { is_shutdown, .. } => is_shutdown.load(Ordering::SeqCst),
+        }
+    }
+
+    /// The length of one tick in nanoseconds.
+    pub(super) fn tick_nanos(&self) -> u32 {
+        match self {
+            Inner::Traditional { tick_nanos, .. } => *tick_nanos,
+            #[cfg(all(tokio_unstable, feature = "rt-multi-thread"))]
+            Inner::Alternative { tick_nanos, .. } => *tick_nanos,
         }
     }
 }

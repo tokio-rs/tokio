@@ -20,12 +20,12 @@ use super::entry::STATE_DEREGISTERED;
 /// [`Driver`]: crate::runtime::time::Driver
 #[derive(Debug)]
 pub(crate) struct Wheel {
-    /// The number of milliseconds elapsed since the wheel started.
+    /// The number of ticks elapsed since the wheel started.
     elapsed: u64,
 
     /// Timer wheel.
     ///
-    /// Levels:
+    /// Levels, at the default tick of one millisecond:
     ///
     /// * 1 ms slots / 64 ms range
     /// * 64 ms slots / ~ 4 sec range
@@ -40,8 +40,8 @@ pub(crate) struct Wheel {
 }
 
 /// Number of levels. Each level has 64 slots. By using 6 levels with 64 slots
-/// each, the timer is able to track time up to 2 years into the future with a
-/// precision of 1 millisecond.
+/// each, the timer is able to track 2^36 ticks into the future (about 2 years
+/// at the default tick of 1 millisecond) with a precision of one tick.
 const NUM_LEVELS: usize = 6;
 
 const BITS_PER_LEVEL: usize = 6;
@@ -60,8 +60,8 @@ impl Wheel {
         }
     }
 
-    /// Returns the number of milliseconds that have elapsed since the timing
-    /// wheel's creation.
+    /// Returns the number of ticks that have elapsed since the timing wheel's
+    /// creation.
     pub(crate) fn elapsed(&self) -> u64 {
         self.elapsed
     }

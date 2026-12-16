@@ -70,6 +70,9 @@ pub struct Builder {
     /// Whether or not the clock should start paused.
     start_paused: bool,
 
+    /// The time driver's tick.
+    timer_resolution: Duration,
+
     /// The number of worker threads, used by Runtime.
     ///
     /// Only used when not using the current-thread executor.
@@ -316,6 +319,8 @@ impl Builder {
 
             // The clock starts not-paused
             start_paused: false,
+
+            timer_resolution: Duration::from_millis(1),
 
             // Read from environment variable first in multi-threaded mode.
             // Default to lazy auto-detection (one thread per CPU core)
@@ -1204,6 +1209,7 @@ impl Builder {
             nevents: self.nevents,
             nevents_busy: self.nevents_busy,
             timer_flavor: self.timer_flavor,
+            timer_resolution: self.timer_resolution,
         }
     }
 
@@ -1950,6 +1956,66 @@ cfg_time! {
         /// ```
         pub fn enable_time(&mut self) -> &mut Self {
             self.enable_time = true;
+            self
+        }
+
+        /// Sets the resolution of the time driver: the length of one tick.
+        ///
+        /// A timer's deadline is rounded up to the next tick, and the timers
+        /// due in one tick fire together. The default is one millisecond.
+        ///
+        /// A finer resolution lets a sleep, timeout or interval end closer to
+        /// its deadline. It costs CPU time, because the driver wakes more
+        /// often and fires fewer timers each time, and on a multi-thread
+        /// runtime that is already saturated it can lower throughput. A
+        /// coarser resolution does the opposite: it batches timers into fewer
+        /// wakeups.
+        ///
+        /// How closely a parked worker wakes also depends on how the I/O
+        /// driver waits. `kqueue` takes a timeout in nanoseconds, though some
+        /// systems round it to their clock tick (OpenBSD to 10 milliseconds by
+        /// default). `epoll_wait` counts whole milliseconds, so on Linux a
+        /// worker can wake up to a millisecond late unless the I/O driver
+        /// waits with `epoll_pwait2` (Linux 5.11 and later). On Windows the
+        /// system timer is coarser than a millisecond by default, so a finer
+        /// resolution gains nothing there.
+        ///
+        /// The timer wheel covers 2<sup>36</sup> ticks, so a finer resolution
+        /// shortens that span (to about 79 days at 100 microseconds). Timers
+        /// set further ahead still fire on time.
+        ///
+        /// **Note**: This is an [unstable API][unstable]. It may be changed or
+        /// removed in 1.x releases. See [the documentation on unstable
+        /// features][unstable] for details.
+        ///
+        /// [unstable]: crate#unstable-features
+        ///
+        /// # Panics
+        ///
+        /// Panics if `resolution` is shorter than one microsecond or longer
+        /// than one second.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use std::time::Duration;
+        /// use tokio::runtime;
+        ///
+        /// let rt = runtime::Builder::new_current_thread()
+        ///     .enable_time()
+        ///     .timer_resolution(Duration::from_micros(100))
+        ///     .build()
+        ///     .unwrap();
+        /// ```
+        #[cfg(tokio_unstable)]
+        #[cfg_attr(docsrs, doc(cfg(all(tokio_unstable, feature = "time"))))]
+        #[track_caller]
+        pub fn timer_resolution(&mut self, resolution: Duration) -> &mut Self {
+            assert!(
+                resolution >= Duration::from_micros(1) && resolution <= Duration::from_secs(1),
+                "timer resolution must be between 1 microsecond and 1 second"
+            );
+            self.timer_resolution = resolution;
             self
         }
     }
