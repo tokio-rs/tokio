@@ -123,12 +123,13 @@ pub mod macro_rt_arg_unhandled_panic {
     }
 
     #[tokio::test(flavor = "multi_thread", unhandled_panic = "shutdown_runtime")]
-    #[should_panic]
+    #[should_panic(expected = "a spawned task panicked")]
     async fn unhandled_panic_shutdown_runtime_multi_thread() {
-        let _ = tokio::spawn(async {
+        tokio::spawn(async {
             panic!("This panic should shutdown the runtime.");
-        })
-        .await;
+        });
+
+        std::future::pending::<()>().await;
     }
 
     #[tokio::test(flavor = "multi_thread", unhandled_panic = "ignore")]

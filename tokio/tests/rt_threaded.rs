@@ -1228,4 +1228,30 @@ mod unhandled_panic {
         drop(rt);
         assert!(dropped.load(Ordering::SeqCst));
     }
+
+    #[test]
+    #[should_panic(
+        expected = "a spawned task panicked and the runtime is configured to shut down on unhandled panic"
+    )]
+    fn block_on_after_shutdown_panics_without_polling() {
+        let rt = Builder::new_multi_thread()
+            .worker_threads(2)
+            .unhandled_panic(UnhandledPanic::ShutdownRuntime)
+            .build()
+            .unwrap();
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rt.block_on(async {
+                tokio::spawn(async {
+                    panic!("boom");
+                });
+
+                futures::future::pending::<()>().await;
+            });
+        }));
+
+        rt.block_on(async {
+            panic!("future should not be polled after runtime shutdown");
+        });
+    }
 }

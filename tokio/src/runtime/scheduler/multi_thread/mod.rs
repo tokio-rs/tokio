@@ -130,6 +130,10 @@ impl MultiThread {
 
             blocking
                 .block_on(std::future::poll_fn(|cx| {
+                    if mt_handle.is_unhandled_panic() {
+                        return std::task::Poll::Ready(None);
+                    }
+
                     if let std::task::Poll::Ready(v) = fut.as_mut().poll(cx) {
                         return std::task::Poll::Ready(Some(v));
                     }
