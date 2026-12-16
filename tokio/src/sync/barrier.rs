@@ -41,8 +41,8 @@ use crate::util::trace;
 #[derive(Debug)]
 pub struct Barrier {
     state: Mutex<BarrierState>,
-    waker: watch::Sender<usize>,
-    wait: watch::Receiver<usize>,
+    waker: watch::Sender<u64>,
+    wait: watch::Receiver<u64>,
     n: usize,
     #[cfg(all(tokio_unstable, feature = "tracing"))]
     resource_span: tracing::Span,
@@ -51,7 +51,7 @@ pub struct Barrier {
 #[derive(Debug)]
 struct BarrierState {
     arrived: usize,
-    generation: usize,
+    generation: u64,
 }
 
 impl Barrier {
