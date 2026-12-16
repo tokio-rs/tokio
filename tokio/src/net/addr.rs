@@ -280,9 +280,9 @@ pub(crate) mod sealed {
             Host(Lookup),
         }
 
-        // A name is looked up on the blocking pool, except in a tick of an
-        // event loop on Emscripten without threads, where the host resolves
-        // it (`net::emscripten_dns`).
+        // A name is looked up on the blocking pool, except on Emscripten
+        // without threads under `tokio_unstable`, where the host resolves it
+        // (`net::emscripten_dns`).
 
         /// Resolves a `host:port` string that is not a socket address.
         pub(super) fn resolve_str(s: &str) -> MaybeReady {

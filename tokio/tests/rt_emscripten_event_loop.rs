@@ -163,11 +163,10 @@ fn lookup_host_in_a_tick_is_left_with_the_host() {
     assert!(!lookup.is_finished());
 }
 
-// Outside a tick the lookup stays `getaddrinfo`, which the activation a park
-// needs can suspend for.
+// A park's suspension lets the host complete the lookup, which unparks it.
 #[cfg(feature = "net")]
 #[test]
-fn lookup_host_in_a_park_and_tick_suspends() {
+fn lookup_host_completes_in_a_park() {
     if !jspi_linked() {
         return;
     }
@@ -180,8 +179,11 @@ fn lookup_host_in_a_park_and_tick_suspends() {
             .await
             .map(Iterator::count)
     });
-    el.park_and_tick(Some(Duration::ZERO), 64);
-    assert!(lookup.is_finished());
+    let start = Instant::now();
+    while !lookup.is_finished() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        el.park_and_tick(Some(Duration::from_secs(5)), 64);
+    }
 }
 
 thread_local! {
