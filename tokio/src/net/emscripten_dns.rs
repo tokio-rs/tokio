@@ -1,18 +1,17 @@
-//! Name resolution in an event loop's tick on `wasm32-unknown-emscripten`
-//! without threads.
+//! Name resolution on `wasm32-unknown-emscripten` without threads.
 //!
 //! `getaddrinfo` waits for a host lookup (`node:dns` under
-//! `-sNODERAWSOCKETS`) on its caller's stack, which only JSPI can suspend,
-//! and only in a promising activation. A tick from a host callback has none:
-//! there the lookup fails with `EAI_AGAIN`, or under JSPI traps.
-//! `emscripten_dns_lookup_promise` is the same lookup as a promise, which no
-//! stack waits for: the host loop runs its handler, which wakes the task.
+//! `-sNODERAWSOCKETS`) on its caller's stack. Only JSPI can suspend that
+//! stack, the runtime with it, and only in a promising activation: a tick
+//! from a host callback has none, so there the lookup fails with
+//! `EAI_AGAIN`, or under JSPI traps. `emscripten_dns_lookup_promise` is the
+//! same lookup as a promise, which no stack waits for: the host loop runs
+//! its handler, which wakes the task.
 //!
-//! Only a tick takes this path, so that only a build with event loops links
-//! the function, which needs Emscripten 7.0.6.
+//! The function needs Emscripten 7.0.6, so only a `tokio_unstable` build
+//! links it.
 
 use crate::loom::sync::{Arc, Mutex};
-use crate::runtime::jspi;
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::future::Future;
@@ -77,13 +76,8 @@ pub(crate) struct Lookup {
 impl Lookup {
     /// Starts a lookup of `host`, whose addresses carry `port`.
     ///
-    /// Returns `None` outside an event loop's tick, where the caller keeps
-    /// the synchronous `getaddrinfo`, and for a name `CString` rejects,
-    /// which is `std`'s error.
+    /// Returns `None` for a name `CString` rejects, which is `std`'s error.
     pub(crate) fn start(host: &str, port: u16) -> Option<Lookup> {
-        if !jspi::in_host_turn() {
-            return None;
-        }
         let name = CString::new(host).ok()?;
         let shared = Arc::new(Shared {
             port,
