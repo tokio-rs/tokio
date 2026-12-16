@@ -31,23 +31,21 @@ type PromiseCallback =
 
 const EM_PROMISE_FULFILL: c_int = 0;
 
-/// `EAI_FAIL`.
-const EAI_FAIL: c_int = -4;
-
 extern "C" {
-    /// `getaddrinfo` as a promise, fulfilled with the head of an `addrinfo`
-    /// list to free with `freeaddrinfo`, or with a negative `EAI_*` code.
+    /// `getaddrinfo` as a promise, which never rejects: fulfilled with the
+    /// head of an `addrinfo` list to free with `freeaddrinfo`, or with an
+    /// `EAI_*` code, in `[-4095, -1]`.
     fn emscripten_dns_lookup_promise(
         name: *const c_char,
         service: *const c_char,
         hints: *const libc::addrinfo,
     ) -> Promise;
 
-    /// The handlers hold the Emscripten runtime alive until one has run.
+    /// The handler holds the Emscripten runtime alive until it has run.
     fn emscripten_promise_then(
         promise: Promise,
         on_fulfilled: PromiseCallback,
-        on_rejected: PromiseCallback,
+        on_rejected: Option<PromiseCallback>,
         data: *mut c_void,
     ) -> Promise;
 
@@ -83,14 +81,14 @@ impl Lookup {
             port,
             state: Mutex::new(State::default()),
         });
-        // The handlers' reference, taken back by the one that runs.
+        // The handler's reference, which it takes back.
         let data = Arc::into_raw(shared.clone()) as *mut c_void;
         // SAFETY: `name` is read before the call returns, and a null service
         // and hints ask for the defaults. A handle is not the promise: both
-        // can go once the handlers are chained.
+        // can go once the handler is chained.
         unsafe {
             let promise = emscripten_dns_lookup_promise(name.as_ptr(), ptr::null(), ptr::null());
-            let chained = emscripten_promise_then(promise, fulfilled, rejected, data);
+            let chained = emscripten_promise_then(promise, fulfilled, None, data);
             emscripten_promise_destroy(chained);
             emscripten_promise_destroy(promise);
         }
@@ -130,30 +128,21 @@ impl Shared {
 }
 
 extern "C" fn fulfilled(_: *mut *mut c_void, data: *mut c_void, value: *mut c_void) -> c_int {
-    // SAFETY: the reference `Lookup::start` left for the handlers.
+    // SAFETY: the reference `Lookup::start` left for the handler.
     let shared = unsafe { Arc::from_raw(data as *const Shared) };
-    let done = if (value as isize) < 0 {
+    // Not `< 0`: a list above 2GiB is not an error.
+    let done = if value as usize > -4096isize as usize {
         Err(error(value as isize as c_int))
     } else {
         let list = value as *mut libc::addrinfo;
-        // SAFETY: null, or a list the lookup allocated for us to free.
+        // SAFETY: a list the lookup allocated for us to free.
         unsafe {
             let addrs = addrs(list, shared.port);
-            if !list.is_null() {
-                libc::freeaddrinfo(list);
-            }
+            libc::freeaddrinfo(list);
             Ok(addrs)
         }
     };
     shared.complete(done);
-    EM_PROMISE_FULFILL
-}
-
-/// The lookup itself threw, which rejects with no reason.
-extern "C" fn rejected(_: *mut *mut c_void, data: *mut c_void, _: *mut c_void) -> c_int {
-    // SAFETY: the reference `Lookup::start` left for the handlers.
-    let shared = unsafe { Arc::from_raw(data as *const Shared) };
-    shared.complete(Err(error(EAI_FAIL)));
     EM_PROMISE_FULFILL
 }
 
@@ -168,7 +157,7 @@ fn error(code: c_int) -> io::Error {
 ///
 /// # Safety
 ///
-/// `ai` is null or the head of a list `getaddrinfo` would produce.
+/// `ai` is the head of a list `getaddrinfo` would produce.
 unsafe fn addrs(mut ai: *const libc::addrinfo, port: u16) -> Vec<SocketAddr> {
     let mut addrs = Vec::new();
     while !ai.is_null() {
