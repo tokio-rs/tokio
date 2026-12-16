@@ -139,6 +139,8 @@ fn lookup_host_from_host_callback() {
         let err = lookup_host("localhost:http").await.err().unwrap();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 
+        assert!(lookup_host(":80").await.is_err());
+
         let err = lookup_host("name.invalid:80").await.err().unwrap();
         assert!(err
             .to_string()

@@ -1277,7 +1277,7 @@ jobs:
       - name: Overlay the Emscripten DNS lookup branch
         run: |
           git init -q em-dns
-          git -C em-dns fetch -q --depth 1 https://github.com/emscripten-core/emscripten.git 9eeccbd98b6f6a18649595ab90ecac5e63a160fc
+          git -C em-dns fetch -q --depth 1 https://github.com/emscripten-core/emscripten.git a1dd8e35af73deef3763d8a038316b7e74eb2e38
           git -C em-dns checkout -q FETCH_HEAD
           python3 em-dns/bootstrap.py
           rm -rf "$EMSDK/upstream/emscripten"
