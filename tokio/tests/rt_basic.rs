@@ -277,6 +277,30 @@ fn runtime_usable_after_waker_panics_in_driver() {
 }
 
 #[test]
+#[cfg(all(tokio_unstable, panic = "unwind"))]
+fn yielded_task_resumes_after_poll_hook_panics() {
+    let first = AtomicBool::new(true);
+    let rt = runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .on_after_task_poll(move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                panic!("hook panicked");
+            }
+        })
+        .build()
+        .unwrap();
+    let task = rt.spawn(tokio::task::yield_now());
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(tokio::task::yield_now());
+    }));
+    assert!(res.is_err());
+    rt.block_on(async {
+        assert_ok!(assert_ok!(timeout(Duration::from_secs(1), task).await));
+    });
+}
+
+#[test]
 #[cfg(panic = "unwind")]
 fn runtime_usable_after_park_callbacks_panic() {
     use std::panic::{catch_unwind, AssertUnwindSafe};

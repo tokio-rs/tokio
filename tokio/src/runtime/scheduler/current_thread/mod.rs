@@ -66,6 +66,9 @@ struct Core {
     /// Scheduler run queue
     tasks: VecDeque<Notified>,
 
+    /// Deferred wakes travel with the core if a poll hook unwinds.
+    defer: Defer,
+
     /// Current tick
     tick: u32,
 
@@ -188,6 +191,7 @@ impl CurrentThread {
 
         let core = AtomicCell::new(Some(Box::new(Core {
             tasks: VecDeque::with_capacity(INITIAL_CAPACITY),
+            defer: Defer::new(),
             tick: 0,
             driver: Some(driver),
             metrics: MetricsBatch::new(&handle.shared.worker_metrics),
@@ -251,8 +255,8 @@ impl CurrentThread {
         Some(CoreGuard {
             context: scheduler::Context::CurrentThread(Context {
                 handle: handle.clone(),
+                defer: core.defer.take(),
                 core: RefCell::new(Some(core)),
-                defer: Defer::new(),
             }),
             scheduler: self,
         })
@@ -1009,7 +1013,9 @@ impl Drop for CoreGuard<'_> {
     fn drop(&mut self) {
         let context = self.context.expect_current_thread();
 
-        if let Some(core) = context.core.borrow_mut().take() {
+        if let Some(mut core) = context.core.borrow_mut().take() {
+            core.defer = context.defer.take();
+
             // Replace old scheduler back into the state to allow
             // other threads to pick it up and drive it.
             self.scheduler.core.set(core);
