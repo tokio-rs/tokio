@@ -40,8 +40,9 @@ pub(crate) struct Wheel {
 }
 
 /// Number of levels. Each level has 64 slots. By using 6 levels with 64 slots
-/// each, the timer is able to track 2^36 ticks into the future (about 2 years
-/// at the default tick of 1 millisecond) with a precision of one tick.
+/// each, the timer is able to track 64 to the power of 6 ticks into the future
+/// (about 2 years at the default tick of 1 millisecond) with a precision of one
+/// tick.
 const NUM_LEVELS: usize = 6;
 
 const BITS_PER_LEVEL: usize = 6;
