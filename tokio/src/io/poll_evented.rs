@@ -223,7 +223,6 @@ feature! {
                         // Read more:
                         // https://github.com/tokio-rs/tokio/issues/5866
                         #[cfg(all(
-                            // keep in sync with poll_write
                             not(mio_unsupported_force_poll_poll),
                             any(
                                 // epoll
@@ -267,48 +266,10 @@ feature! {
         {
             use std::io::Write;
 
-            loop {
-                let evt = ready!(self.registration.poll_write_ready(cx))?;
-
-                match self.io.as_ref().unwrap().write(buf) {
-                    Ok(n) => {
-                        // if we write only part of our buffer, this is sufficient on unix to show
-                        // that the socket buffer is full.  Unfortunately this assumption
-                        // fails for level-triggered selectors (like on Windows or poll even for
-                        // UNIX): https://github.com/tokio-rs/tokio/issues/5866
-                        #[cfg(all(
-                            // keep in sync with poll_read
-                            not(mio_unsupported_force_poll_poll),
-                            any(
-                                // epoll
-                                target_os = "android",
-                                target_os = "illumos",
-                                target_os = "linux",
-                                target_os = "redox",
-                                // kqueue
-                                target_os = "dragonfly",
-                                target_os = "freebsd",
-                                target_os = "ios",
-                                target_os = "macos",
-                                target_os = "netbsd",
-                                target_os = "openbsd",
-                                target_os = "tvos",
-                                target_os = "visionos",
-                                target_os = "watchos",
-                            )
-                        ))]
-                        if 0 < n && n < buf.len() {
-                            self.registration.clear_readiness(evt);
-                        }
-
-                        return Poll::Ready(Ok(n));
-                    },
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        self.registration.clear_readiness(evt);
-                    }
-                    Err(e) => return Poll::Ready(Err(e)),
-                }
-            }
+            // A positive short write (e.g. Linux MAX_RW_COUNT) does not imply
+            // WouldBlock, and there may be no new edge, so keep write readiness.
+            self.registration
+                .poll_write_io(cx, || self.io.as_ref().unwrap().write(buf))
         }
 
         #[cfg(any(feature = "net", feature = "process"))]
