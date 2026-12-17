@@ -76,6 +76,16 @@ fn lines_decoder_invalid_utf8() {
 }
 
 #[test]
+fn lines_decoder_invalid_utf8_line() {
+    let mut codec = LinesCodec::new();
+    let buf = &mut BytesMut::new();
+    buf.put_slice(b"line 1\xc3\x28\r\nline 2\n");
+    assert!(codec.decode(buf).is_err());
+    assert_eq!("line 2", codec.decode(buf).unwrap().unwrap());
+    assert_eq!(None, codec.decode(buf).unwrap());
+}
+
+#[test]
 fn lines_decoder_max_length() {
     const MAX_LENGTH: usize = 6;
 
