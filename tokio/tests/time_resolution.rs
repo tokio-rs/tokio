@@ -154,6 +154,8 @@ fn multi_thread_sleep_never_ends_early() {
     }
 }
 
+/// The alternative timer keeps the tick: a sleep never ends early, and the
+/// first of several fires within a generous bound of its deadline.
 #[test]
 fn alt_timer_sleep_never_ends_early() {
     let rt = Builder::new_multi_thread()
@@ -173,9 +175,17 @@ fn alt_timer_sleep_never_ends_early() {
                 })
             })
             .collect();
+        let mut shortest = Duration::MAX;
         for task in tasks {
             let elapsed = rt.block_on(task).unwrap();
             assert!(elapsed >= requested, "{elapsed:?} < {requested:?}");
+            shortest = shortest.min(elapsed);
         }
+        // Loose enough for a busy machine and an I/O driver that waits in
+        // whole milliseconds; a lost or stalled timer would exceed it.
+        assert!(
+            shortest < requested + Duration::from_millis(50),
+            "{shortest:?} for {requested:?}"
+        );
     }
 }
