@@ -8,7 +8,6 @@ use crate::util::trace::SpawnMeta;
 
 use std::future::Future;
 use std::io;
-use std::mem;
 use std::time::Duration;
 
 cfg_rt_multi_thread! {
@@ -246,7 +245,7 @@ impl Runtime {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let fut_size = mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
             self.handle
                 .spawn_named(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
@@ -341,7 +340,7 @@ impl Runtime {
     /// ```
     #[track_caller]
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        let fut_size = mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
             self.block_on_inner(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
         } else {

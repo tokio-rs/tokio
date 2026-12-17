@@ -8,7 +8,6 @@ use crate::task::JoinHandle;
 use crate::util::trace::SpawnMeta;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::mem;
 use std::time::Duration;
 
 /// A local Tokio runtime.
@@ -153,7 +152,7 @@ impl LocalRuntime {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let fut_size = std::mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         let meta = SpawnMeta::new_unnamed(fut_size);
 
         // safety: spawn_local can only be called from `LocalRuntime`, which this is
@@ -222,7 +221,7 @@ impl LocalRuntime {
     /// ```
     #[track_caller]
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        let fut_size = mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         let meta = SpawnMeta::new_unnamed(fut_size);
 
         if AutoBox::<F>::SHOULD_BOX {

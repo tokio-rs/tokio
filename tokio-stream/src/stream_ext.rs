@@ -68,6 +68,10 @@ cfg_time! {
     use throttle::{throttle, Throttle};
     mod chunks_timeout;
     pub use chunks_timeout::ChunksTimeout;
+
+    fn safe_delay(duration: Duration) -> Duration {
+        duration.min(Duration::from_secs(86400 * 365 * 30))
+    }
 }
 
 /// An extension trait for the [`Stream`] trait that provides a variety of
@@ -331,12 +335,12 @@ pub trait StreamExt: Stream {
     /// # Examples
     ///
     /// ```
-    /// use tokio_stream::{StreamExt, Stream};
     /// use tokio::sync::mpsc;
     /// use tokio::time;
+    /// use tokio_stream::{Stream, StreamExt};
     ///
-    /// use std::time::Duration;
     /// use std::pin::Pin;
+    /// use std::time::Duration;
     ///
     /// # /*
     /// #[tokio::main]
@@ -385,14 +389,14 @@ pub trait StreamExt: Stream {
     ///         tx2.send(5).await.unwrap();
     ///     });
     ///
-    ///    assert_eq!(1, rx.next().await.unwrap());
-    ///    assert_eq!(2, rx.next().await.unwrap());
-    ///    assert_eq!(3, rx.next().await.unwrap());
-    ///    assert_eq!(4, rx.next().await.unwrap());
-    ///    assert_eq!(5, rx.next().await.unwrap());
+    ///     assert_eq!(1, rx.next().await.unwrap());
+    ///     assert_eq!(2, rx.next().await.unwrap());
+    ///     assert_eq!(3, rx.next().await.unwrap());
+    ///     assert_eq!(4, rx.next().await.unwrap());
+    ///     assert_eq!(5, rx.next().await.unwrap());
     ///
-    ///    // The merged stream is consumed
-    ///    assert!(rx.next().await.is_none());
+    ///     // The merged stream is consumed
+    ///     assert!(rx.next().await.is_none());
     /// }
     /// ```
     fn merge<U>(self, other: U) -> Merge<Self, U>
@@ -481,10 +485,8 @@ pub trait StreamExt: Stream {
 
     /// Creates a stream which ends after the first `None`.
     ///
-    /// After a stream returns `None`, behavior is undefined. Future calls to
-    /// `poll_next` may or may not return `Some(T)` again or they may panic.
-    /// `fuse()` adapts a stream, ensuring that after `None` is given, it will
-    /// return `None` forever.
+    /// Once the inner stream returns [`None`], the fused stream will return
+    /// [`None`] on every subsequent call to `poll_next`.
     ///
     /// # Examples
     ///
@@ -644,7 +646,7 @@ pub trait StreamExt: Stream {
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
     /// use tokio_stream::{self as stream, StreamExt};
-    /// let mut stream = stream::iter(vec![1,2,3,4,1]).skip_while(|x| *x < 3);
+    /// let mut stream = stream::iter(vec![1, 2, 3, 4, 1]).skip_while(|x| *x < 3);
     ///
     /// assert_eq!(Some(3), stream.next().await);
     /// assert_eq!(Some(4), stream.next().await);
@@ -951,8 +953,8 @@ pub trait StreamExt: Stream {
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
-    /// use tokio_stream::{self as stream, StreamExt};
     /// use std::time::Duration;
+    /// use tokio_stream::{self as stream, StreamExt};
     /// # let int_stream = stream::iter(1..=3);
     ///
     /// let int_stream = int_stream.timeout(Duration::from_secs(1));
@@ -988,8 +990,8 @@ pub trait StreamExt: Stream {
     /// ```
     /// # #[tokio::main(flavor = "current_thread", start_paused = true)]
     /// # async fn main() {
-    /// use tokio_stream::{StreamExt, wrappers::IntervalStream};
     /// use std::time::Duration;
+    /// use tokio_stream::{wrappers::IntervalStream, StreamExt};
     /// let interval_stream = IntervalStream::new(tokio::time::interval(Duration::from_millis(100)));
     /// let timeout_stream = interval_stream.timeout(Duration::from_millis(10));
     /// tokio::pin!(timeout_stream);
@@ -1037,8 +1039,8 @@ pub trait StreamExt: Stream {
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
-    /// use tokio_stream::{self as stream, StreamExt};
     /// use std::time::Duration;
+    /// use tokio_stream::{self as stream, StreamExt};
     /// # let int_stream = stream::iter(1..=3);
     ///
     /// let int_stream = int_stream.timeout_repeating(tokio::time::interval(Duration::from_secs(1)));
@@ -1074,8 +1076,8 @@ pub trait StreamExt: Stream {
     /// ```
     /// # #[tokio::main(flavor = "current_thread", start_paused = true)]
     /// # async fn main() {
-    /// use tokio_stream::{StreamExt, wrappers::IntervalStream};
     /// use std::time::Duration;
+    /// use tokio_stream::{wrappers::IntervalStream, StreamExt};
     /// let interval_stream = IntervalStream::new(tokio::time::interval(Duration::from_millis(23)));
     /// let timeout_stream = interval_stream.timeout_repeating(tokio::time::interval(Duration::from_millis(9)));
     /// tokio::pin!(timeout_stream);
@@ -1144,10 +1146,10 @@ pub trait StreamExt: Stream {
     /// # Example
     ///
     /// ```rust
+    /// use futures::FutureExt;
     /// use std::time::Duration;
     /// use tokio::time;
     /// use tokio_stream::{self as stream, StreamExt};
-    /// use futures::FutureExt;
     ///
     /// #[tokio::main]
     /// # async fn _unused() {}
@@ -1166,7 +1168,7 @@ pub trait StreamExt: Stream {
     ///     tokio::pin!(chunk_stream);
     ///
     ///     // a full batch was received
-    ///     assert_eq!(chunk_stream.next().await, Some(vec![1,2,3]));
+    ///     assert_eq!(chunk_stream.next().await, Some(vec![1, 2, 3]));
     ///     // deadline was reached before max_size was reached
     ///     assert_eq!(chunk_stream.next().await, Some(vec![4]));
     ///     // last element in the stream
