@@ -485,7 +485,8 @@ macro_rules! event_loop_methods {
         /// Waits in the driver for `min(timeout, next_sleep())`, dispatching
         /// I/O readiness, signals and due timers to the tasks that wait on
         /// them, but running none: the next [`tick`](Self::tick) does. With
-        /// tasks ready, it polls the driver without waiting. A
+        /// tasks ready or a zero timeout, it polls the driver without
+        /// waiting or running the thread park and unpark hooks. A
         /// `timeout` of `None` waits indefinitely for a wakeup or a timer;
         /// with neither pending (no tasks, no I/O driver) only an `Unparker`
         /// can end it.

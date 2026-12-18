@@ -1005,6 +1005,35 @@ fn park_returns_at_once_with_ready_work() {
 }
 
 #[test]
+fn park_hooks_only_run_when_idle() {
+    let (parks, on_park) = counter();
+    let (unparks, on_unpark) = counter();
+    let mut el = Builder::new_current_thread()
+        .on_thread_park(move || {
+            on_park();
+            tokio::spawn(async {});
+        })
+        .on_thread_unpark(on_unpark)
+        .build_event_loop()
+        .unwrap();
+
+    let queued = el.handle().spawn(async {});
+    el.park(None);
+    assert_eq!(el.park_and_tick(None, 1), 1);
+    assert!(queued.is_finished(), "the hook must not jump the queue");
+    el.park(ZERO);
+    assert_eq!(parks.load(SeqCst), 0);
+    assert_eq!(unparks.load(SeqCst), 0);
+
+    // Once idle, the hook can supply work for the next batch.
+    el.park(Some(Duration::from_secs(1)));
+    assert_eq!(el.next_sleep(), ZERO);
+    assert_eq!(el.park_and_tick(None, 1), 1);
+    assert_eq!(parks.load(SeqCst), 1);
+    assert_eq!(unparks.load(SeqCst), 1);
+}
+
+#[test]
 fn park_returns_on_io() {
     let mut el = event_loop();
     let (addr_tx, addr_rx) = std::sync::mpsc::channel();

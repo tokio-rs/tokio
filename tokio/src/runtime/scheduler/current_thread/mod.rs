@@ -444,6 +444,10 @@ impl Context {
     /// work is already pending.
     fn park(&self, mut core: Box<Core>, timeout: Option<Duration>) -> Box<Core> {
         let handle = &self.handle;
+        if timeout == Some(Duration::ZERO) || self.has_pending_work(&core) {
+            return self.park_yield(core, handle);
+        }
+
         if let Some(f) = &handle.shared.config.before_park {
             let (c, ()) = self.enter(core, || f());
             core = c;
@@ -451,7 +455,7 @@ impl Context {
 
         // Check for pending work before setting `parked` to avoid an atomic
         // swap if work was already scheduled (e.g. by `before_park`).
-        if timeout != Some(Duration::ZERO) && !self.has_pending_work(&core) {
+        if !self.has_pending_work(&core) {
             // Mark the scheduler as parked before re-checking for pending work.
             // Using `swap` (an RMW) ensures a total modification order with the
             // `swap` in `Handle::unpark`, so either `unpark` observes
@@ -988,11 +992,7 @@ impl CoreGuard<'_> {
                         None => {
                             core.metrics.end_processing_scheduled_tasks();
 
-                            core = if context.has_pending_work(&core) {
-                                context.park_yield(core, handle)
-                            } else {
-                                context.park(core, None)
-                            };
+                            core = context.park(core, None);
 
                             core.metrics.start_processing_scheduled_tasks();
 
