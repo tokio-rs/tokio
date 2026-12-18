@@ -133,12 +133,7 @@ impl<'a> Turn<'a> {
         }
     }
 
-    fn park(
-        &mut self,
-        context: &Context,
-        core: Box<Core>,
-        timeout: Option<Duration>,
-    ) -> Box<Core> {
+    fn park(&mut self, context: &Context, core: Box<Core>, timeout: Option<Duration>) -> Box<Core> {
         let core = context.park(core, self.bound(timeout));
         // Consume an unpark that landed while parking so it does not also
         // cut the next park short. Keep it in `self.unparked` so a paused
