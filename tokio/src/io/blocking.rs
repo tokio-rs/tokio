@@ -236,8 +236,8 @@ where
         }
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        Poll::Ready(Ok(()))
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        self.poll_flush(cx)
     }
 }
 
@@ -402,4 +402,166 @@ cfg_fs! {
 
 fn gone() -> io::Error {
     io::Error::other(crate::util::error::RUNTIME_SHUTTING_DOWN_ERROR)
+}
+
+#[cfg(all(
+    test,
+    not(loom),
+    not(target_os = "emscripten"),
+    feature = "rt",
+    feature = "io-util"
+))]
+mod tests {
+    use super::Blocking;
+    use crate::io::AsyncWriteExt;
+    use std::io::{self, Write};
+    use std::sync::{mpsc, Arc, Mutex};
+    use tokio_test::assert_pending;
+
+    #[derive(Default)]
+    struct MockState {
+        written: Vec<u8>,
+        flush_count: usize,
+    }
+
+    struct MockWriter {
+        state: Arc<Mutex<MockState>>,
+        write_started: Option<mpsc::Sender<()>>,
+        allow_write: Option<mpsc::Receiver<()>>,
+        write_err: Option<io::ErrorKind>,
+        flush_err: Option<io::ErrorKind>,
+    }
+
+    impl MockWriter {
+        fn new(state: Arc<Mutex<MockState>>) -> Self {
+            Self {
+                state,
+                write_started: None,
+                allow_write: None,
+                write_err: None,
+                flush_err: None,
+            }
+        }
+    }
+
+    impl Write for MockWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(tx) = self.write_started.take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.allow_write.take() {
+                let _ = rx.recv();
+            }
+            if let Some(kind) = self.write_err {
+                return Err(io::Error::new(kind, "mock write error"));
+            }
+            self.state.lock().unwrap().written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.state.lock().unwrap().flush_count += 1;
+            if let Some(kind) = self.flush_err {
+                return Err(io::Error::new(kind, "mock flush error"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn shutdown_waits_for_in_flight_write_and_flushes() {
+        let rt = crate::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let (write_started_tx, write_started_rx) = mpsc::channel();
+        let (allow_write_tx, allow_write_rx) = mpsc::channel();
+
+        let mut mock = MockWriter::new(state.clone());
+        mock.write_started = Some(write_started_tx);
+        mock.allow_write = Some(allow_write_rx);
+
+        // SAFETY: `MockWriter` does not implement `Read`.
+        let mut writer = unsafe { Blocking::new(mock) };
+
+        rt.block_on(async {
+            writer.write_all(b"hello").await.unwrap();
+            write_started_rx.recv().unwrap();
+
+            {
+                let mut shutdown = tokio_test::task::spawn(writer.shutdown());
+                assert_pending!(shutdown.poll());
+            }
+
+            allow_write_tx.send(()).unwrap();
+            writer.shutdown().await.unwrap();
+        });
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.written, b"hello");
+        assert_eq!(state.flush_count, 1);
+    }
+
+    #[test]
+    fn shutdown_propagates_write_error() {
+        let rt = crate::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut mock = MockWriter::new(state);
+        mock.write_err = Some(io::ErrorKind::BrokenPipe);
+
+        // SAFETY: `MockWriter` does not implement `Read`.
+        let mut writer = unsafe { Blocking::new(mock) };
+
+        let err = rt.block_on(async {
+            writer.write_all(b"hello").await.unwrap();
+            writer.shutdown().await.unwrap_err()
+        });
+
+        assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn shutdown_propagates_flush_error() {
+        let rt = crate::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mut mock = MockWriter::new(state);
+        mock.flush_err = Some(io::ErrorKind::WriteZero);
+
+        // SAFETY: `MockWriter` does not implement `Read`.
+        let mut writer = unsafe { Blocking::new(mock) };
+
+        let err = rt.block_on(async {
+            writer.write_all(b"hello").await.unwrap();
+            writer.shutdown().await.unwrap_err()
+        });
+
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn shutdown_without_writes_does_not_flush() {
+        let rt = crate::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let state = Arc::new(Mutex::new(MockState::default()));
+        let mock = MockWriter::new(state.clone());
+
+        // SAFETY: `MockWriter` does not implement `Read`.
+        let mut writer = unsafe { Blocking::new(mock) };
+
+        rt.block_on(async {
+            writer.shutdown().await.unwrap();
+        });
+
+        let state = state.lock().unwrap();
+        assert_eq!(state.flush_count, 0);
+    }
 }
