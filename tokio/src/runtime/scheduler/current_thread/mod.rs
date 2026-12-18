@@ -413,9 +413,10 @@ impl Context {
         c
     }
 
-    /// Blocks the current thread until an event is received by the driver,
-    /// including I/O events, timer events, ...
-    fn park(&self, mut core: Box<Core>, handle: &Handle) -> Box<Core> {
+    /// Waits for a driver event or the timeout, polling without waiting if
+    /// work is already pending.
+    fn park(&self, mut core: Box<Core>, timeout: Option<Duration>) -> Box<Core> {
+        let handle = &self.handle;
         if let Some(f) = &handle.shared.config.before_park {
             let (c, ()) = self.enter(core, || f());
             core = c;
@@ -423,7 +424,7 @@ impl Context {
 
         // Check for pending work before setting `parked` to avoid an atomic
         // swap if work was already scheduled (e.g. by `before_park`).
-        if !self.has_pending_work(&core) {
+        if timeout != Some(Duration::ZERO) && !self.has_pending_work(&core) {
             // Mark the scheduler as parked before re-checking for pending work.
             // Using `swap` (an RMW) ensures a total modification order with the
             // `swap` in `Handle::unpark`, so either `unpark` observes
@@ -438,7 +439,7 @@ impl Context {
                 core.metrics.about_to_park();
                 core.submit_metrics(handle);
 
-                core = self.park_internal(core, handle, None);
+                core = self.park_internal(core, handle, timeout);
 
                 handle.shared.parked.swap(false, AcqRel);
 
@@ -447,19 +448,13 @@ impl Context {
             } else {
                 handle.shared.parked.swap(false, AcqRel);
 
-                core.submit_metrics(handle);
-
-                core = self.park_internal(core, handle, Some(Duration::from_millis(0)));
+                core = self.park_yield(core, handle);
             }
         } else {
-            // `before_park` scheduled work (e.g. an `on_thread_park` hook that woke the
-            // `block_on` future), so we don't block. We must still poll the driver once
-            // without blocking, or timer and I/O events would stall under a runtime driven
-            // by repeated short `block_on` calls. See
+            // Even if `before_park` woke the `block_on` future, poll the driver
+            // so repeated short `block_on` calls cannot starve timers or I/O.
             // <https://github.com/tokio-rs/tokio/issues/8212>.
-            core.submit_metrics(handle);
-
-            core = self.park_internal(core, handle, Some(Duration::from_millis(0)));
+            core = self.park_yield(core, handle);
         }
 
         if let Some(f) = &handle.shared.config.after_unpark {
@@ -478,10 +473,8 @@ impl Context {
     }
 
     fn has_pending_work(&self, core: &Core) -> bool {
-        !core.tasks.is_empty()
-            || !self.defer.is_empty()
-            || self.handle.shared.woken.load(Acquire)
-            || !self.handle.shared.inject.is_empty()
+        self.handle
+            .has_work(!core.tasks.is_empty() || !self.defer.is_empty())
     }
 
     fn park_internal(
@@ -677,6 +670,10 @@ impl Handle {
     // reset woken to false and return original value
     pub(crate) fn reset_woken(&self) -> bool {
         self.shared.woken.swap(false, AcqRel)
+    }
+
+    pub(crate) fn has_work(&self, local_ready: bool) -> bool {
+        local_ready || self.shared.woken.load(Acquire) || !self.shared.inject.is_empty()
     }
 
     pub(crate) fn num_alive_tasks(&self) -> usize {
@@ -958,7 +955,7 @@ impl CoreGuard<'_> {
                             core = if context.has_pending_work(&core) {
                                 context.park_yield(core, handle)
                             } else {
-                                context.park(core, handle)
+                                context.park(core, None)
                             };
 
                             core.metrics.start_processing_scheduled_tasks();
