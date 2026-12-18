@@ -24,9 +24,8 @@
 use crate::loom::sync::Arc;
 use crate::runtime::local_runtime::LocalRuntime;
 use crate::runtime::scheduler::current_thread::{self, CurrentThread};
-use crate::runtime::{context, AutoBox, EnterGuard, Handle, Runtime};
+use crate::runtime::{context, EnterGuard, Handle, Runtime};
 use crate::task::JoinHandle;
-use crate::util::trace::SpawnMeta;
 
 use std::future::Future;
 #[cfg(unix)]
@@ -587,17 +586,7 @@ impl LocalEventLoop {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let meta = SpawnMeta::new_unnamed(std::mem::size_of::<F>());
-        let handle = self.core.handle();
-        // SAFETY: `LocalEventLoop` is `!Send`, so this is the thread that
-        // built the runtime, and `tick` polls only on that thread.
-        unsafe {
-            if AutoBox::<F>::SHOULD_BOX {
-                handle.spawn_local_named(Box::pin(future), meta)
-            } else {
-                handle.spawn_local_named(future, meta)
-            }
-        }
+        self.core.runtime.spawn_local(future)
     }
 
     event_loop_methods!();
