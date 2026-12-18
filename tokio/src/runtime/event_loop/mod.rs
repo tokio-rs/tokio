@@ -296,7 +296,6 @@ impl<R: Scheduler> Core<R> {
     fn next_sleep(&self) -> Option<Duration> {
         let handle = self.handle().inner.as_current_thread();
         let driver = &handle.driver;
-        handle.end_host_busy();
         if handle.has_work(self.local_ready) || driver.has_io_backlog() {
             return Some(Duration::ZERO);
         }
@@ -439,12 +438,10 @@ macro_rules! event_loop_methods {
         /// elsewhere, wakes the host so that it does.
         ///
         /// A wakeup that arrives while the loop is being ticked is reported
-        /// here only, not by the descriptor or [`on_work_available`]. So is
-        /// one made on the thread of a [`LocalEventLoop`] after a tick or
-        /// park and before this is next called, by the host's own work:
-        /// that thread cannot be asleep. The host must call this after its
-        /// own work and tick until it is no longer `Some(ZERO)` before
-        /// waiting.
+        /// here only, not by the descriptor or [`on_work_available`]. The host
+        /// must tick until this is no longer `Some(ZERO)` before waiting. To
+        /// deliver host-side wakeups without notifying the host, use
+        /// [`tick_with`](Self::tick_with).
         ///
         /// [`on_work_available`]: crate::runtime::Builder::on_work_available
         pub fn next_sleep(&self) -> Option<Duration> {

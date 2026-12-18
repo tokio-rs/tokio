@@ -376,42 +376,19 @@ fn wake_from_another_thread_is_readable() {
 #[cfg(unix)]
 #[cfg_attr(mio_unsupported_force_poll_poll, ignore)]
 #[test]
-fn wake_on_a_local_loops_thread_after_a_tick_is_reported_by_next_sleep() {
-    let mut el = local_event_loop();
-    let (tx, rx) = oneshot::channel::<u32>();
-    let jh = el.handle().spawn(async move { rx.await.unwrap() });
-    assert_eq!(el.tick(64), 1);
-    // The host's own work, before it next sleeps, completes the task's wait.
-    tx.send(7).unwrap();
-    assert!(
-        !el.readable_now(),
-        "the host is running, so it is not notified"
-    );
-    assert_eq!(el.next_sleep(), ZERO);
-    el.pump_fd(|| jh.is_finished());
+fn wake_on_hosts_thread_after_a_tick_is_readable() {
+    fn check(mut el: impl Loop) {
+        let (tx, rx) = oneshot::channel::<u32>();
+        let jh = el.handle().spawn(async move { rx.await.unwrap() });
+        assert_eq!(el.tick(64), 1);
+        tx.send(7).unwrap();
+        assert!(el.readable_now());
+        assert_eq!(el.next_sleep(), ZERO);
+        el.pump_fd(|| jh.is_finished());
+    }
 
-    // After `next_sleep` the host may be asleep, so the same wake notifies it.
-    let (tx, rx) = oneshot::channel::<u32>();
-    let jh = el.handle().spawn(async move { rx.await.unwrap() });
-    el.drain();
-    tx.send(8).unwrap();
-    assert!(el.readable_now());
-    el.pump_fd(|| jh.is_finished());
-}
-
-#[cfg(unix)]
-#[cfg_attr(mio_unsupported_force_poll_poll, ignore)]
-#[test]
-fn wake_on_a_sendable_loops_thread_after_a_tick_is_readable() {
-    let mut el = event_loop();
-    let (tx, rx) = oneshot::channel::<u32>();
-    let jh = el.handle().spawn(async move { rx.await.unwrap() });
-    assert_eq!(el.tick(64), 1);
-    // The loop may move to another thread before its `next_sleep`, so a wake
-    // on this one notifies as any other does.
-    tx.send(7).unwrap();
-    assert!(el.readable_now());
-    el.pump_fd(|| jh.is_finished());
+    check(event_loop());
+    check(local_event_loop());
 }
 
 /// A task that completes once its socket is readable, and the peer to write.

@@ -1,6 +1,4 @@
 use crate::loom::sync::atomic::AtomicBool;
-#[cfg(tokio_unstable)]
-use crate::loom::sync::atomic::AtomicU64;
 use crate::loom::sync::Arc;
 use crate::runtime::driver::{self, Driver};
 use crate::runtime::scheduler::{self, Defer, Inject};
@@ -40,11 +38,6 @@ pub(crate) struct CurrentThread {
     /// Notifier for waking up other threads to steal the
     /// driver.
     notify: Notify,
-
-    /// The thread last recorded in the worker metrics by a host event loop's
-    /// turn, or 0, so that a turn only records it when it changes.
-    #[cfg(tokio_unstable)]
-    host_thread: AtomicU64,
 }
 
 /// Handle to the current thread scheduler
@@ -113,13 +106,6 @@ struct Shared {
     /// Indicates whether the thread is currently parked in the driver so
     /// remote wakeups are coalesced.
     parked: AtomicBool,
-
-    /// The thread of a `LocalEventLoop` between a turn and its next
-    /// `next_sleep` or park, or 0. A wakeup on that thread does not unpark:
-    /// the host is running, and re-checks for work before it sleeps. Only
-    /// that thread writes it.
-    #[cfg(tokio_unstable)]
-    host_busy_on: AtomicU64,
 
     /// Scheduler configuration options
     config: Config,
@@ -196,8 +182,6 @@ impl CurrentThread {
                 owned: OwnedTasks::new(1),
                 woken: AtomicBool::new(false),
                 parked: AtomicBool::new(false),
-                #[cfg(tokio_unstable)]
-                host_busy_on: AtomicU64::new(0),
                 config,
                 scheduler_metrics: SchedulerMetrics::new(),
                 worker_metrics,
@@ -222,8 +206,6 @@ impl CurrentThread {
         let scheduler = CurrentThread {
             core,
             notify: Notify::new(),
-            #[cfg(tokio_unstable)]
-            host_thread: AtomicU64::new(0),
         };
 
         (scheduler, handle)
@@ -721,10 +703,6 @@ impl Handle {
     }
 
     pub(crate) fn unpark(&self) {
-        #[cfg(tokio_unstable)]
-        if self.is_host_busy_here() {
-            return;
-        }
         if self.shared.parked.swap(false, AcqRel) {
             self.driver.unpark();
 

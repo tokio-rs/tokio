@@ -136,8 +136,8 @@ fn spawn_from_previous_host_thread_is_never_lost() {
     });
 }
 
-/// A `LocalEventLoop` does not notify for a spawn on its own thread after a
-/// tick, which `next_sleep` reports, and still does for one from elsewhere.
+/// Spawns on a `LocalEventLoop`'s own thread and from another thread around a
+/// tick are never lost.
 #[test]
 fn local_spawns_around_tick_are_never_lost() {
     loom::model(|| {
