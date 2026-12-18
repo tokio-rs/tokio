@@ -1243,15 +1243,15 @@ impl Builder {
         /// ```
         ///
         /// [`new_multi_thread()`]: Builder::new_multi_thread
-        /// [`EventLoop`]: crate::runtime::EventLoop
-        /// [`event_fd`]: crate::runtime::EventLoop::event_fd
+        /// [`EventLoop`]: crate::runtime::event_loop::EventLoop
+        /// [`event_fd`]: crate::runtime::event_loop::EventLoop::event_fd
         /// [`on_work_available`]: Builder::on_work_available
-        /// [`next_sleep`]: crate::runtime::EventLoop::next_sleep
-        /// [`tick`]: crate::runtime::EventLoop::tick
-        pub fn build_event_loop(&mut self) -> io::Result<crate::runtime::EventLoop> {
+        /// [`next_sleep`]: crate::runtime::event_loop::EventLoop::next_sleep
+        /// [`tick`]: crate::runtime::event_loop::EventLoop::tick
+        pub fn build_event_loop(&mut self) -> io::Result<crate::runtime::event_loop::EventLoop> {
             self.assert_current_thread_event_loop();
             let runtime = self.build_current_thread_runtime()?;
-            Ok(crate::runtime::EventLoop::new(runtime))
+            Ok(crate::runtime::event_loop::EventLoop::new(runtime))
         }
 
         /// Creates the configured runtime as a [`LocalEventLoop`]: a
@@ -1269,14 +1269,14 @@ impl Builder {
         /// by the runtime cannot be initialized.
         ///
         /// [`new_multi_thread()`]: Builder::new_multi_thread
-        /// [`LocalEventLoop`]: crate::runtime::LocalEventLoop
+        /// [`LocalEventLoop`]: crate::runtime::event_loop::LocalEventLoop
         pub fn build_local_event_loop(
             &mut self,
             _options: LocalOptions,
-        ) -> io::Result<crate::runtime::LocalEventLoop> {
+        ) -> io::Result<crate::runtime::event_loop::LocalEventLoop> {
             self.assert_current_thread_event_loop();
             let runtime = self.build_current_thread_local_runtime()?;
-            Ok(crate::runtime::LocalEventLoop::new(runtime))
+            Ok(crate::runtime::event_loop::LocalEventLoop::new(runtime))
         }
 
         /// Sets a callback for when an event loop built from this builder has
@@ -1308,10 +1308,10 @@ impl Builder {
         /// [`build`](Self::build) and [`build_local`](Self::build_local)
         /// panic if this is set: only an event loop has a host to notify.
         ///
-        /// [`Unparker::unpark`]: crate::runtime::Unparker::unpark
-        /// [`event_fd`]: crate::runtime::EventLoop::event_fd
-        /// [`park`]: crate::runtime::EventLoop::park
-        /// [`next_sleep`]: crate::runtime::EventLoop::next_sleep
+        /// [`Unparker::unpark`]: crate::runtime::event_loop::Unparker::unpark
+        /// [`event_fd`]: crate::runtime::event_loop::EventLoop::event_fd
+        /// [`park`]: crate::runtime::event_loop::EventLoop::park
+        /// [`next_sleep`]: crate::runtime::event_loop::EventLoop::next_sleep
         pub fn on_work_available<F>(&mut self, f: F) -> &mut Self
         where
             F: Fn() + Send + Sync + 'static,

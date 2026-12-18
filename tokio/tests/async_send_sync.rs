@@ -1026,7 +1026,7 @@ mod unstable {
 mod event_loop {
     use super::*;
 
-    assert_value!(tokio::runtime::EventLoop: Send & Sync & Unpin);
-    assert_value!(tokio::runtime::LocalEventLoop: !Send & !Sync & Unpin);
-    assert_value!(tokio::runtime::Unparker: Send & Sync & Unpin);
+    assert_value!(tokio::runtime::event_loop::EventLoop: Send & Sync & Unpin);
+    assert_value!(tokio::runtime::event_loop::LocalEventLoop: !Send & !Sync & Unpin);
+    assert_value!(tokio::runtime::event_loop::Unparker: Send & Sync & Unpin);
 }

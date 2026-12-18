@@ -18,7 +18,8 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::runtime::{Builder, EventLoop, LocalEventLoop, LocalOptions};
+use tokio::runtime::event_loop::{EventLoop, LocalEventLoop};
+use tokio::runtime::{Builder, LocalOptions};
 use tokio::sync::oneshot;
 
 mod support {
