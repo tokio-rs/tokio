@@ -9,8 +9,10 @@
 
 use std::cell::Cell;
 use std::future::Future;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 #[cfg(unix)]
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::fd::RawFd;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
@@ -32,7 +34,7 @@ trait Loop {
     fn next_sleep(&self) -> Option<Duration>;
     fn park_and_tick(&mut self, timeout: Option<Duration>, max_tasks: usize) -> usize;
     #[cfg(unix)]
-    fn event_fd(&self) -> Option<BorrowedFd<'_>>;
+    fn event_fd(&self) -> Option<RawFd>;
 }
 
 macro_rules! impl_loop {
@@ -51,7 +53,7 @@ macro_rules! impl_loop {
                 <$t>::park_and_tick(self, timeout, max_tasks)
             }
             #[cfg(unix)]
-            fn event_fd(&self) -> Option<BorrowedFd<'_>> {
+            fn event_fd(&self) -> Option<RawFd> {
                 <$t>::event_fd(self)
             }
         }
@@ -85,11 +87,11 @@ trait Host {
 /// Waits on several loops' descriptors at once, as one host does. Returns
 /// which are readable.
 #[cfg(unix)]
-fn wait_any(fds: &[BorrowedFd<'_>], timeout: Duration) -> Vec<bool> {
+fn wait_any(fds: &[RawFd], timeout: Duration) -> Vec<bool> {
     let mut pfds: Vec<libc::pollfd> = fds
         .iter()
-        .map(|fd| libc::pollfd {
-            fd: fd.as_raw_fd(),
+        .map(|&fd| libc::pollfd {
+            fd,
             events: libc::POLLIN,
             revents: 0,
         })
@@ -550,14 +552,8 @@ impl EdgeHost {
         };
         let fd = el.event_fd().expect("event_fd");
         // SAFETY: both descriptors are open, and `event` is valid.
-        let ret = unsafe {
-            libc::epoll_ctl(
-                epoll.as_raw_fd(),
-                libc::EPOLL_CTL_ADD,
-                fd.as_raw_fd(),
-                &mut event,
-            )
-        };
+        let ret =
+            unsafe { libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut event) };
         assert_eq!(ret, 0, "{}", std::io::Error::last_os_error());
         EdgeHost { epoll }
     }
@@ -1488,11 +1484,8 @@ fn tick_with_delivers_work_without_notifying_host() {
     fn probe(el: &impl Loop) -> impl Fn() -> bool {
         #[cfg(unix)]
         {
-            let fd = el.event_fd().map(|fd| fd.try_clone_to_owned().unwrap());
-            move || {
-                fd.as_ref()
-                    .is_some_and(|fd| wait_any(&[fd.as_fd()], Duration::ZERO)[0])
-            }
+            let fd = el.event_fd();
+            move || fd.is_some_and(|fd| wait_any(&[fd], Duration::ZERO)[0])
         }
         #[cfg(not(unix))]
         {

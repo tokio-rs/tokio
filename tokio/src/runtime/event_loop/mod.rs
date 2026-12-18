@@ -30,7 +30,7 @@ use crate::util::trace::SpawnMeta;
 
 use std::future::Future;
 #[cfg(unix)]
-use std::os::fd::BorrowedFd;
+use std::os::fd::RawFd;
 use std::time::Duration;
 
 // Under JSPI a zero-duration park yields to the host by suspending, but a
@@ -96,7 +96,6 @@ fn assert_can_park() {}
 /// ```no_run
 /// # #[cfg(unix)]
 /// # fn main() -> std::io::Result<()> {
-/// use std::os::fd::AsRawFd;
 /// use std::time::Duration;
 /// use tokio::runtime::Builder;
 ///
@@ -110,7 +109,7 @@ fn assert_can_park() {}
 ///
 /// while !done.is_finished() {
 ///     let fd = el.event_fd().expect("the I/O driver is enabled");
-///     let mut pfd = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+///     let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
 ///     // Rounded up: a timeout truncated to zero would spin until the timer.
 ///     let timeout = el.next_sleep().map_or(-1, |t| {
 ///         t.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
@@ -319,7 +318,7 @@ impl<R: Scheduler> Core<R> {
     }
 
     #[cfg(unix)]
-    fn event_fd(&self) -> Option<BorrowedFd<'_>> {
+    fn event_fd(&self) -> Option<RawFd> {
         self.handle().inner.driver().event_fd()
     }
 }
@@ -452,22 +451,28 @@ macro_rules! event_loop_methods {
             self.core.next_sleep()
         }
 
-        /// The I/O driver's descriptor, readable when the loop has work other
-        /// than a timer, for the host to add to its own wait set. The host
-        /// only waits on it.
+        /// A file descriptor that becomes readable when the loop has work
+        /// other than a timer, for the host to add to its own wait set.
         ///
-        /// This is the reactor's own `epoll` or `kqueue` descriptor, readable
-        /// while it has pending events: I/O readiness and signals directly,
-        /// and the first spawn, wake from another thread, nearer timer or
-        /// [`Unparker::unpark`] of an idle period through the driver's
-        /// waker. It stays readable while events are pending. A tick may
-        /// leave some, which [`next_sleep`](Self::next_sleep) reports as
-        /// `Some(ZERO)`, so a host that ticks until it no longer does may
-        /// watch the descriptor edge-triggered as well as level-triggered.
+        /// The descriptor is backed by the I/O driver (for example, an `epoll`,
+        /// `kqueue`, or `io_uring` descriptor, though the exact kind is not
+        /// guaranteed). It is readable whenever the runtime has pending events
+        /// of any kind except for timers.
         ///
-        /// It is `None` without the I/O driver, and on a target whose reactor
-        /// has no descriptor to expose. A host that needs a descriptor there
-        /// signals one of its own from [`on_work_available`].
+        /// The descriptor is guaranteed to stay valid and not change until the
+        /// runtime is shut down. The caller may only use this descriptor to
+        /// poll or wait on it for readability. It is illegal to close the
+        /// descriptor, consume events from it directly (for example via
+        /// `epoll_wait`), or modify its registrations (for example via
+        /// `epoll_ctl` or `kevent`). Doing so can violate the runtime's
+        /// internal invariants and cause undefined behavior, since the I/O
+        /// driver may treat reactor event tokens as internal pointers; for this
+        /// reason, this method returns a [`RawFd`] rather than a
+        /// [`BorrowedFd`](std::os::fd::BorrowedFd).
+        ///
+        /// It is `None` without the I/O driver, and on a targets whose reactor
+        /// has no descriptor to expose. For such cases, [`on_work_available`]
+        /// can be used instead.
         ///
         /// Timers never make it readable, so sleep on it with
         /// [`next_sleep`](Self::next_sleep) as the timeout.
@@ -475,7 +480,7 @@ macro_rules! event_loop_methods {
         /// [`on_work_available`]: crate::runtime::Builder::on_work_available
         #[cfg(unix)]
         #[cfg_attr(docsrs, doc(cfg(unix)))]
-        pub fn event_fd(&self) -> Option<BorrowedFd<'_>> {
+        pub fn event_fd(&self) -> Option<RawFd> {
             self.core.event_fd()
         }
 

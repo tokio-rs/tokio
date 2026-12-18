@@ -308,7 +308,7 @@ impl Handle {
         /// The reactor's own descriptor (`epoll`, `kqueue`), readable while
         /// it has pending events.
         #[cfg(unix)]
-        pub(crate) fn registry_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+        pub(crate) fn registry_fd(&self) -> Option<std::os::fd::RawFd> {
             #[cfg(all(
                 not(mio_unsupported_force_poll_poll),
                 any(
@@ -331,8 +331,8 @@ impl Handle {
                 ),
             ))]
             {
-                use std::os::fd::AsFd;
-                Some(self.registry.as_fd())
+                use std::os::fd::AsRawFd;
+                Some(self.registry.as_raw_fd())
             }
 
             #[cfg(not(all(

@@ -230,7 +230,7 @@ cfg_io_driver! {
             /// The reactor's descriptor, if the I/O driver is enabled and
             /// has one.
             #[cfg(unix)]
-            pub(crate) fn event_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+            pub(crate) fn event_fd(&self) -> Option<std::os::fd::RawFd> {
                 self.io.as_ref()?.registry_fd()
             }
         }
@@ -275,7 +275,7 @@ cfg_not_io_driver! {
             }
 
             #[cfg(unix)]
-            pub(crate) fn event_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
+            pub(crate) fn event_fd(&self) -> Option<std::os::fd::RawFd> {
                 None
             }
         }
