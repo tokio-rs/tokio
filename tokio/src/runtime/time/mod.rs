@@ -256,7 +256,7 @@ impl Driver {
 }
 
 impl Handle {
-    /// Record the deadline the driver will wait for, so a nearer
+    /// Record the deadline the driver or host will wait for, so a nearer
     /// timer registered on another thread wakes it even after a cancellation.
     pub(crate) fn next_timeout(&self, clock: &Clock) -> Option<Duration> {
         let mut lock = self.inner.lock();
@@ -269,6 +269,24 @@ impl Handle {
         // Mio rounds positive epoll/IOCP timeouts up to milliseconds and
         // preserves nanoseconds for kqueue.
         Some(self.time_source().duration_until_tick(next?, clock.now()))
+    }
+
+    cfg_event_loop! {
+        /// Takes the wait for the next timer on a paused clock as a park
+        /// does, by advancing the clock to it, and fires what is then due.
+        #[cfg(feature = "test-util")]
+        pub(crate) fn auto_advance(&self, clock: &Clock) {
+            if clock.state() != ClockState::Paused {
+                return;
+            }
+            let Some(duration) = self.next_timeout(clock) else {
+                return;
+            };
+            // An error is a clock resumed since, which has a wait again.
+            if clock.advance(duration).is_ok() {
+                self.process(clock);
+            }
+        }
     }
 
     pub(self) fn process(&self, clock: &Clock) {
