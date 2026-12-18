@@ -115,11 +115,12 @@
 //! thread with an [`Unparker`].
 //!
 //! ```
+//! # #[cfg(not(target_family = "wasm"))]
+//! # fn main() -> std::io::Result<()> {
 //! use std::sync::atomic::{AtomicBool, Ordering};
 //! use std::sync::Arc;
 //! use tokio::runtime::Builder;
 //!
-//! # fn main() -> std::io::Result<()> {
 //! let mut el = Builder::new_current_thread()
 //!     .enable_all()
 //!     .build_event_loop()?;
@@ -137,6 +138,8 @@
 //! }
 //! handle.join().unwrap();
 //! # Ok(()) }
+//! # #[cfg(target_family = "wasm")]
+//! # fn main() {}
 //! ```
 //!
 //! ## `!Send` tasks and delivering host events with `tick_with`

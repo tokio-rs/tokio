@@ -1279,8 +1279,7 @@ impl Builder {
             Ok(crate::runtime::event_loop::LocalEventLoop::new(runtime))
         }
 
-        /// Sets a callback for when another thread causes an event loop to
-        /// become runnable.
+        /// Sets a callback for when an event loop becomes runnable.
         ///
         /// The callback is only guaranteed to be called when the user of the
         /// event loop needs to call [`tick`] again.
