@@ -1209,11 +1209,11 @@ impl Builder {
     }
 
     cfg_event_loop! {
-        /// Creates the configured runtime as an [`EventLoop`]: a runtime
-        /// driven by a host event loop instead of by parking a thread. The
-        /// host waits on the event loop's [`event_fd`] or for
-        /// [`on_work_available`], with [`next_sleep`] as the timeout, and
-        /// calls [`tick`] when either fires.
+        /// Creates the configured runtime as an [`EventLoop`].
+        ///
+        /// An [`EventLoop`] allows precise control over how the Tokio runtime
+        /// is driven, and makes it possible to drive it on the same thread as
+        /// another event loop. See [the module docs] for details.
         ///
         /// # Panics
         ///
@@ -1244,19 +1244,18 @@ impl Builder {
         ///
         /// [`new_multi_thread()`]: Builder::new_multi_thread
         /// [`EventLoop`]: crate::runtime::event_loop::EventLoop
-        /// [`event_fd`]: crate::runtime::event_loop::EventLoop::event_fd
-        /// [`on_work_available`]: Builder::on_work_available
-        /// [`next_sleep`]: crate::runtime::event_loop::EventLoop::next_sleep
-        /// [`tick`]: crate::runtime::event_loop::EventLoop::tick
+        /// [the module docs]: crate::runtime::event_loop
         pub fn build_event_loop(&mut self) -> io::Result<crate::runtime::event_loop::EventLoop> {
             self.assert_current_thread_event_loop();
             let runtime = self.build_current_thread_runtime()?;
             Ok(crate::runtime::event_loop::EventLoop::new(runtime))
         }
 
-        /// Creates the configured runtime as a [`LocalEventLoop`]: a
-        /// [`LocalRuntime`] driven by a host event loop instead of by parking
-        /// a thread. See [`build_event_loop`](Self::build_event_loop).
+        /// Creates the configured runtime as a [`LocalEventLoop`].
+        ///
+        /// A [`LocalEventLoop`] allows precise control over how the Tokio
+        /// runtime is driven, and makes it possible to drive it on the same
+        /// thread as another event loop. See [the module docs] for details.
         ///
         /// # Panics
         ///
@@ -1270,6 +1269,7 @@ impl Builder {
         ///
         /// [`new_multi_thread()`]: Builder::new_multi_thread
         /// [`LocalEventLoop`]: crate::runtime::event_loop::LocalEventLoop
+        /// [the module docs]: crate::runtime::event_loop
         pub fn build_local_event_loop(
             &mut self,
             _options: LocalOptions,
@@ -1279,39 +1279,45 @@ impl Builder {
             Ok(crate::runtime::event_loop::LocalEventLoop::new(runtime))
         }
 
-        /// Sets a callback for when an event loop built from this builder has
-        /// work for the host to tick.
+        /// Sets a callback for when another thread causes an event loop to
+        /// become runnable.
         ///
-        /// It is invoked for a wakeup that arrives while the loop is not
-        /// being ticked: a spawn, a wake from another thread, a nearer timer
-        /// registered elsewhere, an [`Unparker::unpark`]. It is not invoked
-        /// for I/O readiness on a runtime with the I/O driver enabled; there
-        /// the host waits on [`event_fd`] (or in [`park`]) for I/O. It is
-        /// invoked once per idle period, for the first such wakeup after a
-        /// tick or park returns; a wakeup during a tick is reported by
-        /// [`next_sleep`] instead, so a host that ticks until that is not
-        /// `Some(ZERO)` sees each transition from idle to having work once.
+        /// The callback is only guaranteed to be called when the user of the
+        /// event loop needs to call [`tick`] again.
         ///
-        /// It runs on the thread that makes the wakeup, inside its spawn,
-        /// wake or unpark, from within the runtime's scheduling and timer
-        /// internals. It must not call into the runtime, tick the loop
-        /// itself, or take a lock that thread may hold: it should post a tick
-        /// to the host.
+        /// * For example, if the event loop is idle and [`wake()`] is called on a
+        ///   waker associated with a task on that event loop, or a new task is
+        ///   spawned, then it's guaranteed that this callback will be called.
+        ///   (But only once per tick.)
+        ///
+        /// * On the other hand, if such a wakeup occurs while the event loop is
+        ///   inside a call to [`tick`], then the runtime may consume the wakeup
+        ///   directly without invoking this callback.
+        ///
+        /// * Additionally, events from I/O resources or timers firing are not
+        ///   handled with this callback. You must use [`next_sleep`] and
+        ///   [`event_fd`] to be informed of such events.
+        ///
+        /// Spurious calls to the callback can occur.
+        ///
+        /// The callback runs on the thread that makes the wakeup, inside its
+        /// spawn, wake or unpark call. It must not call into the runtime, tick
+        /// the loop itself, or take a lock that thread may hold: it should post
+        /// a tick to the host.
         ///
         /// This is for a host whose wait is not descriptor-based, such as a
         /// parent executor that sleeps on a futex, and for an event loop
-        /// without the I/O driver, which has no descriptor. A host that wants
-        /// one there signals a descriptor of its own from this callback.
+        /// without the I/O driver, which has no descriptor.
         ///
         /// # Panics
         ///
         /// [`build`](Self::build) and [`build_local`](Self::build_local)
         /// panic if this is set: only an event loop has a host to notify.
         ///
-        /// [`Unparker::unpark`]: crate::runtime::event_loop::Unparker::unpark
         /// [`event_fd`]: crate::runtime::event_loop::EventLoop::event_fd
-        /// [`park`]: crate::runtime::event_loop::EventLoop::park
         /// [`next_sleep`]: crate::runtime::event_loop::EventLoop::next_sleep
+        /// [`tick`]: crate::runtime::event_loop::EventLoop::tick
+        /// [`wake()`]: std::task::Waker::wake
         pub fn on_work_available<F>(&mut self, f: F) -> &mut Self
         where
             F: Fn() + Send + Sync + 'static,

@@ -221,15 +221,9 @@
 //! - A [`LocalSet`](crate::task::LocalSet) only executes local tasks spawned on
 //!   it when the `LocalSet` is `.awaited` or otherwise driven using one of its
 //!   methods for this purpose.
-//!
-//! - Under `tokio_unstable`, an `event_loop::EventLoop` or
-//!   `event_loop::LocalEventLoop`, built with `Builder::build_event_loop` or
-//!   `Builder::build_local_event_loop`, is a `current_thread` runtime driven by
-//!   a host event loop: instead of blocking a thread, it exposes a descriptor
-//!   and a callback that fire when it has work, and the time until its soonest
-//!   timer, and the host calls `tick` when either fires. This is for embedding
-//!   in an existing loop (libuv, a GUI toolkit, another reactor) where the
-//!   runtime must never block.
+//! - Under `tokio_unstable`, the [`event_loop`] module may be used to manually
+//!   drive the runtime, for example from within an existing loop such as libuv,
+//!   a GUI toolkit, or another reactor.
 //!
 //! Please be aware that [`Handle::block_on`] does not drive the runtime.
 //! There must be at least one call to [`Runtime::block_on`] when using the current

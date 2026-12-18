@@ -1,25 +1,182 @@
-//! A `current_thread` runtime whose wait belongs to a host event loop.
+//! A manually driven `current_thread` runtime.
 //!
-//! The scheduler drives to a fixed point, then waits. A native runtime waits
-//! by parking its thread in the driver; an event loop leaves the wait to the
-//! host. It exposes what the host needs to wait on its behalf, a descriptor
-//! that becomes readable when the loop has work, a callback for its wakeups
-//! other than I/O, and the time until the soonest timer, and the host calls [`EventLoop::tick`]
-//! when either fires, for one zero-timeout turn of the driver and one batch
-//! of tasks. A host that would rather block can do so in
-//! [`EventLoop::park_and_tick`], whose turn of the driver waits, or in
-//! [`EventLoop::park`], which waits in the driver without running tasks.
+//! Unlike a standard [`Runtime`], an [`EventLoop`] (or [`LocalEventLoop`]) does
+//! not park a thread on its own. Instead, you drive it explicitly by calling
+//! [`EventLoop::tick`], which makes it possible to embed Tokio inside an
+//! existing event loop such as libuv, a GUI toolkit, or a custom reactor.
 //!
-//! Everything that would unpark a native runtime's thread notifies the host:
-//! I/O readiness and signals through the reactor's descriptor, and spawns,
-//! wakes from other threads, nearer timers and [`Unparker::unpark`] through
-//! the driver's waker, which is registered in the same set, and through the
-//! [`on_work_available`] callback. The host's idle time is the runtime's
-//! park, so as on a native runtime only the first wakeup of an idle period
-//! unparks; one that arrives during a tick is reported by
-//! [`EventLoop::next_sleep`]. Nothing is polled and no thread is owned.
+//! Use [`Builder::build_event_loop`] for a `Send + Sync` event loop, or
+//! [`Builder::build_local_event_loop`] for a `!Send` [`LocalEventLoop`] that
+//! supports [`spawn_local`](LocalEventLoop::spawn_local).
 //!
+//! # Driving the event loop
+//!
+//! There are three ways to wait until the event loop has work:
+//!
+//! 1. **Wait on a file descriptor (Unix):** Add [`EventLoop::event_fd`] to your
+//!    host's `poll`, `epoll`, or `kqueue` set and use [`EventLoop::next_sleep`]
+//!    as the timeout. This wakes on all events except timers.
+//! 2. **Wait on a callback (without I/O):** Register [`on_work_available`] to
+//!    wake your host loop, and sleep for [`EventLoop::next_sleep`]. This works
+//!    on all platforms, but does not report I/O readiness.
+//! 3. **Block in Tokio:** Call [`EventLoop::park_and_tick`] to let Tokio wait
+//!    for I/O, timers, and wakeups. This works on all platforms.
+//!
+//! When driving with `tick`, keep calling it until [`EventLoop::next_sleep`] is
+//! no longer `Some(Duration::ZERO)`. Wakeups that arrive *while* `tick` is
+//! running are reported through `next_sleep` rather than `event_fd` or
+//! `on_work_available`.
+//!
+//! [`Builder::build_event_loop`]: crate::runtime::Builder::build_event_loop
+//! [`Builder::build_local_event_loop`]: crate::runtime::Builder::build_local_event_loop
 //! [`on_work_available`]: crate::runtime::Builder::on_work_available
+//!
+//! # Examples
+//!
+//! ## Waiting on `event_fd` (Unix)
+//!
+//! A host that integrates with `poll(2)`, `epoll`, or `kqueue` adds
+//! [`EventLoop::event_fd`] to its wait set and uses [`EventLoop::next_sleep`]
+//! as its timeout. Positive timeouts should be rounded up to the poller's
+//! resolution so a sub-millisecond wait does not spin.
+//!
+//! ```no_run
+//! # #[cfg(unix)]
+//! # fn main() -> std::io::Result<()> {
+//! use std::time::Duration;
+//! use tokio::runtime::Builder;
+//!
+//! let mut el = Builder::new_current_thread()
+//!     .enable_all()
+//!     .build_event_loop()?;
+//!
+//! let done = el.handle().spawn(async {
+//!     tokio::time::sleep(Duration::from_millis(10)).await;
+//! });
+//!
+//! let fd = el.event_fd().expect("the I/O driver is enabled");
+//! while !done.is_finished() {
+//!     let timeout = el.next_sleep().map_or(-1, |t| {
+//!         t.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+//!     });
+//!     if timeout != 0 {
+//!         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+//!         unsafe { libc::poll(&mut pfd, 1, timeout) };
+//!     }
+//!     loop {
+//!         el.tick(64);
+//!         if el.next_sleep() != Some(Duration::ZERO) {
+//!             break;
+//!         }
+//!     }
+//! }
+//! # Ok(()) }
+//! # #[cfg(not(unix))]
+//! # fn main() {}
+//! ```
+//!
+//! ## Waiting on a callback without the I/O driver
+//!
+//! A host without a descriptor-based wait can post to its own queue from
+//! [`on_work_available`] and sleep on it for [`EventLoop::next_sleep`].
+//!
+//! ```
+//! use std::sync::mpsc;
+//! use std::time::Duration;
+//! use tokio::runtime::Builder;
+//!
+//! # fn main() -> std::io::Result<()> {
+//! let (tx, host_queue) = mpsc::channel();
+//! let mut el = Builder::new_current_thread()
+//!     .enable_time()
+//!     .on_work_available(move || { let _ = tx.send(()); })
+//!     .build_event_loop()?;
+//!
+//! let done = el.handle().spawn(async {
+//!     tokio::time::sleep(Duration::from_millis(10)).await;
+//! });
+//!
+//! while !done.is_finished() {
+//!     match el.next_sleep() {
+//!         Some(Duration::ZERO) => {}
+//!         Some(timeout) => { let _ = host_queue.recv_timeout(timeout); }
+//!         None => { let _ = host_queue.recv(); }
+//!     }
+//!     while host_queue.try_recv().is_ok() {}
+//!     el.tick(64);
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! ## Blocking in `park_and_tick`
+//!
+//! When Tokio owns the thread's wait, [`EventLoop::park_and_tick`] blocks until
+//! I/O, a timer, or a wakeup arrives, and can be interrupted from another
+//! thread with an [`Unparker`].
+//!
+//! ```
+//! use std::sync::atomic::{AtomicBool, Ordering};
+//! use std::sync::Arc;
+//! use tokio::runtime::Builder;
+//!
+//! # fn main() -> std::io::Result<()> {
+//! let mut el = Builder::new_current_thread()
+//!     .enable_all()
+//!     .build_event_loop()?;
+//!
+//! let stop = Arc::new(AtomicBool::new(false));
+//! let stop_bg = stop.clone();
+//! let unparker = el.unparker();
+//! let handle = std::thread::spawn(move || {
+//!     stop_bg.store(true, Ordering::Release);
+//!     unparker.unpark();
+//! });
+//!
+//! while !stop.load(Ordering::Acquire) {
+//!     el.park_and_tick(None, 64);
+//! }
+//! handle.join().unwrap();
+//! # Ok(()) }
+//! ```
+//!
+//! ## `!Send` tasks and delivering host events with `tick_with`
+//!
+//! Use [`Builder::build_local_event_loop`] to spawn `!Send` futures with
+//! [`LocalEventLoop::spawn_local`]. When the host itself needs to wake or
+//! spawn tasks right before ticking, [`LocalEventLoop::tick_with`] runs that
+//! closure inside the turn so wakeups queue directly without triggering
+//! `event_fd` or [`on_work_available`].
+//!
+//! ```
+//! use std::cell::Cell;
+//! use std::rc::Rc;
+//! use tokio::runtime::{Builder, LocalOptions};
+//! use tokio::sync::oneshot;
+//!
+//! # fn main() -> std::io::Result<()> {
+//! let mut el = Builder::new_current_thread()
+//!     .enable_all()
+//!     .build_local_event_loop(LocalOptions::default())?;
+//!
+//! let count = Rc::new(Cell::new(0));
+//! let count_task = count.clone();
+//! let (tx, rx) = oneshot::channel();
+//!
+//! let done = el.spawn_local(async move {
+//!     let val = rx.await.unwrap();
+//!     count_task.set(val);
+//! });
+//!
+//! // Advance the task until it awaits `rx`.
+//! el.tick(64);
+//! assert!(!done.is_finished());
+//!
+//! // Deliver the host event and run the woken task in the same turn.
+//! el.tick_with(64, || { let _ = tx.send(42); });
+//! assert!(done.is_finished());
+//! assert_eq!(count.get(), 42);
+//! # Ok(()) }
+//! ```
 
 use crate::loom::sync::Arc;
 use crate::runtime::local_runtime::LocalRuntime;
@@ -57,145 +214,40 @@ fn assert_can_park() {
 #[cfg(not(all(target_os = "emscripten", not(target_feature = "atomics"))))]
 fn assert_can_park() {}
 
-/// A runtime driven by a host event loop instead of by parking a thread.
+/// A `current_thread` [`Runtime`] driven manually by a host event loop.
 ///
-/// Built with [`Builder::build_event_loop`] from a `current_thread` builder.
-/// The host waits on [`event_fd`](Self::event_fd) (or for
-/// [`on_work_available`]) with [`next_sleep`](Self::next_sleep) as its
-/// timeout, and on either calls [`tick`](Self::tick) until `next_sleep` is
-/// no longer `Some(ZERO)`:
+/// Created with [`Builder::build_event_loop`]. Call [`tick`](Self::tick) (or
+/// [`park_and_tick`](Self::park_and_tick)) to poll the runtime's drivers and
+/// run up to `max_tasks` ready tasks. [`Builder::event_interval`] does not
+/// apply; instead, `max_tasks` controls how many tasks run between driver
+/// polls.
 ///
-/// ```ignore
-/// loop {
-///     el.tick(64);
-///     if el.next_sleep() != Some(Duration::ZERO) {
-///         break;
-///     }
-/// }
-/// ```
+/// Like [`Runtime`], `EventLoop` is `Send + Sync`, and tasks can be spawned
+/// from any thread via [`Handle`]. For `!Send` futures, see [`LocalEventLoop`].
 ///
-/// A tick turns the driver and then runs one batch, bounded by the host's
-/// `max_tasks`. The builder's `event_interval` does not apply: the host
-/// chooses how many tasks run between turns of the driver.
+/// Dropping an `EventLoop` shuts down the underlying runtime, just like
+/// dropping a [`Runtime`]. If you registered [`event_fd`](Self::event_fd) with
+/// a host poller, remove it before dropping the loop.
 ///
-/// Tasks are submitted through the [`Handle`] from any thread, and run in
-/// batches from those ticks. [`Handle::block_on`] from another thread works
-/// as on a native runtime. The event loop is `Send`: like a [`Runtime`] it
-/// may be ticked from any thread, one at a time. [`LocalEventLoop`] is the
-/// `!Send` counterpart with [`spawn_local`](LocalEventLoop::spawn_local).
-///
-/// Dropping the `EventLoop` shuts the runtime down as dropping a `Runtime`
-/// does. The descriptor may be closed with it, so the host must remove it
-/// from its set first.
-///
-/// # Examples
-///
-/// For a host that waits in `poll(2)`:
-///
-/// ```no_run
-/// # #[cfg(unix)]
-/// # fn main() -> std::io::Result<()> {
-/// use std::time::Duration;
-/// use tokio::runtime::Builder;
-///
-/// let mut el = Builder::new_current_thread()
-///     .enable_all()
-///     .build_event_loop()?;
-///
-/// let done = el.handle().spawn(async {
-///     tokio::time::sleep(Duration::from_millis(10)).await;
-/// });
-///
-/// while !done.is_finished() {
-///     let fd = el.event_fd().expect("the I/O driver is enabled");
-///     let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-///     // Rounded up: a timeout truncated to zero would spin until the timer.
-///     let timeout = el.next_sleep().map_or(-1, |t| {
-///         t.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
-///     });
-///     unsafe { libc::poll(&mut pfd, 1, timeout) };
-///     loop {
-///         el.tick(64);
-///         if el.next_sleep() != Some(Duration::ZERO) {
-///             break;
-///         }
-///     }
-/// }
-/// # Ok(()) }
-/// # #[cfg(not(unix))]
-/// # fn main() {}
-/// ```
-///
-/// For a host with no descriptor-based wait, on any platform, the event loop
-/// posts to the host's own queue through [`on_work_available`], and the
-/// host sleeps on that queue with `next_sleep` as the timeout. This suffices
-/// without the I/O driver, as here; with it, I/O readiness reaches neither
-/// the callback nor the queue, so where `event_fd` is `None` the host waits
-/// in `park_and_tick` instead.
-///
-/// ```
-/// use std::sync::mpsc;
-/// use std::time::Duration;
-/// use tokio::runtime::Builder;
-///
-/// # fn main() -> std::io::Result<()> {
-/// let (tx, host_queue) = mpsc::channel();
-/// let mut el = Builder::new_current_thread()
-///     .enable_time()
-///     .on_work_available(move || { let _ = tx.send(()); })
-///     .build_event_loop()?;
-///
-/// let done = el.handle().spawn(async {
-///     tokio::time::sleep(Duration::from_millis(10)).await;
-/// });
-///
-/// while !done.is_finished() {
-///     match el.next_sleep() {
-///         Some(Duration::ZERO) => {}
-///         Some(timeout) => { let _ = host_queue.recv_timeout(timeout); }
-///         None => { let _ = host_queue.recv(); }
-///     }
-///     el.tick(64);
-/// }
-/// # Ok(()) }
-/// ```
-///
-/// For a host that gives tokio the thread's wait,
-/// [`park_and_tick`](Self::park_and_tick) blocks in the driver for I/O, a
-/// timer, or a wakeup, and is the way to wait for I/O where `event_fd` is
-/// `None`. An [`Unparker`] interrupts it.
-///
-/// ```
-/// use tokio::runtime::Builder;
-///
-/// # fn main() -> std::io::Result<()> {
-/// let mut el = Builder::new_current_thread()
-///     .enable_all()
-///     .build_event_loop()?;
-///
-/// let done = el.handle().spawn(async { 1 + 1 });
-///
-/// while !done.is_finished() {
-///     el.park_and_tick(None, 64);
-/// }
-/// # Ok(()) }
-/// ```
+/// See the [module-level documentation](self) for the driving contract and
+/// examples.
 ///
 /// [`Builder::build_event_loop`]: crate::runtime::Builder::build_event_loop
-/// [`on_work_available`]: crate::runtime::Builder::on_work_available
-/// [`Handle::block_on`]: crate::runtime::Handle::block_on
+/// [`Builder::event_interval`]: crate::runtime::Builder::event_interval
 #[derive(Debug)]
 pub struct EventLoop {
     core: Core<Runtime>,
 }
 
-/// A [`LocalRuntime`] driven by a host event loop instead of by parking a
-/// thread.
+/// A manually driven [`LocalRuntime`] that supports `!Send` futures.
 ///
-/// Built with [`Builder::build_local_event_loop`]. The same as
-/// [`EventLoop`], with [`spawn_local`](Self::spawn_local) for `!Send`
-/// futures; like `LocalRuntime` it is `!Send`, so the host drives it on the
-/// thread that built it.
+/// Created with [`Builder::build_local_event_loop`]. This provides the same API
+/// as [`EventLoop`], plus [`spawn_local`](Self::spawn_local) for spawning
+/// `!Send` futures. Like [`LocalRuntime`], it is `!Send` and must remain on the
+/// thread that created it.
+///
+/// See the [module-level documentation](self) for the driving contract and
+/// examples.
 ///
 /// [`Builder::build_local_event_loop`]: crate::runtime::Builder::build_local_event_loop
 #[derive(Debug)]
@@ -323,14 +375,18 @@ impl<R: Scheduler> Core<R> {
 
 /// Wakes a parked [`EventLoop`] or [`LocalEventLoop`] from any thread.
 ///
-/// Obtained from [`EventLoop::unparker`]. An `unpark` ends the current
-/// [`park`](EventLoop::park), or is taken by the next tick or park to begin,
-/// and a park that takes it does not wait. It notifies the host as a wakeup
-/// that carries work does: through [`event_fd`](EventLoop::event_fd) and
-/// [`on_work_available`] if the host is idle, and through
-/// [`next_sleep`](EventLoop::next_sleep), which reports `Some(ZERO)` until
-/// that tick or park. A tick takes it as a park does, so a host checks what
-/// it is unparked for after its last tick and before it parks.
+/// Obtained from [`EventLoop::unparker`] or [`LocalEventLoop::unparker`].
+///
+/// Calling [`unpark`](Self::unpark) wakes a thread blocked in
+/// [`park`](EventLoop::park) or [`park_and_tick`](EventLoop::park_and_tick). If
+/// the loop is not currently parked, the wakeup is stored and consumed by the
+/// next `tick`, `park`, or `park_and_tick` call (so a subsequent `park` returns
+/// without blocking). Because `tick` also consumes a stored unpark, check your
+/// wakeup condition after your last `tick` and before calling `park`.
+///
+/// While the loop is idle, `unpark` also triggers [`event_fd`](EventLoop::event_fd)
+/// and [`on_work_available`], and causes [`next_sleep`](EventLoop::next_sleep)
+/// to return `Some(Duration::ZERO)` until the wakeup is consumed.
 ///
 /// [`on_work_available`]: crate::runtime::Builder::on_work_available
 #[derive(Clone, Debug)]
@@ -339,8 +395,7 @@ pub struct Unparker {
 }
 
 impl Unparker {
-    /// Wakes the event loop: the current `park` returns, or the next tick or
-    /// park takes the unpark, and a park that takes it does not wait.
+    /// Wakes the associated event loop. See [`Unparker`] for details.
     pub fn unpark(&self) {
         self.handle.inner.as_current_thread().unpark_host();
     }
@@ -353,62 +408,60 @@ macro_rules! event_loop_methods {
             self.core.handle()
         }
 
-        /// Enters the runtime context, so that `tokio::spawn` and runtime
-        /// aware types resolve to this event loop.
+        /// Enters the runtime context, so that `tokio::spawn` and
+        /// runtime-aware types resolve to this event loop.
         pub fn enter(&self) -> EnterGuard<'_> {
             self.core.handle().enter()
         }
 
-        /// Polls the I/O driver without blocking, then polls up to
-        /// `max_tasks` ready tasks. Returns the number of tasks polled.
-        /// `max_tasks == 0` polls the driver, and runs no tasks.
+        /// Polls the I/O and timer drivers without blocking, then polls up to
+        /// `max_tasks` ready tasks.
         ///
-        /// On a paused clock (`test-util`), a tick with nothing to run
-        /// advances the clock to the next timer, as a `park` does, and
-        /// [`next_sleep`](Self::next_sleep) is `Some(ZERO)` while a timer is
-        /// pending. A `spawn_blocking` task holds the clock back, and
-        /// `next_sleep` is then the time to the timer.
+        /// Returns the number of tasks polled. Passing `max_tasks == 0` polls
+        /// the drivers without running any tasks.
         ///
-        /// Call this on a wakeup or when [`next_sleep`](Self::next_sleep) has
-        /// elapsed, and again while `next_sleep` is `Some(ZERO)`. A wakeup
-        /// does not guarantee work (a cancelled timer, a cancelled
-        /// registration), so a tick that polls nothing is normal, and a tick
-        /// without a wakeup is harmless.
+        /// Call this when woken or when [`next_sleep`](Self::next_sleep)
+        /// elapses, and repeat while `next_sleep` returns
+        /// `Some(Duration::ZERO)`. Spurious wakeups are normal, so `tick` may
+        /// return `0`, and calling it with no pending work is harmless.
+        ///
+        /// When the clock is paused (`test-util`), calling `tick` with no ready
+        /// work advances the clock to the next pending timer, matching
+        /// [`Runtime::block_on`].
         ///
         /// # Panics
         ///
-        /// Panics if called from within a runtime, including from one of this
-        /// loop's own tasks, or if a task panicked and the runtime is
-        /// configured to [shut down on unhandled panics]; the loop is then
-        /// unusable, and every further tick panics the same way.
+        /// Panics if called from within a Tokio runtime (including from one of
+        /// this loop's own tasks), or if a spawned task panicked with
+        /// [`UnhandledPanic::ShutdownRuntime`]. Once shut down due to an
+        /// unhandled panic, the loop is unusable and subsequent calls panic as
+        /// well.
         ///
-        /// [shut down on unhandled panics]: crate::runtime::Builder::unhandled_panic
+        /// [`UnhandledPanic::ShutdownRuntime`]: crate::runtime::UnhandledPanic::ShutdownRuntime
         pub fn tick(&mut self, max_tasks: usize) -> usize {
             self.core.tick(max_tasks)
         }
 
-        /// Runs `f` inside the turn and then ticks, as [`tick`](Self::tick)
-        /// does. Returns the number of tasks polled and `f`'s result.
+        /// Runs `f` inside this runtime context, then ticks as
+        /// [`tick`](Self::tick) does.
         ///
-        /// This lets a host deliver its own events (waking a task, or spawning
-        /// with `tokio::spawn` or, on [`LocalEventLoop`],
-        /// `tokio::task::spawn_local`) and tick at once without notifying
-        /// itself through [`event_fd`](Self::event_fd) or
-        /// [`on_work_available`]: wakeups made inside `f` queue straight onto
-        /// the loop and are polled in the same turn, up to `max_tasks`.
-        /// As in [`tick`](Self::tick), the driver polls for I/O and processes
-        /// due timers before running tasks, even if `f` queued work.
+        /// Returns the number of tasks polled along with the return value of
+        /// `f`.
         ///
-        /// `f` runs with this runtime entered, so operations forbidden inside
-        /// a runtime (such as [`Handle::block_on`], `blocking_recv`, ticking
-        /// another event loop, or dropping a `Runtime`) panic as they would
-        /// inside a task.
+        /// Use this when the host needs to wake or spawn tasks right before
+        /// ticking. Running `f` inside the turn queues those wakeups directly
+        /// without triggering [`event_fd`](Self::event_fd) or
+        /// [`on_work_available`], and lets them run in the same turn. As in
+        /// [`tick`](Self::tick), the I/O and timer drivers are still polled
+        /// before running tasks.
         ///
         /// # Panics
         ///
-        /// Panics as [`tick`](Self::tick) does, or if `f` calls an operation
-        /// forbidden inside a runtime. If `f` panics, the loop remains usable
-        /// and any work `f` queued is reported by
+        /// Panics under the same conditions as [`tick`](Self::tick), or if `f`
+        /// performs an operation forbidden inside a runtime (such as calling
+        /// [`Handle::block_on`], ticking another event loop, or dropping a
+        /// [`Runtime`]). If `f` panics, the loop remains usable and any work
+        /// queued before the panic is reported by
         /// [`next_sleep`](Self::next_sleep).
         ///
         /// [`on_work_available`]: crate::runtime::Builder::on_work_available
@@ -419,41 +472,38 @@ macro_rules! event_loop_methods {
             self.core.tick_with(max_tasks, f)
         }
 
-        /// How long the host may sleep before calling [`tick`](Self::tick)
-        /// again.
+        /// Returns how long the host may sleep before calling
+        /// [`tick`](Self::tick) again.
         ///
-        /// * `Some(ZERO)`: work is ready now, an [`Unparker`] woke the loop
-        ///   since the last tick or park, or the driver has more events than
-        ///   its last poll took; tick again.
-        /// * `Some(d)`: nothing until a timer fires in `d`, unless woken.
-        /// * `None`: nothing scheduled; wait for a wakeup.
+        /// * `Some(Duration::ZERO)`: work is ready now. Call `tick` again
+        ///   without sleeping.
+        /// * `Some(d)`: no work is ready until a timer expires in `d`, unless
+        ///   woken earlier.
+        /// * `None`: nothing is scheduled; wait indefinitely for a wakeup.
         ///
-        /// Timers do not notify the host, so this is the timeout of its wait
-        /// on [`event_fd`](Self::event_fd). It is not rounded to the wait's
-        /// resolution: round it up, as a positive timeout truncated to zero
-        /// spins until the timer is due. Re-read it after every tick and
-        /// wakeup: a tick may register a nearer timer, and a nearer timer
-        /// registered from another thread, or by a `Handle::block_on`
-        /// elsewhere, wakes the host so that it does.
+        /// Timers never trigger [`event_fd`](Self::event_fd) or
+        /// [`on_work_available`], so pass this value as your wait timeout.
+        /// Round positive durations up to your poller's resolution so a
+        /// sub-millisecond timeout is not truncated to zero.
         ///
-        /// A wakeup that arrives while the loop is being ticked is reported
-        /// here only, not by the descriptor or [`on_work_available`]. The host
-        /// must tick until this is no longer `Some(ZERO)` before waiting. To
-        /// deliver host-side wakeups without notifying the host, use
-        /// [`tick_with`](Self::tick_with).
+        /// Wakeups that arrive while the loop is inside `tick` are reported
+        /// here rather than through `event_fd` or `on_work_available`, so
+        /// always tick until `next_sleep` is no longer `Some(Duration::ZERO)`
+        /// before sleeping.
         ///
         /// [`on_work_available`]: crate::runtime::Builder::on_work_available
         pub fn next_sleep(&self) -> Option<Duration> {
             self.core.next_sleep()
         }
 
-        /// A file descriptor that becomes readable when the loop has work
-        /// other than a timer, for the host to add to its own wait set.
+        /// Returns a file descriptor that becomes readable when the loop has
+        /// work other than a timer, for adding to a host wait set.
         ///
         /// The descriptor is backed by the I/O driver (for example, an `epoll`,
         /// `kqueue`, or `io_uring` descriptor, though the exact kind is not
         /// guaranteed). It is readable whenever the runtime has pending events
-        /// of any kind except for timers.
+        /// of any kind except timers, so pass [`next_sleep`](Self::next_sleep)
+        /// as your wait timeout.
         ///
         /// The descriptor is guaranteed to stay valid and not change until the
         /// runtime is shut down. The caller may only use this descriptor to
@@ -466,12 +516,10 @@ macro_rules! event_loop_methods {
         /// reason, this method returns a [`RawFd`] rather than a
         /// [`BorrowedFd`](std::os::fd::BorrowedFd).
         ///
-        /// It is `None` without the I/O driver, and on a targets whose reactor
-        /// has no descriptor to expose. For such cases, [`on_work_available`]
-        /// can be used instead.
-        ///
-        /// Timers never make it readable, so sleep on it with
-        /// [`next_sleep`](Self::next_sleep) as the timeout.
+        /// Returns `None` if the I/O driver is disabled, or on targets whose
+        /// reactor has no descriptor to expose. In those cases, use
+        /// [`on_work_available`] (or [`park_and_tick`](Self::park_and_tick)
+        /// when waiting on I/O).
         ///
         /// [`on_work_available`]: crate::runtime::Builder::on_work_available
         #[cfg(unix)]
@@ -480,51 +528,41 @@ macro_rules! event_loop_methods {
             self.core.event_fd()
         }
 
-        /// Blocks until the loop has work, a timer expires, `timeout`
-        /// elapses, or [`Unparker::unpark`] is called. May return spuriously.
+        /// Blocks until the loop has work, a timer expires, `timeout` elapses,
+        /// or [`Unparker::unpark`] is called. May return spuriously.
         ///
-        /// Waits in the driver for `min(timeout, next_sleep())`, dispatching
-        /// I/O readiness, signals and due timers to the tasks that wait on
-        /// them, but running none: the next [`tick`](Self::tick) does. With
-        /// tasks ready or a zero timeout, it polls the driver without
-        /// waiting or running the thread park and unpark hooks. A
-        /// `timeout` of `None` waits indefinitely for a wakeup or a timer;
-        /// with neither pending (no tasks, no I/O driver) only an `Unparker`
-        /// can end it.
+        /// This waits for `min(timeout, next_sleep())` and dispatches I/O
+        /// readiness, signals, and due timers, without running any tasks. If
+        /// work is already ready or `timeout` is `Some(Duration::ZERO)`, this
+        /// polls the drivers for new I/O or timer events without blocking.
+        /// Passing `None` waits indefinitely until a wakeup or timer fires.
         ///
-        /// This is for a host that owns the thread's wait but has no
-        /// descriptor-based wait to add [`event_fd`](Self::event_fd) to, and
-        /// where the I/O driver is enabled on a target that exposes no
-        /// descriptor, the only way to wait for I/O.
+        /// When the clock is paused (`test-util`), `park` advances the clock
+        /// instead of sleeping whenever a timer or `timeout` is set.
         ///
-        /// On Emscripten a park suspends the calling JSPI activation, for a
-        /// turn of the host loop even when it does not wait. A host callback
-        /// has none to suspend, and calls [`tick`](Self::tick) instead.
-        ///
-        /// On a paused clock (`test-util`) a park advances the clock by the
-        /// time it would have waited, to the next timer or by `timeout` if
-        /// that is nearer, and waits only with neither.
+        /// On Emscripten, `park` suspends the calling JSPI activation for a
+        /// turn of the host loop even when it does not wait. Inside a plain
+        /// host callback (which cannot suspend), call [`tick`](Self::tick)
+        /// instead.
         ///
         /// # Panics
         ///
-        /// Panics as [`tick`](Self::tick) does, and on Emscripten if the
-        /// build does not link `-sJSPI`.
+        /// Panics under the same conditions as [`tick`](Self::tick), and on
+        /// Emscripten if the build does not link `-sJSPI`.
         pub fn park(&mut self, timeout: Option<Duration>) {
             self.core.park(timeout);
         }
 
         /// Waits as [`park`](Self::park) does, then polls up to `max_tasks`
-        /// ready tasks. Returns the number of tasks polled.
+        /// ready tasks.
         ///
-        /// The wait is the driver's poll, so the tasks it wakes run without
-        /// a second one. A `park` followed by a [`tick`](Self::tick) polls
-        /// the driver twice: the host may have waited on
-        /// [`event_fd`](Self::event_fd) in between. A paused clock advances
-        /// as it does in a `park` and then a `tick`.
+        /// Returns the number of tasks polled. Unlike calling `park` followed
+        /// by [`tick`](Self::tick), this only polls the drivers once.
         ///
         /// # Panics
         ///
-        /// Panics as [`tick`](Self::tick) and [`park`](Self::park) do.
+        /// Panics under the same conditions as [`tick`](Self::tick) and
+        /// [`park`](Self::park).
         pub fn park_and_tick(&mut self, timeout: Option<Duration>, max_tasks: usize) -> usize {
             self.core.park_and_tick(timeout, max_tasks)
         }
@@ -546,8 +584,7 @@ macro_rules! event_loop_methods {
             self.core.runtime.shutdown_timeout(duration);
         }
 
-        /// Shuts down the runtime, without waiting for any spawned work to
-        /// stop.
+        /// Shuts down the runtime without waiting for any spawned work to stop.
         ///
         /// See [`Runtime::shutdown_background`].
         ///
@@ -575,11 +612,11 @@ impl LocalEventLoop {
         }
     }
 
-    /// Spawns a future onto the runtime. It is queued for a tick, and
-    /// never runs before `spawn_local` returns.
+    /// Spawns a `!Send` future onto the event loop.
     ///
-    /// Unlike [`Handle::spawn`], the future may be `!Send`: the event loop is
-    /// `!Send`, so it is only ever polled on this thread.
+    /// The future is queued and will not be polled until a subsequent tick.
+    /// Because `LocalEventLoop` is `!Send`, the future is guaranteed to be
+    /// polled only on this thread.
     #[track_caller]
     pub fn spawn_local<F>(&self, future: F) -> JoinHandle<F::Output>
     where
