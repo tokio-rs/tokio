@@ -931,6 +931,11 @@ impl CoreGuard<'_> {
                     core = c;
 
                     if let Ready(v) = res {
+                        // Deliver deferred wakes rather than carrying them
+                        // to a later call.
+                        if !context.defer.is_empty() {
+                            core = context.park_yield(core, handle);
+                        }
                         return (core, Some(v));
                     }
                 }

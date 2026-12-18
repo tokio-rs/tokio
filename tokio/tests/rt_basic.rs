@@ -295,9 +295,43 @@ fn yielded_task_resumes_after_poll_hook_panics() {
         rt.block_on(tokio::task::yield_now());
     }));
     assert!(res.is_err());
+
+    // An immediately ready future shouldn't discard the deferred wake.
+    rt.block_on(async {});
+
     rt.block_on(async {
         assert_ok!(assert_ok!(timeout(Duration::from_secs(1), task).await));
     });
+}
+
+#[test]
+fn deferred_wake_is_delivered_before_block_on_returns() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
+
+    struct Count(AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let rt = rt();
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(count.clone());
+
+    // The future completes in the same poll that defers the wake.
+    rt.block_on(poll_fn(|_| {
+        let mut cx = Context::from_waker(&waker);
+        assert!(std::pin::pin!(tokio::task::yield_now())
+            .poll(&mut cx)
+            .is_pending());
+        Poll::Ready(())
+    }));
+
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
 }
 
 #[test]
