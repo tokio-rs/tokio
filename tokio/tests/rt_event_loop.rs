@@ -930,6 +930,35 @@ fn unpark_is_reported_by_next_sleep() {
     assert_eq!(el.next_sleep(), None);
 }
 
+/// An unpark that arrives during `park` or `park_and_tick` is consumed by that
+/// turn and does not leave the next one immediately woken.
+#[test]
+fn unpark_during_park_is_consumed_once() {
+    use tokio::runtime::event_loop::Unparker;
+
+    fn check(park_and_tick: bool) {
+        let slot: Arc<std::sync::OnceLock<Unparker>> = Arc::new(std::sync::OnceLock::new());
+        let hook_slot = slot.clone();
+        let mut el = Builder::new_current_thread()
+            .enable_all()
+            .on_thread_park(move || {
+                hook_slot.get().unwrap().unpark();
+            })
+            .build_event_loop()
+            .unwrap();
+        slot.set(el.unparker()).unwrap();
+        if park_and_tick {
+            assert_eq!(el.park_and_tick(Some(Duration::from_secs(5)), 64), 0);
+        } else {
+            el.park(Some(Duration::from_secs(5)));
+        }
+        assert_eq!(el.next_sleep(), None);
+    }
+
+    check(false);
+    check(true);
+}
+
 /// An unpark during a tick finds no idle host to wake, so nothing reaches
 /// the driver: the park that takes it does not wait.
 #[test]

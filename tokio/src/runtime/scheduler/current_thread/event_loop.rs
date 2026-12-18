@@ -132,6 +132,20 @@ impl<'a> Turn<'a> {
             timeout
         }
     }
+
+    fn park(
+        &mut self,
+        context: &Context,
+        core: Box<Core>,
+        timeout: Option<Duration>,
+    ) -> Box<Core> {
+        let core = context.park(core, self.bound(timeout));
+        // Consume an unpark that landed while parking so it does not also
+        // cut the next park short. Keep it in `self.unparked` so a paused
+        // clock does not auto-advance on this turn.
+        self.unparked |= context.handle.reset_woken();
+        core
+    }
 }
 
 impl Drop for Turn<'_> {
@@ -150,13 +164,13 @@ impl CoreGuard<'_> {
     }
 
     fn park(self, timeout: Option<Duration>) -> Option<bool> {
-        self.turn(|context, core, turn| (context.park(core, turn.bound(timeout)), Some(())))
+        self.turn(|context, core, turn| (turn.park(context, core, timeout), Some(())))
             .map(|((), local)| local)
     }
 
     fn park_and_tick(self, timeout: Option<Duration>, max_tasks: usize) -> Option<(usize, bool)> {
         self.batch(max_tasks, |context, core, turn| {
-            (context.park(core, turn.bound(timeout)), ())
+            (turn.park(context, core, timeout), ())
         })
         .map(|((ran, ()), local)| (ran, local))
     }
@@ -166,7 +180,7 @@ impl CoreGuard<'_> {
     fn batch<R>(
         self,
         max_tasks: usize,
-        driver: impl FnOnce(&Context, Box<Core>, &Turn<'_>) -> (Box<Core>, R),
+        driver: impl FnOnce(&Context, Box<Core>, &mut Turn<'_>) -> (Box<Core>, R),
     ) -> Option<((usize, R), bool)> {
         self.turn(|context, core, turn| {
             let (core, out) = driver(context, core, turn);
@@ -180,14 +194,14 @@ impl CoreGuard<'_> {
     /// either, before the driver's turn, which may wait.
     fn turn<R>(
         self,
-        f: impl FnOnce(&Context, Box<Core>, &Turn<'_>) -> (Box<Core>, Option<R>),
+        f: impl FnOnce(&Context, Box<Core>, &mut Turn<'_>) -> (Box<Core>, Option<R>),
     ) -> Option<(R, bool)> {
         self.enter(|core, context| {
             if core.unhandled_panic {
                 return (core, None);
             }
-            let turn = Turn::begin(&context.handle);
-            let (mut core, result) = f(context, core, &turn);
+            let mut turn = Turn::begin(&context.handle);
+            let (mut core, result) = f(context, core, &mut turn);
             core.submit_metrics(&context.handle);
             let local = !core.tasks.is_empty();
             (core, result.map(|value| (value, local)))
