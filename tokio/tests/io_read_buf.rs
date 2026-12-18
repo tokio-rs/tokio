@@ -100,3 +100,43 @@ async fn issue_5588() {
     assert_eq!(uninit.remaining_mut(), 0);
     assert_eq!(uninit.chunk_mut().len(), 0);
 }
+
+#[test]
+fn partial_initialization_preserves_existing_bytes() {
+    use std::mem::MaybeUninit;
+
+    let mut storage = [MaybeUninit::uninit(); 8];
+    let mut buf = ReadBuf::uninit(&mut storage);
+    buf.put_slice(b"ab");
+    buf.initialize_unfilled_to(2).copy_from_slice(b"cd");
+
+    assert_eq!(buf.initialize_unfilled_to(4), b"cd\0\0");
+    assert_eq!(buf.filled(), b"ab");
+    assert_eq!(buf.initialized(), b"abcd\0\0");
+
+    buf.put_slice(b"X");
+    assert_eq!(buf.filled(), b"abX");
+    assert_eq!(buf.initialized(), b"abXd\0\0");
+    buf.put_slice(b"12345");
+    assert_eq!(buf.filled(), b"abX12345");
+    assert!(buf.initialize_unfilled_to(0).is_empty());
+}
+
+#[test]
+fn take_and_chunk_start_at_the_filled_cursor() {
+    use bytes::BufMut;
+
+    let mut storage = *b"abcdef";
+    let mut buf = ReadBuf::new(&mut storage);
+    buf.advance(2);
+    buf.take(2).put_slice(b"XY");
+    assert_eq!(buf.filled(), b"ab");
+    assert_eq!(buf.initialized(), b"abXYef");
+    assert_eq!(buf.take(usize::MAX).capacity(), 4);
+
+    buf.chunk_mut().write_byte(1, b'Z');
+    assert_eq!(buf.initialized(), b"abXZef");
+    buf.advance(4);
+    assert_eq!(buf.take(1).capacity(), 0);
+    assert_eq!(buf.chunk_mut().len(), 0);
+}

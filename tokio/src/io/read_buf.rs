@@ -81,8 +81,7 @@ impl<'a> ReadBuf<'a> {
     #[inline]
     pub fn take(&mut self, n: usize) -> ReadBuf<'_> {
         let max = std::cmp::min(self.remaining(), n);
-        // Safety: We don't set any of the `unfilled_mut` with `MaybeUninit::uninit`.
-        unsafe { ReadBuf::uninit(&mut self.unfilled_mut()[..max]) }
+        ReadBuf::uninit(&mut self.buf[self.filled..][..max])
     }
 
     /// Returns a shared reference to the initialized portion of the buffer.
@@ -162,11 +161,7 @@ impl<'a> ReadBuf<'a> {
         let end = self.filled + n;
 
         if self.initialized < end {
-            unsafe {
-                self.buf[self.initialized..end]
-                    .as_mut_ptr()
-                    .write_bytes(0, end - self.initialized);
-            }
+            self.buf[self.initialized..end].fill(MaybeUninit::new(0));
             self.initialized = end;
         }
 
@@ -259,12 +254,8 @@ impl<'a> ReadBuf<'a> {
         // Cannot overflow, asserted above
         let end = self.filled + amt;
 
-        // Safety: the length is asserted above
-        unsafe {
-            self.buf[self.filled..end]
-                .as_mut_ptr()
-                .cast::<u8>()
-                .copy_from_nonoverlapping(buf.as_ptr(), amt);
+        for (dst, &byte) in self.buf[self.filled..end].iter_mut().zip(buf) {
+            dst.write(byte);
         }
 
         if self.initialized < end {
@@ -290,10 +281,7 @@ unsafe impl<'a> bytes::BufMut for ReadBuf<'a> {
     }
 
     fn chunk_mut(&mut self) -> &mut bytes::buf::UninitSlice {
-        // SAFETY: No region of `unfilled` will be deinitialized because it is
-        // exposed as an `UninitSlice`, whose API guarantees that the memory is
-        // never deinitialized.
-        let unfilled = unsafe { self.unfilled_mut() };
+        let unfilled = &mut self.buf[self.filled..];
         let len = unfilled.len();
         let ptr = unfilled.as_mut_ptr() as *mut u8;
 
