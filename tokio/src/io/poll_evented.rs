@@ -240,7 +240,7 @@ feature! {
                                 target_os = "visionos",
                                 target_os = "watchos",
                             )
-                        )) && short_read_means_drained && read_drained(n, len) {
+                        )) && short_read_means_drained && short_io_clears_readiness(n, len) {
                             self.registration.clear_readiness(evt);
                         }
 
@@ -273,7 +273,7 @@ feature! {
                         // that the socket buffer is full.  Unfortunately this assumption
                         // fails for level-triggered selectors (like on Windows or poll even for
                         // UNIX): https://github.com/tokio-rs/tokio/issues/5866
-                        #[cfg(all(
+                        if cfg!(all(
                             // keep in sync with poll_read
                             not(mio_unsupported_force_poll_poll),
                             any(
@@ -293,8 +293,8 @@ feature! {
                                 target_os = "visionos",
                                 target_os = "watchos",
                             )
-                        ))]
-                        if 0 < n && n < buf.len() {
+                        )) && short_io_clears_readiness(n, buf.len())
+                        {
                             self.registration.clear_readiness(evt);
                         }
 
@@ -322,21 +322,21 @@ feature! {
         }
     }
 
-    fn read_drained(n: usize, len: usize) -> bool {
-        // The OS or standard library can cap a single read. Below 1 GiB,
-        // a read cannot have hit those caps.
+    fn short_io_clears_readiness(n: usize, len: usize) -> bool {
+        // The OS or standard library can cap a single read or write. Below
+        // 1 GiB, an I/O call cannot have hit those caps.
         0 < n && n < len && n < 1 << 30
     }
 
     #[cfg(all(test, not(loom)))]
     #[test]
-    fn kernel_capped_read_does_not_mean_drained() {
+    fn kernel_capped_io_does_not_clear_readiness() {
         let len = 1 << 31;
         // INT_MAX and Linux MAX_RW_COUNT with 4 KiB and 64 KiB pages.
-        assert!(!read_drained(len - 1, len));
-        assert!(!read_drained(len - 4096, len));
-        assert!(!read_drained(len - 65536, len));
-        assert!(read_drained(512, len));
+        assert!(!short_io_clears_readiness(len - 1, len));
+        assert!(!short_io_clears_readiness(len - 4096, len));
+        assert!(!short_io_clears_readiness(len - 65536, len));
+        assert!(short_io_clears_readiness(512, len));
     }
 }
 
