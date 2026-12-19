@@ -323,16 +323,17 @@ feature! {
     }
 
     fn read_drained(n: usize, len: usize) -> bool {
-        // Linux can cap reads at MAX_RW_COUNT (INT_MAX rounded down to a
-        // page boundary). Below 1 GiB, a read cannot have hit that cap.
-        0 < n && n < len && (!cfg!(any(target_os = "linux", target_os = "android")) || n < 1 << 30)
+        // The OS or standard library can cap a single read. Below 1 GiB,
+        // a read cannot have hit those caps.
+        0 < n && n < len && n < 1 << 30
     }
 
-    #[cfg(all(test, not(loom), any(target_os = "linux", target_os = "android")))]
+    #[cfg(all(test, not(loom)))]
     #[test]
     fn kernel_capped_read_does_not_mean_drained() {
         let len = 1 << 31;
-        // Linux MAX_RW_COUNT with 4 KiB and 64 KiB pages, respectively.
+        // INT_MAX and Linux MAX_RW_COUNT with 4 KiB and 64 KiB pages.
+        assert!(!read_drained(len - 1, len));
         assert!(!read_drained(len - 4096, len));
         assert!(!read_drained(len - 65536, len));
         assert!(read_drained(512, len));
