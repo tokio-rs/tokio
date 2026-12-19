@@ -1,4 +1,4 @@
-341
+343
 &
 +
 0o777
@@ -24,6 +24,7 @@
 =
 >
 ABI
+ACKs
 AIO
 APIs
 Adaptors
@@ -75,6 +76,7 @@ Mutex
 NTO
 NUMA
 Nagle
+Nagle's
 NetBSD
 ORed
 OpenBSD
