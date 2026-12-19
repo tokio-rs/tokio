@@ -2645,9 +2645,13 @@ pub enum PipeMode {
     /// [`PIPE_TYPE_BYTE`]: https://docs.rs/windows-sys/latest/windows_sys/Win32/System/Pipes/constant.PIPE_TYPE_BYTE.html
     Byte,
     /// Data is written to the pipe as a stream of messages. The pipe treats the
-    /// bytes written during each write operation as a message unit. Any reading
-    /// on a named pipe returns [`ERROR_MORE_DATA`] when a message is not read
-    /// completely.
+    /// bytes written during each write operation as a message unit.
+    ///
+    /// In message-read mode, Windows reports [`ERROR_MORE_DATA`] when a read
+    /// consumes only part of a message. Tokio's read methods return the bytes
+    /// successfully and leave the rest for later reads. Reads can still split
+    /// a message even if the caller supplies a buffer large enough to hold it.
+    /// Use application-level framing if you need to recover message boundaries.
     ///
     /// Corresponds to [`PIPE_TYPE_MESSAGE`].
     ///
