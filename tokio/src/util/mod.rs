@@ -41,6 +41,8 @@ mod wake_list;
     feature = "time",
 ))]
 pub(crate) use wake_list::WakeList;
+#[cfg(any(feature = "sync", feature = "fs"))]
+pub(crate) use wake_list::WakePanic;
 
 #[cfg(any(
     feature = "fs",
