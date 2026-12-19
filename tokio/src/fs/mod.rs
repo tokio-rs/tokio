@@ -296,6 +296,9 @@ feature! {
 
     mod symlink;
     pub use self::symlink::symlink;
+
+    mod chown;
+    pub use self::chown::{chown, lchown, fchown};
 }
 
 cfg_windows! {
