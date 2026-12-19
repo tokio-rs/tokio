@@ -1,16 +1,18 @@
 use crate::runtime::time::TimeSource;
+use crate::time::Instant;
 use std::fmt;
 
 /// Handle to time driver instance.
 pub(crate) struct Handle {
-    pub(super) time_source: TimeSource,
+    /// When the driver started: tick zero.
+    pub(super) start_time: Instant,
     pub(super) inner: super::Inner,
 }
 
 impl Handle {
     /// Returns the time source associated with this handle.
-    pub(crate) fn time_source(&self) -> &TimeSource {
-        &self.time_source
+    pub(crate) fn time_source(&self) -> TimeSource {
+        TimeSource::new(self.start_time, self.inner.tick_nanos())
     }
 
     /// Checks whether the driver has been shutdown.

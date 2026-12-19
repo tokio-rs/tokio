@@ -180,7 +180,7 @@ fn level_range(level: usize) -> u64 {
     1 << (super::BITS_PER_LEVEL * (level + 1))
 }
 
-/// Converts a duration (milliseconds) and a level to a slot position.
+/// Converts a duration (in ticks) and a level to a slot position.
 fn slot_for(duration: u64, level: usize) -> usize {
     ((duration >> (level * super::BITS_PER_LEVEL)) % LEVEL_MULT as u64) as usize
 }
