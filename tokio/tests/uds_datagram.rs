@@ -456,3 +456,91 @@ async fn pair_starts_writable() -> io::Result<()> {
     assert_eq!(&buf[..2], b"yo");
     Ok(())
 }
+
+// A datagram socket shut down for reading reports READ_CLOSED on Linux, while
+// `recv` still returns `WouldBlock` when its queue is empty. Clearing the
+// readiness event on `WouldBlock` must also clear `READ_CLOSED` so `async_io`
+// yields `Pending` instead of spinning forever (#6971).
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[cfg_attr(miri, ignore)] // No `socket` on miri.
+async fn read_closed_would_block_clears_readiness() {
+    use std::mem::MaybeUninit;
+    use std::net::Shutdown;
+    use tokio::io::Interest;
+    use tokio_test::{assert_pending, task};
+
+    let (rx, _tx) = UnixDatagram::pair().unwrap();
+    rx.shutdown(Shutdown::Read).unwrap();
+    rx.readable().await.unwrap();
+
+    let sock = socket2::SockRef::from(&rx);
+    let mut calls = 0;
+    let mut recv = task::spawn(rx.async_io(Interest::READABLE, || {
+        calls += 1;
+        if calls > 10 {
+            return Ok(0);
+        }
+        sock.recv(&mut [MaybeUninit::<u8>::uninit(); 8])
+    }));
+
+    assert_pending!(recv.poll());
+    drop(recv);
+    assert_eq!(1, calls);
+}
+
+// Regression test for #6971: a `timeout` around `recv` on a read-closed
+// datagram socket must fire instead of spinning inside `recv`.
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg_attr(miri, ignore)] // No `socket` on miri.
+fn timeout_fires_on_read_closed_datagram_socket() {
+    use std::net::Shutdown;
+    use std::time::Duration;
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let res = rt.block_on(async {
+            let (rx, _tx) = UnixDatagram::pair().unwrap();
+            rx.shutdown(Shutdown::Read).unwrap();
+            let mut buf = [0; 8];
+            tokio::time::timeout(Duration::from_millis(10), rx.recv(&mut buf)).await
+        });
+        let _ = done_tx.send(res.is_err());
+    });
+
+    assert_eq!(Ok(true), done_rx.recv_timeout(Duration::from_secs(10)));
+}
+
+// A speculative short read (`0 < n < buf.len()`) on a stream whose peer has
+// already closed must clear only `READABLE`, leaving `READ_CLOSED` set so the
+// following read observes EOF immediately instead of waiting forever.
+#[tokio::test]
+#[cfg_attr(miri, ignore)] // No Unix domain sockets on miri.
+async fn short_read_preserves_read_closed_eof() -> io::Result<()> {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+
+    let (mut a, mut b) = UnixStream::pair()?;
+    a.write_all(b"hi").await?;
+    drop(a);
+
+    // Let the driver observe both readable data and peer close (READ_CLOSED).
+    b.readable().await?;
+
+    let mut buf = [0u8; 64];
+    let n = b.read(&mut buf).await?;
+    assert_eq!(&buf[..n], b"hi");
+
+    // Next read must immediately observe EOF (0), not hang waiting for a new event.
+    let eof = tokio::time::timeout(Duration::from_secs(2), b.read(&mut buf))
+        .await
+        .expect("read after short read on closed stream timed out")?;
+    assert_eq!(eof, 0);
+    Ok(())
+}

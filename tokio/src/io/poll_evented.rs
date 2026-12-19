@@ -244,7 +244,8 @@ feature! {
                             )
                         ))]
                         if short_read_means_drained && 0 < n && n < len {
-                            self.registration.clear_readiness(evt);
+                            self.registration
+                                .clear_readiness(evt.with_ready(crate::io::Ready::READABLE));
                         }
 
                         // Safety: We trust `TcpStream::read` to have filled up `n` bytes in the
@@ -298,7 +299,8 @@ feature! {
                             )
                         ))]
                         if 0 < n && n < buf.len() {
-                            self.registration.clear_readiness(evt);
+                            self.registration
+                                .clear_readiness(evt.with_ready(crate::io::Ready::WRITABLE));
                         }
 
                         return Poll::Ready(Ok(n));
