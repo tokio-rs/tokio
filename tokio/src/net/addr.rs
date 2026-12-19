@@ -166,7 +166,6 @@ cfg_net! {
         type Future = sealed::MaybeReady;
 
         fn to_socket_addrs(&self, _: sealed::Internal) -> Self::Future {
-            use crate::blocking::spawn_blocking;
             use sealed::MaybeReady;
 
             // First check if the input parses as a socket address
@@ -176,12 +175,9 @@ cfg_net! {
                 return MaybeReady(sealed::State::Ready(Some(addr)));
             }
 
-            // Run DNS lookup on the blocking pool
             let s = self.to_owned();
 
-            MaybeReady(sealed::State::Blocking(spawn_blocking(move || {
-                std::net::ToSocketAddrs::to_socket_addrs(&s)
-            })))
+            sealed::resolve(move || std::net::ToSocketAddrs::to_socket_addrs(&s))
         }
     }
 
@@ -194,7 +190,6 @@ cfg_net! {
         type Future = sealed::MaybeReady;
 
         fn to_socket_addrs(&self, _: sealed::Internal) -> Self::Future {
-            use crate::blocking::spawn_blocking;
             use sealed::MaybeReady;
 
             let (host, port) = *self;
@@ -216,9 +211,7 @@ cfg_net! {
 
             let host = host.to_owned();
 
-            MaybeReady(sealed::State::Blocking(spawn_blocking(move || {
-                std::net::ToSocketAddrs::to_socket_addrs(&(&host[..], port))
-            })))
+            sealed::resolve(move || std::net::ToSocketAddrs::to_socket_addrs(&(&host[..], port)))
         }
     }
 
@@ -270,6 +263,7 @@ pub(crate) mod sealed {
     pub struct Internal;
 
     cfg_net! {
+        #[cfg(not(all(target_os = "wasi", not(target_env = "p1"))))]
         use crate::blocking::JoinHandle;
 
         use std::option;
@@ -284,7 +278,30 @@ pub(crate) mod sealed {
         #[derive(Debug)]
         pub(super) enum State {
             Ready(Option<SocketAddr>),
+            #[cfg(not(all(target_os = "wasi", not(target_env = "p1"))))]
             Blocking(JoinHandle<io::Result<vec::IntoIter<SocketAddr>>>),
+            #[cfg(all(target_os = "wasi", not(target_env = "p1")))]
+            Resolved(Option<io::Result<vec::IntoIter<SocketAddr>>>),
+        }
+
+        /// Resolves a host name with the standard library's resolver.
+        ///
+        /// The lookup blocks, so it normally runs on the blocking pool.
+        /// `wasm32-wasip2` and `wasm32-wasip3` have no threads to run it on, so
+        /// there it runs inline on the calling thread instead, where
+        /// `getaddrinfo` waits on `wasi:sockets/ip-name-lookup` until the host
+        /// answers.
+        pub(super) fn resolve<F>(f: F) -> MaybeReady
+        where
+            F: FnOnce() -> io::Result<vec::IntoIter<SocketAddr>> + Send + 'static,
+        {
+            #[cfg(not(all(target_os = "wasi", not(target_env = "p1"))))]
+            let state = State::Blocking(crate::blocking::spawn_blocking(f));
+
+            #[cfg(all(target_os = "wasi", not(target_env = "p1")))]
+            let state = State::Resolved(Some(f()));
+
+            MaybeReady(state)
         }
 
         #[doc(hidden)]
@@ -303,8 +320,23 @@ pub(crate) mod sealed {
                         let iter = OneOrMore::One(i.take().into_iter());
                         Poll::Ready(Ok(iter))
                     }
+                    #[cfg(not(all(target_os = "wasi", not(target_env = "p1"))))]
                     State::Blocking(ref mut rx) => {
                         let res = ready!(Pin::new(rx).poll(cx))?.map(OneOrMore::More);
+
+                        Poll::Ready(res)
+                    }
+                    #[cfg(all(target_os = "wasi", not(target_env = "p1")))]
+                    State::Resolved(ref mut res) => {
+                        // Consume budget as polling the blocking pool's
+                        // `JoinHandle` does.
+                        let coop = ready!(crate::task::coop::poll_proceed(cx));
+                        coop.made_progress();
+
+                        let res = res
+                            .take()
+                            .expect("`MaybeReady` polled after completion")
+                            .map(OneOrMore::More);
 
                         Poll::Ready(res)
                     }
