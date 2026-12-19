@@ -121,4 +121,23 @@ pub mod macro_rt_arg_unhandled_panic {
         .await;
         assert_err!(rt);
     }
+
+    #[tokio::test(flavor = "multi_thread", unhandled_panic = "shutdown_runtime")]
+    #[should_panic(expected = "a spawned task panicked")]
+    async fn unhandled_panic_shutdown_runtime_multi_thread() {
+        tokio::spawn(async {
+            panic!("This panic should shutdown the runtime.");
+        });
+
+        std::future::pending::<()>().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", unhandled_panic = "ignore")]
+    async fn unhandled_panic_ignore_multi_thread() {
+        let rt = tokio::spawn(async {
+            panic!("This panic should be forwarded to rt as an error.");
+        })
+        .await;
+        assert_err!(rt);
+    }
 }

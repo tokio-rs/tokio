@@ -90,8 +90,8 @@ cfg_not_taskdump! {
     mod taskdump_mock;
 }
 
-#[cfg(all(tokio_unstable, feature = "time"))]
-use crate::loom::sync::atomic::AtomicBool;
+#[cfg(tokio_unstable)]
+use crate::loom::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(all(tokio_unstable, feature = "time"))]
 use crate::runtime::time_alt;
@@ -201,6 +201,14 @@ pub(crate) struct Shared {
 
     /// Scheduler configuration options
     config: Config,
+
+    #[cfg(tokio_unstable)]
+    /// Set to `true` if a spawned task panicked and `unhandled_panic` is `ShutdownRuntime`.
+    unhandled_panic: AtomicBool,
+
+    #[cfg(tokio_unstable)]
+    /// Wakers for `block_on` callers waiting on an unhandled panic shutdown.
+    unhandled_panic_waiters: Mutex<UnhandledPanicWaiters>,
 
     /// Collects metrics from the runtime.
     pub(super) scheduler_metrics: SchedulerMetrics,
@@ -337,6 +345,14 @@ pub(super) fn create(
             shutdown_cores: Mutex::new(vec![]),
             trace_status: TraceStatus::new(remotes_len),
             config,
+            #[cfg(tokio_unstable)]
+            unhandled_panic: AtomicBool::new(false),
+            #[cfg(tokio_unstable)]
+            unhandled_panic_waiters: Mutex::new(UnhandledPanicWaiters {
+                triggered: false,
+                next_id: 0,
+                wakers: Vec::new(),
+            }),
             scheduler_metrics: SchedulerMetrics::new(),
             worker_metrics: worker_metrics.into_boxed_slice(),
             schedule_latency_start,
@@ -1521,6 +1537,59 @@ impl Handle {
 
     fn ptr_eq(&self, other: &Handle) -> bool {
         std::ptr::eq(self, other)
+    }
+}
+
+#[cfg(tokio_unstable)]
+struct UnhandledPanicWaiters {
+    triggered: bool,
+    next_id: usize,
+    wakers: Vec<(usize, Waker)>,
+}
+
+#[cfg(tokio_unstable)]
+impl Handle {
+    pub(super) fn is_unhandled_panic_shutdown_runtime(&self) -> bool {
+        matches!(
+            self.shared.config.unhandled_panic,
+            crate::runtime::UnhandledPanic::ShutdownRuntime
+        )
+    }
+
+    pub(super) fn is_unhandled_panic(&self) -> bool {
+        self.shared.unhandled_panic.load(Ordering::Acquire)
+    }
+
+    pub(super) fn trigger_unhandled_panic(&self) {
+        self.shared.unhandled_panic.store(true, Ordering::Release);
+
+        let wakers = {
+            let mut waiters = self.shared.unhandled_panic_waiters.lock();
+            waiters.triggered = true;
+            std::mem::take(&mut waiters.wakers)
+        };
+
+        for (_, waker) in wakers {
+            waker.wake();
+        }
+
+        self.shared.owned.close_and_shutdown_all(0);
+    }
+
+    pub(super) fn register_unhandled_panic_waker(&self, waker: Waker) -> Option<usize> {
+        let mut waiters = self.shared.unhandled_panic_waiters.lock();
+        if waiters.triggered {
+            return None;
+        }
+        let id = waiters.next_id;
+        waiters.next_id = waiters.next_id.wrapping_add(1);
+        waiters.wakers.push((id, waker));
+        Some(id)
+    }
+
+    pub(super) fn unregister_unhandled_panic_waker(&self, id: usize) {
+        let mut waiters = self.shared.unhandled_panic_waiters.lock();
+        waiters.wakers.retain(|(wid, _)| *wid != id);
     }
 }
 
