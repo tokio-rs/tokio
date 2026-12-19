@@ -92,9 +92,9 @@ impl TcpStream {
         /// To configure the socket before connecting, you can use the [`TcpSocket`]
         /// type.
         ///
-        /// This function does not enable [`TCP_NODELAY`] on the resulting stream.
-        /// The Nagle algorithm remains enabled by default, which is a common
-        /// pitfall when low latency is desired.
+        /// This function does not enable [`TCP_NODELAY`] on the resulting stream,
+        /// leaving Nagle's algorithm enabled by default, which can add latency when
+        /// interacting with TCP delayed ACKs.
         ///
         /// [`ToSocketAddrs`]: trait@crate::net::ToSocketAddrs
         /// [`TcpSocket`]: struct@crate::net::TcpSocket

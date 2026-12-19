@@ -131,9 +131,9 @@ impl TcpListener {
     /// established, the corresponding [`TcpStream`] and the remote peer's
     /// address will be returned.
     ///
-    /// This function does not enable [`TCP_NODELAY`] on the resulting stream.
-    /// The Nagle algorithm remains enabled by default, which is a common
-    /// pitfall when low latency is desired.
+    /// This function does not enable [`TCP_NODELAY`] on the resulting stream,
+    /// leaving Nagle's algorithm enabled by default, which can add latency when
+    /// interacting with TCP delayed ACKs.
     ///
     /// # Cancel safety
     ///
