@@ -368,7 +368,7 @@ impl Spawner {
         let fn_size = size_of::<F>();
         let (join_handle, spawn_result) = if AutoBox::<F>::SHOULD_BOX {
             self.spawn_blocking_inner(
-                Box::new(func),
+                AutoBox::box_fn_once(func),
                 Mandatory::NonMandatory,
                 SpawnMeta::new_unnamed(fn_size),
                 rt,
@@ -407,7 +407,7 @@ impl Spawner {
             let fn_size = size_of::<F>();
             let (join_handle, spawn_result) = if AutoBox::<F>::SHOULD_BOX {
                 self.spawn_blocking_inner(
-                    Box::new(func),
+                    AutoBox::box_fn_once(func),
                     Mandatory::Mandatory,
                     SpawnMeta::new_unnamed(fn_size),
                     rt,

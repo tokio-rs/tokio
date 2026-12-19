@@ -661,6 +661,90 @@ cfg_rt! {
     impl<T> AutoBox<T> {
         /// `true` if a value of type `T` is larger than [`BOX_FUTURE_THRESHOLD`].
         pub(crate) const SHOULD_BOX: bool = size_of::<T>() > BOX_FUTURE_THRESHOLD;
+
+        /// Boxes a `Send` future. In debug builds, type-erases the future so
+        /// large tasks with the same output type share a single task harness.
+        #[cfg(debug_assertions)]
+        pub(crate) fn box_send(
+            future: T,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = T::Output> + Send>>
+        where
+            T: std::future::Future + Send + 'static,
+        {
+            Box::pin(future)
+        }
+
+        /// Boxes a `Send` future without type erasure in release builds.
+        #[cfg(not(debug_assertions))]
+        pub(crate) fn box_send(future: T) -> std::pin::Pin<Box<T>>
+        where
+            T: std::future::Future + Send + 'static,
+        {
+            Box::pin(future)
+        }
+
+        /// Boxes a `!Send` future. In debug builds, type-erases the future so
+        /// large local tasks with the same output type share a single harness.
+        #[cfg(debug_assertions)]
+        pub(crate) fn box_local(
+            future: T,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = T::Output>>>
+        where
+            T: std::future::Future + 'static,
+        {
+            Box::pin(future)
+        }
+
+        /// Boxes a `!Send` future without type erasure in release builds.
+        #[cfg(not(debug_assertions))]
+        pub(crate) fn box_local(future: T) -> std::pin::Pin<Box<T>>
+        where
+            T: std::future::Future + 'static,
+        {
+            Box::pin(future)
+        }
+
+        /// Boxes a non-`'static` future for `block_on`. Type-erased in debug
+        /// builds to reduce monomorphization.
+        #[cfg(debug_assertions)]
+        pub(crate) fn box_borrowed<'a>(
+            future: T,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = T::Output> + 'a>>
+        where
+            T: std::future::Future + 'a,
+        {
+            Box::pin(future)
+        }
+
+        /// Boxes a non-`'static` future for `block_on` without type erasure in
+        /// release builds.
+        #[cfg(not(debug_assertions))]
+        pub(crate) fn box_borrowed<'a>(future: T) -> std::pin::Pin<Box<T>>
+        where
+            T: std::future::Future + 'a,
+        {
+            Box::pin(future)
+        }
+
+        /// Boxes a `FnOnce` closure for `spawn_blocking`. Type-erased in debug
+        /// builds to reduce monomorphization.
+        #[cfg(debug_assertions)]
+        pub(crate) fn box_fn_once<R>(func: T) -> Box<dyn FnOnce() -> R + Send>
+        where
+            T: FnOnce() -> R + Send + 'static,
+        {
+            Box::new(func)
+        }
+
+        /// Boxes a `FnOnce` closure for `spawn_blocking` without type erasure
+        /// in release builds.
+        #[cfg(not(debug_assertions))]
+        pub(crate) fn box_fn_once<R>(func: T) -> Box<T>
+        where
+            T: FnOnce() -> R + Send + 'static,
+        {
+            Box::new(func)
+        }
     }
 
     mod thread_id;

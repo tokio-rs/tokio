@@ -201,7 +201,7 @@ impl Handle {
     {
         let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
-            self.spawn_named(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
+            self.spawn_named(AutoBox::box_send(future), SpawnMeta::new_unnamed(fut_size))
         } else {
             self.spawn_named(future, SpawnMeta::new_unnamed(fut_size))
         }
@@ -342,7 +342,7 @@ impl Handle {
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
-            self.block_on_inner(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
+            self.block_on_inner(AutoBox::box_borrowed(future), SpawnMeta::new_unnamed(fut_size))
         } else {
             self.block_on_inner(future, SpawnMeta::new_unnamed(fut_size))
         }
