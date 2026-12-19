@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::mem::ManuallyDrop;
+use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use std::task::Poll::{Pending, Ready};
@@ -65,9 +66,6 @@ pub(crate) struct Handle {
 struct Core {
     /// Scheduler run queue
     tasks: VecDeque<Notified>,
-
-    /// Deferred wakes travel with the core if a poll hook unwinds.
-    defer: Defer,
 
     /// Current tick
     tick: u32,
@@ -191,7 +189,6 @@ impl CurrentThread {
 
         let core = AtomicCell::new(Some(Box::new(Core {
             tasks: VecDeque::with_capacity(INITIAL_CAPACITY),
-            defer: Defer::new(),
             tick: 0,
             driver: Some(driver),
             metrics: MetricsBatch::new(&handle.shared.worker_metrics),
@@ -255,8 +252,8 @@ impl CurrentThread {
         Some(CoreGuard {
             context: scheduler::Context::CurrentThread(Context {
                 handle: handle.clone(),
-                defer: core.defer.take(),
                 core: RefCell::new(Some(core)),
+                defer: Defer::new(),
             }),
             scheduler: self,
         })
@@ -931,11 +928,6 @@ impl CoreGuard<'_> {
                     core = c;
 
                     if let Ready(v) = res {
-                        // Deliver deferred wakes rather than carrying them
-                        // to a later call.
-                        if !context.defer.is_empty() {
-                            core = context.park_yield(core, handle);
-                        }
                         return (core, Some(v));
                     }
                 }
@@ -1005,12 +997,32 @@ impl CoreGuard<'_> {
         // Remove `core` from `context` to pass into the closure.
         let core = context.core.borrow_mut().take().expect("core missing");
 
-        // Call the closure and place `core` back
-        let (core, ret) = context::set_scheduler(&self.context, || f(core, context));
+        // Call the closure and place `core` back.
+        let ret = context::set_scheduler(&self.context, || {
+            let res = panic::catch_unwind(AssertUnwindSafe(|| f(core, context)));
 
-        *context.core.borrow_mut() = Some(core);
+            let ret = match res {
+                Ok((core, ret)) => {
+                    *context.core.borrow_mut() = Some(core);
+                    Ok(ret)
+                }
+                Err(panic) => Err(panic),
+            };
 
-        ret
+            // Deliver any deferred wakes before leaving the scheduler context,
+            // including when `f` panicked (e.g., from a poll hook). Catching
+            // `f`'s panic ensures we are not actively unwinding during `wake`.
+            context.defer.wake();
+
+            ret
+        });
+
+        drop(self);
+
+        match ret {
+            Ok(ret) => ret,
+            Err(panic) => panic::resume_unwind(panic),
+        }
     }
 }
 
@@ -1018,9 +1030,7 @@ impl Drop for CoreGuard<'_> {
     fn drop(&mut self) {
         let context = self.context.expect_current_thread();
 
-        if let Some(mut core) = context.core.borrow_mut().take() {
-            core.defer = context.defer.take();
-
+        if let Some(core) = context.core.borrow_mut().take() {
             // Replace old scheduler back into the state to allow
             // other threads to pick it up and drive it.
             self.scheduler.core.set(core);
