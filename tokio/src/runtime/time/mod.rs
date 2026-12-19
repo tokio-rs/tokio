@@ -281,6 +281,41 @@ impl Driver {
 }
 
 impl Handle {
+    cfg_event_loop! {
+        /// Time until the wheel's next expiration, if any timer is registered.
+        ///
+        /// This is the host's wait, so it becomes `next_wake`, the bound a
+        /// timer registered from another thread is compared against to
+        /// decide on an unpark. A cancel since the last park may have moved
+        /// the wheel's next expiration past the `next_wake` that park
+        /// recorded, and a native runtime's thread wakes by it anyway; the
+        /// host only wakes by what it is told here.
+        pub(crate) fn next_timeout(&self, clock: &Clock) -> Option<Duration> {
+            let mut lock = self.inner.lock();
+            let next = lock.wheel.next_expiration_time();
+            lock.next_wake =
+                next.map(|t| NonZeroU64::new(t).unwrap_or_else(|| NonZeroU64::new(1).unwrap()));
+            drop(lock);
+            Some(self.time_source().duration_until_tick(next?, clock.now()))
+        }
+
+        /// Takes the wait for the next timer on a paused clock as a park
+        /// does, by advancing the clock to it, and fires what is then due.
+        #[cfg(feature = "test-util")]
+        pub(crate) fn auto_advance(&self, clock: &Clock) {
+            if clock.state() != ClockState::Paused {
+                return;
+            }
+            let Some(duration) = self.next_timeout(clock) else {
+                return;
+            };
+            // An error is a clock resumed since, which has a wait again.
+            if clock.advance(duration).is_ok() {
+                self.process(clock);
+            }
+        }
+    }
+
     pub(self) fn process(&self, clock: &Clock) {
         let now = self.time_source().now(clock);
 
