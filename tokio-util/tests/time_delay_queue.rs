@@ -986,6 +986,62 @@ async fn wake_after_clear() {
     assert!(assert_ready!(poll!(queue)).is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn insert_after_idle_longer_than_wheel() {
+    // A queue left empty for longer than the wheel spans (2^36 ms) must
+    // still accept a short timeout and fire it on time.
+    let mut queue = task::spawn(DelayQueue::new());
+    for _ in 0..2 {
+        tokio::time::advance(ms(1 << 35)).await;
+    }
+
+    queue.insert("foo", ms(1));
+    assert_pending!(poll!(queue));
+
+    sleep(ms(1)).await;
+
+    assert!(queue.is_woken());
+    let entry = assert_ready_some!(poll!(queue));
+    assert_eq!(*entry.get_ref(), "foo");
+}
+
+#[tokio::test(start_paused = true)]
+async fn insert_after_clear_on_queue_older_than_wheel() {
+    // `clear` empties the wheel; a queue that has existed for longer than
+    // the wheel spans (2^36 ms) must still accept a short timeout after it.
+    let mut queue = task::spawn(DelayQueue::new());
+    for _ in 0..2 {
+        tokio::time::advance(ms(1 << 35)).await;
+        queue.insert("old", ms(0));
+        assert_ready_some!(poll!(queue));
+    }
+
+    queue.clear();
+    queue.insert("foo", ms(1));
+    assert_pending!(poll!(queue));
+
+    sleep(ms(1)).await;
+
+    assert!(queue.is_woken());
+    let entry = assert_ready_some!(poll!(queue));
+    assert_eq!(*entry.get_ref(), "foo");
+}
+
+#[tokio::test(start_paused = true)]
+async fn remove_after_insert_into_idle_queue_older_than_wheel() {
+    // Removing the only item inserted into a queue left empty for longer
+    // than the wheel spans (2^36 ms), then polling, must not panic.
+    let mut queue = task::spawn(DelayQueue::new());
+    for _ in 0..2 {
+        tokio::time::advance(ms(1 << 35)).await;
+    }
+
+    let key = queue.insert("foo", ms(1));
+    queue.remove(&key);
+
+    assert!(assert_ready!(poll!(queue)).is_none());
+}
+
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
