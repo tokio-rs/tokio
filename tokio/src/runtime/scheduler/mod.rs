@@ -62,6 +62,20 @@ impl Handle {
             Handle::Disabled => unreachable!(),
         }
     }
+
+    #[cfg(feature = "time")]
+    pub(crate) fn unpark_timer(&self) {
+        match *self {
+            #[cfg(feature = "rt")]
+            Handle::CurrentThread(ref h) => h.unpark(),
+
+            #[cfg(feature = "rt-multi-thread")]
+            Handle::MultiThread(ref h) => h.driver.io.unpark(),
+
+            #[cfg(not(feature = "rt"))]
+            Handle::Disabled => unreachable!(),
+        }
+    }
 }
 
 cfg_rt! {
@@ -278,7 +292,6 @@ cfg_rt! {
             match_flavor!(self, Context(context) => context.defer(waker));
         }
 
-        #[cfg(tokio_unstable)]
         pub(crate) fn worker_index(&self) -> Option<usize> {
             match self {
                 Context::CurrentThread(_) => Some(0),

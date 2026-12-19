@@ -281,6 +281,7 @@ cfg_io_util! {
         /// [`ErrorKind::UnexpectedEof`]. The contents of `buf` are unspecified
         /// in this case.
         ///
+        /// Errors of kind [`std::io::ErrorKind::Interrupted`] are retried.
         /// If any other read error is encountered then the operation
         /// immediately returns. The contents of `buf` are unspecified in this
         /// case.
@@ -636,7 +637,7 @@ cfg_io_util! {
             /// ```
             fn read_u64(&mut self) -> ReadU64;
 
-            /// Reads an signed 64-bit integer in big-endian order from the
+            /// Reads a signed 64-bit integer in big-endian order from the
             /// underlying reader.
             ///
             /// Equivalent to:
@@ -725,7 +726,7 @@ cfg_io_util! {
             /// ```
             fn read_u128(&mut self) -> ReadU128;
 
-            /// Reads an signed 128-bit integer in big-endian order from the
+            /// Reads a signed 128-bit integer in big-endian order from the
             /// underlying reader.
             ///
             /// Equivalent to:
@@ -1079,7 +1080,7 @@ cfg_io_util! {
             /// ```
             fn read_u64_le(&mut self) -> ReadU64Le;
 
-            /// Reads an signed 64-bit integer in little-endian order from the
+            /// Reads a signed 64-bit integer in little-endian order from the
             /// underlying reader.
             ///
             /// Equivalent to:
@@ -1168,7 +1169,7 @@ cfg_io_util! {
             /// ```
             fn read_u128_le(&mut self) -> ReadU128Le;
 
-            /// Reads an signed 128-bit integer in little-endian order from the
+            /// Reads a signed 128-bit integer in little-endian order from the
             /// underlying reader.
             ///
             /// Equivalent to:
@@ -1321,7 +1322,8 @@ cfg_io_util! {
         ///
         /// # Errors
         ///
-        /// If a read error is encountered then the `read_to_end` operation
+        /// Errors of kind [`std::io::ErrorKind::Interrupted`] are retried.
+        /// If another read error is encountered then the `read_to_end` operation
         /// immediately completes. Any bytes which have already been read will
         /// be appended to `buf`.
         ///

@@ -38,8 +38,8 @@
 //! ```no_run
 //! # #[cfg(not(target_family = "wasm"))]
 //! # {
-//! use tokio::io::{self, AsyncReadExt};
 //! use tokio::fs::File;
+//! use tokio::io::{self, AsyncReadExt};
 //!
 //! #[tokio::main]
 //! async fn main() -> io::Result<()> {
@@ -78,8 +78,8 @@
 //! ```no_run
 //! # #[cfg(not(target_family = "wasm"))]
 //! # {
-//! use tokio::io::{self, BufReader, AsyncBufReadExt};
 //! use tokio::fs::File;
+//! use tokio::io::{self, AsyncBufReadExt, BufReader};
 //!
 //! #[tokio::main]
 //! async fn main() -> io::Result<()> {
@@ -103,8 +103,8 @@
 //! ```no_run
 //! # #[cfg(not(target_family = "wasm"))]
 //! # {
-//! use tokio::io::{self, BufWriter, AsyncWriteExt};
 //! use tokio::fs::File;
+//! use tokio::io::{self, AsyncWriteExt, BufWriter};
 //!
 //! #[tokio::main]
 //! async fn main() -> io::Result<()> {
@@ -117,7 +117,6 @@
 //!
 //!         // Flush the buffer before it goes out of scope.
 //!         writer.flush().await?;
-//!
 //!     } // Unless flushed or shut down, the contents of the buffer is discarded on drop.
 //!
 //!     Ok(())
@@ -257,7 +256,10 @@ cfg_net_unix! {
 
     pub mod unix {
         //! Asynchronous IO structures specific to Unix-like operating systems.
-        pub use super::async_fd::{AsyncFd, AsyncFdTryNewError, AsyncFdReadyGuard, AsyncFdReadyMutGuard, TryIoError};
+        pub use super::async_fd::{AsyncFd, AsyncFdRegisterError, AsyncFdReadyGuard, AsyncFdReadyMutGuard, TryIoError};
+        #[doc(hidden)]
+        #[allow(deprecated)]
+        pub use super::async_fd::AsyncFdTryNewError;
     }
 }
 
@@ -299,6 +301,7 @@ cfg_io_blocking! {
     mod sys {
         // TODO: don't rename
         pub(crate) use crate::blocking::spawn_blocking as run;
+        pub(crate) use crate::blocking::spawn_mandatory_blocking;
         pub(crate) use crate::blocking::JoinHandle as Blocking;
     }
 }

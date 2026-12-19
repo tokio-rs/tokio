@@ -94,20 +94,19 @@ async fn err_abort_early() {
 #[cfg(target_pointer_width = "64")]
 fn try_join_size() {
     use futures::future;
-    use std::mem;
 
     let fut = async {
         let ready = future::ready(ok(0i32));
         tokio::try_join!(ready)
     };
-    assert_eq!(mem::size_of_val(&fut), 32);
+    assert_eq!(size_of_val(&fut), 32);
 
     let fut = async {
         let ready1 = future::ready(ok(0i32));
         let ready2 = future::ready(ok(0i32));
         tokio::try_join!(ready1, ready2)
     };
-    assert_eq!(mem::size_of_val(&fut), 48);
+    assert_eq!(size_of_val(&fut), 48);
 }
 
 fn ok<T>(val: T) -> Result<T, ()> {
@@ -226,20 +225,19 @@ async fn futures_are_polled_in_order_in_biased_mode() {
 #[cfg(target_pointer_width = "64")]
 fn try_join_size_biased() {
     use futures::future;
-    use std::mem;
 
     let fut = async {
         let ready = future::ready(ok(0i32));
         tokio::try_join!(biased; ready)
     };
-    assert_eq!(mem::size_of_val(&fut), 24);
+    assert_eq!(size_of_val(&fut), 24);
 
     let fut = async {
         let ready1 = future::ready(ok(0i32));
         let ready2 = future::ready(ok(0i32));
         tokio::try_join!(biased; ready1, ready2)
     };
-    assert_eq!(mem::size_of_val(&fut), 40);
+    assert_eq!(size_of_val(&fut), 40);
 }
 
 #[tokio::test]
@@ -266,4 +264,40 @@ async fn caller_names_const_count() {
     // This passing demonstrates that the const in the macro is
     // not shadowing the caller-specified COUNT value
     assert_eq!(2, res);
+}
+
+// Regression test for: https://github.com/tokio-rs/tokio/issues/7031
+// An uninhabited `Ok` or error type must not trigger `unreachable_code`
+// in the caller.
+#[deny(unreachable_code)]
+#[maybe_tokio_test]
+async fn uninhabited_ok_type() {
+    let res = tokio::try_join!(async { Err::<Infallible, _>(1) }, async { Ok(2) });
+    assert_eq!(res, Err(1));
+
+    let res = tokio::try_join!(biased; async { Err::<Infallible, _>(1) }, async { Ok(2) });
+    assert_eq!(res, Err(1));
+
+    let res = tokio::try_join!(async { Ok::<_, i32>(1) }, async { Err::<Infallible, _>(2) });
+    assert_eq!(res, Err(2));
+
+    let res =
+        tokio::try_join!(biased; async { Ok::<_, i32>(1) }, async { Err::<Infallible, _>(2) });
+    assert_eq!(res, Err(2));
+
+    let res = tokio::try_join!(async { Err::<Infallible, i32>(1) });
+    assert_eq!(res, Err(1));
+}
+
+#[deny(unreachable_code)]
+#[maybe_tokio_test]
+async fn uninhabited_err_type() {
+    let res = tokio::try_join!(async { Ok::<_, Infallible>(1) }, async { Ok(2) });
+    assert_eq!(res, Ok((1, 2)));
+
+    let res = tokio::try_join!(biased; async { Ok::<_, Infallible>(1) }, async { Ok(2) });
+    assert_eq!(res, Ok((1, 2)));
+
+    let res = tokio::try_join!(async { Ok::<_, Infallible>(1) });
+    assert_eq!(res, Ok((1,)));
 }

@@ -132,6 +132,10 @@ pin_project! {
     /// use it with [`select!`] or by calling `poll`, you have to pin it first.
     /// If you use it with `.await`, this does not apply.
     ///
+    /// `Sleep` is safe to poll after completion. Polling a completed `Sleep` does
+    /// not panic and is idempotent, but may spuriously return `Poll::Pending`
+    /// and register the current task for wakeup.
+    ///
     /// # Examples
     ///
     /// Wait 100ms and print "100 ms have elapsed".
@@ -338,6 +342,8 @@ impl Sleep {
         *this.deadline = deadline;
 
         let handle = this.driver;
+        let time_source = handle.driver().time().time_source();
+        let deadline = time_source.deadline_to_tick(deadline);
 
         #[cfg(all(tokio_unstable, feature = "tracing"))]
         {
@@ -350,12 +356,10 @@ impl Sleep {
                 tracing::trace_span!("runtime.resource.async_op.poll");
 
             let clock = handle.driver().clock();
-            let time_source = handle.driver().time().time_source();
             let now = time_source.now(clock);
-            let tick = time_source.deadline_to_tick(deadline);
             tracing::trace!(
                 target: "runtime::resource::state_update",
-                duration = tick.saturating_sub(now),
+                duration = deadline.saturating_sub(now),
                 duration.unit = "ms",
                 duration.op = "override",
             );
@@ -371,17 +375,12 @@ impl Sleep {
         }
     }
 
-    /// Resets the `Sleep` instance to a new deadline.
-    ///
-    /// Unlike [`reset`][Self::reset], this __removes__ the internal timer.
-    pub(super) fn reset_without_timer(self: Pin<&mut Self>, deadline: Instant) {
-        let mut this = self.project();
-        *this.deadline = deadline;
-        this.timer.set(None);
+    pub(super) fn set_deadline(self: Pin<&mut Self>, deadline: Instant) {
+        *self.project().deadline = deadline;
     }
 
     fn poll_elapsed(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Result<(), Error>> {
-        ready!(crate::trace::trace_leaf());
+        ready!(crate::trace::trace_leaf(cx));
         let mut this = self.project();
 
         #[cfg(all(tokio_unstable, feature = "tracing"))]
@@ -405,25 +404,25 @@ impl Sleep {
             Some(timer) => timer,
             None => {
                 let handle = this.driver;
+                let time_source = handle.driver().time().time_source();
+                let deadline = time_source.deadline_to_tick(*this.deadline);
 
                 #[cfg(all(tokio_unstable, feature = "tracing"))]
                 {
                     let clock = handle.driver().clock();
-                    let time_source = handle.driver().time().time_source();
                     let now = time_source.now(clock);
-                    let tick = time_source.deadline_to_tick(*this.deadline);
                     tracing::trace!(
                         target: "runtime::resource::state_update",
-                        duration = tick.saturating_sub(now),
+                        duration = deadline.saturating_sub(now),
                         duration.unit = "ms",
                         duration.op = "override",
                     );
                 }
 
-                let timer = Timer::new(handle.clone(), *this.deadline);
+                let timer = Timer::new(handle.clone(), deadline);
                 this.timer.set(Some(timer));
                 let mut timer = this.timer.as_pin_mut().unwrap();
-                timer.as_mut().init(*this.deadline);
+                timer.as_mut().init(deadline);
                 timer
             }
         };

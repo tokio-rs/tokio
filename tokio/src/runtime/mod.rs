@@ -167,8 +167,10 @@
 //! The multi-thread scheduler executes futures on a _thread pool_, using a
 //! work-stealing strategy. By default, it will start a worker thread for each
 //! CPU core available on the system. This tends to be the ideal configuration
-//! for most applications. The multi-thread scheduler requires the `rt-multi-thread`
-//! feature flag, and is selected by default:
+//! for most applications, but see the docs of
+//! [`std::thread::available_parallelism`] for caveats. The multi-thread
+//! scheduler requires the `rt-multi-thread` feature flag, and is selected by
+//! default:
 //! ```
 //! # #[cfg(not(target_family = "wasm"))]
 //! # {
@@ -219,6 +221,9 @@
 //! - A [`LocalSet`](crate::task::LocalSet) only executes local tasks spawned on
 //!   it when the `LocalSet` is `.awaited` or otherwise driven using one of its
 //!   methods for this purpose.
+//! - Under `tokio_unstable`, the [`event_loop`] module may be used to manually
+//!   drive the runtime, for example from within an existing loop such as libuv,
+//!   a GUI toolkit, or another reactor.
 //!
 //! Please be aware that [`Handle::block_on`] does not drive the runtime.
 //! There must be at least one call to [`Runtime::block_on`] when using the current
@@ -418,6 +423,9 @@ pub(crate) mod context;
 
 pub(crate) mod park;
 
+#[cfg(all(target_os = "emscripten", not(target_feature = "atomics")))]
+pub(crate) mod jspi;
+
 pub(crate) mod driver;
 
 pub(crate) mod scheduler;
@@ -444,8 +452,6 @@ cfg_time! {
     #[cfg(all(tokio_unstable, feature = "rt-multi-thread"))]
     pub(crate) mod time_alt;
 
-    use crate::time::Instant;
-
     use std::task::{Context, Poll};
     use std::pin::Pin;
 
@@ -460,7 +466,7 @@ cfg_time! {
     impl Timer {
         #[cfg_attr(not(all(tokio_unstable, feature = "rt-multi-thread")), allow(unused_variables))]
         #[track_caller]
-        pub(crate) fn new(handle: scheduler::Handle, deadline: Instant) -> Self {
+        pub(crate) fn new(handle: scheduler::Handle, deadline: u64) -> Self {
             match handle.timer_flavor() {
                 TimerFlavor::Traditional => {
                     Timer::Traditional(time::TimerEntry::new(handle))
@@ -472,7 +478,7 @@ cfg_time! {
             }
         }
 
-        pub(crate) fn init(self: Pin<&mut Self>, deadline: Instant) {
+        pub(crate) fn init(self: Pin<&mut Self>, deadline: u64) {
             // Safety: we never move the inner entries.
             let this = unsafe { self.get_unchecked_mut() };
             match this {
@@ -494,7 +500,7 @@ cfg_time! {
         }
 
         #[cfg_attr(not(all(tokio_unstable, feature = "rt-multi-thread")), allow(unused_variables))]
-        pub(crate) fn reset(self: Pin<&mut Self>, handle: scheduler::Handle, deadline: Instant) {
+        pub(crate) fn reset(self: Pin<&mut Self>, handle: scheduler::Handle, deadline: u64) {
             // Safety: we never move the inner entries.
             let this = unsafe { self.get_unchecked_mut() };
             match this {
@@ -549,12 +555,9 @@ cfg_rt! {
         pub(crate) use blocking::Mandatory;
     }
 
-    cfg_fs! {
-        // Non-pthread emscripten uses the inline shim in `crate::blocking`.
-        #[cfg_attr(
-            all(target_os = "emscripten", not(target_feature = "atomics")),
-            allow(unused_imports)
-        )]
+    cfg_io_blocking! {
+        // Emscripten uses the inline shim in `crate::blocking`.
+        #[cfg_attr(target_os = "emscripten", allow(unused_imports))]
         pub(crate) use blocking::spawn_mandatory_blocking;
     }
 
@@ -563,43 +566,45 @@ cfg_rt! {
     cfg_unstable! {
         pub use self::builder::UnhandledPanic;
         pub use crate::util::rand::RngSeed;
+    }
 
-        /// Returns the index of the current worker thread, if called from a
-        /// runtime worker thread.
-        ///
-        /// The returned value is a 0-based index matching the worker indices
-        /// used by [`RuntimeMetrics`] methods such as
-        /// [`worker_total_busy_duration`](RuntimeMetrics::worker_total_busy_duration).
-        ///
-        /// Returns `None` when called from outside a runtime worker thread
-        /// (for example, from a blocking thread or a non-Tokio thread). On the
-        /// multi-thread runtime, the thread that calls [`Runtime::block_on`] is
-        /// not a worker thread, so this also returns `None` there.
-        ///
-        /// For the current-thread runtime and [`LocalRuntime`], this always
-        /// returns `Some(0)` (including inside `block_on`, since the calling
-        /// thread *is* the worker thread).
-        ///
-        /// Note that the result may change across `.await` points, as the
-        /// task may be moved to a different worker thread by the scheduler.
-        ///
-        /// # Examples
-        ///
-        /// ```
-        /// # #[cfg(not(target_family = "wasm"))]
-        /// # {
-        /// #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
-        /// async fn main() {
-        ///     let index = tokio::spawn(async {
-        ///         tokio::runtime::worker_index()
-        ///     }).await.unwrap();
-        ///     println!("Task ran on worker {:?}", index);
-        /// }
-        /// # }
-        /// ```
-        pub fn worker_index() -> Option<usize> {
-            context::worker_index()
-        }
+    /// Returns the index of the current worker thread, if called from a
+    /// runtime worker thread.
+    ///
+    /// The returned value is a 0-based index matching the worker indices
+    /// used by [`RuntimeMetrics`] methods such as
+    /// [`worker_total_busy_duration`](RuntimeMetrics::worker_total_busy_duration).
+    ///
+    /// Returns `None` when called from outside a runtime worker thread
+    /// (for example, from a blocking thread or a non-Tokio thread). On the
+    /// multi-thread runtime, the thread that calls [`Runtime::block_on`] is
+    /// not a worker thread, so this also returns `None` there.
+    ///
+    /// For the current-thread runtime, this returns `Some(0)` when called from
+    /// the thread that currently owns the runtime driver. If multiple threads
+    /// call [`Runtime::block_on`] concurrently, calls on threads that do not
+    /// own the driver return `None`. A [`LocalRuntime`] can only be driven from
+    /// its owning thread, so calls inside `block_on` always return `Some(0)`.
+    ///
+    /// Note that the result may change across `.await` points, as the
+    /// task may be moved to a different worker thread by the scheduler.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(not(target_family = "wasm"))]
+    /// # {
+    /// #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
+    /// async fn main() {
+    ///     let index = tokio::spawn(async {
+    ///         tokio::runtime::worker_index()
+    ///     }).await.unwrap();
+    ///     println!("Task ran on worker {:?}", index);
+    /// }
+    /// # }
+    /// ```
+    pub fn worker_index() -> Option<usize> {
+        context::worker_index()
     }
 
     cfg_taskdump! {
@@ -623,6 +628,10 @@ cfg_rt! {
 
     mod local_runtime;
     pub use local_runtime::{LocalRuntime, LocalOptions};
+
+    cfg_event_loop! {
+        pub mod event_loop;
+    }
 
     mod id;
     pub use id::Id;
@@ -651,7 +660,7 @@ cfg_rt! {
 
     impl<T> AutoBox<T> {
         /// `true` if a value of type `T` is larger than [`BOX_FUTURE_THRESHOLD`].
-        pub(crate) const SHOULD_BOX: bool = std::mem::size_of::<T>() > BOX_FUTURE_THRESHOLD;
+        pub(crate) const SHOULD_BOX: bool = size_of::<T>() > BOX_FUTURE_THRESHOLD;
     }
 
     mod thread_id;

@@ -401,7 +401,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::error::Error as StdError;
 use std::io::{self, Cursor};
-use std::{cmp, fmt, mem};
+use std::{cmp, fmt};
 
 /// Configure length delimited `LengthDelimitedCodec`s.
 ///
@@ -534,11 +534,7 @@ impl LengthDelimitedCodec {
             let n = n as usize;
 
             // Adjust `n` with bounds checking
-            let n = if self.builder.length_adjustment < 0 {
-                n.checked_sub(-self.builder.length_adjustment as usize)
-            } else {
-                n.checked_add(self.builder.length_adjustment as usize)
-            };
+            let n = n.checked_add_signed(self.builder.length_adjustment);
 
             // Error handling
             match n {
@@ -551,6 +547,17 @@ impl LengthDelimitedCodec {
                 }
             }
         };
+
+        // Reject the frame if the frame ends before its own length field.
+        //
+        // In the worst case, this can lead to infinite loops if not
+        // rejected.
+        if n.saturating_add(self.builder.get_num_skip()) < head_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the frame is shorter than its own length field",
+            ));
+        }
 
         src.advance(self.builder.get_num_skip());
 
@@ -601,6 +608,16 @@ impl Decoder for LengthDelimitedCodec {
             None => Ok(None),
         }
     }
+
+    fn decode_eof(&mut self, src: &mut BytesMut) -> io::Result<Option<BytesMut>> {
+        match self.decode(src)? {
+            Some(frame) => Ok(Some(frame)),
+            // The head has been consumed, so an empty buffer does not mean the
+            // stream ended on a frame boundary: the payload is still missing.
+            None if src.is_empty() && matches!(self.state, DecodeState::Head) => Ok(None),
+            None => Err(io::Error::other("bytes remaining on stream")),
+        }
+    }
 }
 
 impl Encoder<&[u8]> for LengthDelimitedCodec {
@@ -617,10 +634,9 @@ impl Encoder<&[u8]> for LengthDelimitedCodec {
         }
 
         // Adjust `n` with bounds checking
-        let n = if self.builder.length_adjustment < 0 {
-            n.checked_add(-self.builder.length_adjustment as usize)
-        } else {
-            n.checked_sub(self.builder.length_adjustment as usize)
+        let n = match self.builder.length_adjustment.checked_neg() {
+            Some(adjustment) => n.checked_add_signed(adjustment),
+            None => n.checked_add(isize::MIN.unsigned_abs()),
         };
 
         let n = n.ok_or_else(|| {
@@ -864,7 +880,7 @@ impl Builder {
     /// # pub fn main() {}
     /// ```
     pub fn length_field_type<T: builder::LengthFieldType>(&mut self) -> &mut Self {
-        self.length_field_length(mem::size_of::<T>())
+        self.length_field_length(size_of::<T>())
     }
 
     /// Sets the number of bytes used to represent the length field

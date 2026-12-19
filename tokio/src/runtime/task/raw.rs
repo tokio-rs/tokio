@@ -3,9 +3,7 @@
 // * This module is doing the low-level task management that requires tons of unsafe
 //   operations.
 // * Excessive `unsafe {}` blocks hurt readability significantly.
-// TODO: replace with `#[expect(unsafe_op_in_unsafe_fn)]` after bumpping
-// the MSRV to 1.81.0.
-#![allow(unsafe_op_in_unsafe_fn)]
+#![expect(unsafe_op_in_unsafe_fn)]
 
 use crate::future::Future;
 use crate::runtime::task::core::{Core, Trailer};
@@ -86,34 +84,31 @@ impl<T: Future, S: Schedule> OffsetHelper<T, S> {
     // inside `get_trailer_offset` because trait bounds on generic parameters
     // of const fn are unstable on our MSRV.
     const TRAILER_OFFSET: usize = get_trailer_offset(
-        std::mem::size_of::<Header>(),
-        std::mem::size_of::<Core<T, S>>(),
-        std::mem::align_of::<Core<T, S>>(),
-        std::mem::align_of::<Trailer>(),
+        size_of::<Header>(),
+        size_of::<Core<T, S>>(),
+        align_of::<Core<T, S>>(),
+        align_of::<Trailer>(),
     );
 
     // The `scheduler` is the first field of `Core`, so it has the same
     // offset as `Core`.
-    const SCHEDULER_OFFSET: usize = get_core_offset(
-        std::mem::size_of::<Header>(),
-        std::mem::align_of::<Core<T, S>>(),
-    );
+    const SCHEDULER_OFFSET: usize = get_core_offset(size_of::<Header>(), align_of::<Core<T, S>>());
 
     const ID_OFFSET: usize = get_id_offset(
-        std::mem::size_of::<Header>(),
-        std::mem::align_of::<Core<T, S>>(),
-        std::mem::size_of::<S>(),
-        std::mem::align_of::<Id>(),
+        size_of::<Header>(),
+        align_of::<Core<T, S>>(),
+        size_of::<S>(),
+        align_of::<Id>(),
     );
 
     #[cfg(tokio_unstable)]
     const SPAWN_LOCATION_OFFSET: usize = get_spawn_location_offset(
-        std::mem::size_of::<Header>(),
-        std::mem::align_of::<Core<T, S>>(),
-        std::mem::size_of::<S>(),
-        std::mem::align_of::<Id>(),
-        std::mem::size_of::<Id>(),
-        std::mem::align_of::<&'static Location<'static>>(),
+        size_of::<Header>(),
+        align_of::<Core<T, S>>(),
+        size_of::<S>(),
+        align_of::<Id>(),
+        size_of::<Id>(),
+        align_of::<&'static Location<'static>>(),
     );
 }
 
@@ -240,12 +235,6 @@ impl RawTask {
 
     pub(super) fn header_ptr(&self) -> NonNull<Header> {
         self.ptr
-    }
-
-    cfg_taskdump! {
-        pub(super) fn header_ptr_ref(&self) -> &NonNull<Header> {
-            &self.ptr
-        }
     }
 
     pub(super) fn trailer_ptr(&self) -> NonNull<Trailer> {

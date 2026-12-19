@@ -14,9 +14,7 @@
 // * This module is doing the low-level task management that requires tons of unsafe
 //   operations.
 // * Excessive `unsafe {}` blocks hurt readability significantly.
-// TODO: replace with `#[expect(unsafe_op_in_unsafe_fn)]` after bumpping
-// the MSRV to 1.81.0.
-#![allow(unsafe_op_in_unsafe_fn)]
+#![expect(unsafe_op_in_unsafe_fn)]
 
 use crate::future::Future;
 use crate::loom::cell::UnsafeCell;
@@ -567,10 +565,9 @@ impl Trailer {
         }
     }
 
-    pub(super) unsafe fn set_waker(&self, waker: Option<Waker>) {
-        self.waker.with_mut(|ptr| {
-            *ptr = waker;
-        });
+    pub(super) unsafe fn set_waker(&self, waker: Option<Waker>) -> Option<Waker> {
+        self.waker
+            .with_mut(|ptr| std::mem::replace(&mut *ptr, waker))
     }
 
     pub(super) unsafe fn will_wake(&self, waker: &Waker) -> bool {
@@ -589,5 +586,5 @@ impl Trailer {
 #[test]
 #[cfg(not(loom))]
 fn header_lte_cache_line() {
-    assert!(std::mem::size_of::<Header>() <= 8 * std::mem::size_of::<*const ()>());
+    assert!(size_of::<Header>() <= 8 * size_of::<*const ()>());
 }

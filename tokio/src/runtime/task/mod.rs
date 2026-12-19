@@ -186,6 +186,7 @@ mod error;
 pub use self::error::JoinError;
 
 mod harness;
+pub(crate) use self::harness::catch_unwind;
 use self::harness::Harness;
 
 mod id;
@@ -463,7 +464,7 @@ impl<S: 'static> Task<S> {
     cfg_taskdump! {
         /// Notify the task for task dumping.
         ///
-        /// Returns `None` if the task has already been notified.
+        /// Returns `None` if the task has already been notified or is not idle.
         pub(super) fn notify_for_tracing(&self) -> Option<Notified<S>> {
             if self.as_raw().state().transition_to_notified_for_tracing() {
                 // SAFETY: `transition_to_notified_for_tracing` increments the
@@ -522,15 +523,6 @@ impl<S: Schedule> LocalNotified<S> {
         mem::forget(self);
         raw.poll();
     }
-
-    cfg_taskdump! {
-        /// Returns a `WakerRef` borrowing from this task.
-        ///
-        /// `WakerRef` derefs to `Waker` without bumping the task's refcount.
-        pub(crate) fn waker_ref(&self) -> waker::WakerRef<'_, S> {
-            waker::waker_ref::<S>(self.task.raw.header_ptr_ref())
-        }
-    }
 }
 
 impl<S: Schedule> UnownedTask<S> {
@@ -573,6 +565,15 @@ impl<S: Schedule> UnownedTask<S> {
 
     pub(crate) fn shutdown(self) {
         self.into_task().shutdown();
+    }
+
+    /// Returns a [task ID] that uniquely identifies this task relative to other
+    /// currently spawned tasks.
+    ///
+    /// [task ID]: crate::task::Id
+    pub(crate) fn id(&self) -> crate::task::Id {
+        // Safety: The header pointer is valid.
+        unsafe { Header::get_id(self.raw.header_ptr()) }
     }
 }
 
@@ -674,7 +675,7 @@ mod spawn_location {
     #[cfg(test)]
     #[test]
     fn spawn_location_is_zero_sized() {
-        assert_eq!(std::mem::size_of::<SpawnLocation>(), 0);
+        assert_eq!(size_of::<SpawnLocation>(), 0);
     }
 }
 

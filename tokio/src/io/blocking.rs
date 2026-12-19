@@ -16,6 +16,8 @@ pub(crate) struct Blocking<T> {
     state: State<T>,
     /// `true` if the lower IO layer needs flushing.
     need_flush: bool,
+    /// `true` if operations are spawned with `spawn_mandatory_blocking`.
+    mandatory: bool,
 }
 
 #[derive(Debug)]
@@ -28,6 +30,9 @@ pub(crate) const DEFAULT_MAX_BUF_SIZE: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 enum State<T> {
+    /// Holds `None` if an operation could not be spawned, normally because the
+    /// runtime is shutting down. `inner` is gone in that case, so all further
+    /// operations fail.
     Idle(Option<Buf>),
     Busy(sys::Blocking<(io::Result<usize>, Buf, T)>),
 }
@@ -45,8 +50,42 @@ cfg_io_blocking! {
                 inner: Some(inner),
                 state: State::Idle(Some(Buf::with_capacity(0))),
                 need_flush: false,
+                mandatory: false,
             }
         }
+
+        /// Like `new`, but operations are spawned with
+        /// `spawn_mandatory_blocking`, so an operation that was started before
+        /// the runtime began shutting down still runs.
+        ///
+        /// # Safety
+        ///
+        /// Same as `new`.
+        #[cfg_attr(not(feature = "io-std"), allow(dead_code))]
+        pub(crate) unsafe fn new_mandatory(inner: T) -> Blocking<T> {
+            Blocking {
+                inner: Some(inner),
+                state: State::Idle(Some(Buf::with_capacity(0))),
+                need_flush: false,
+                mandatory: true,
+            }
+        }
+    }
+}
+
+/// Runs `f` on the blocking pool.
+///
+/// Returns `None` if `mandatory` is set and the operation could not be
+/// spawned, normally because the runtime is shutting down.
+fn spawn<F, R>(mandatory: bool, f: F) -> Option<sys::Blocking<R>>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    if mandatory {
+        sys::spawn_mandatory_blocking(f)
+    } else {
+        Some(sys::run(f))
     }
 }
 
@@ -62,7 +101,9 @@ where
         loop {
             match self.state {
                 State::Idle(ref mut buf_cell) => {
-                    let mut buf = buf_cell.take().unwrap();
+                    let Some(mut buf) = buf_cell.take() else {
+                        return Poll::Ready(Err(gone()));
+                    };
 
                     if !buf.is_empty() {
                         buf.copy_to(dst);
@@ -73,11 +114,17 @@ where
                     let mut inner = self.inner.take().unwrap();
 
                     let max_buf_size = cmp::min(dst.remaining(), DEFAULT_MAX_BUF_SIZE);
-                    self.state = State::Busy(sys::run(move || {
-                        // SAFETY: the requirements are satisfied by `Blocking::new`.
+                    let rx = spawn(self.mandatory, move || {
+                        // SAFETY: the caller of `Blocking::new` or `Blocking::new_mandatory`
+                        // promised that `inner` meets the requirements of `read_from`.
                         let res = unsafe { buf.read_from(&mut inner, max_buf_size) };
                         (res, buf, inner)
-                    }));
+                    });
+
+                    let Some(rx) = rx else {
+                        return Poll::Ready(Err(gone()));
+                    };
+                    self.state = State::Busy(rx);
                 }
                 State::Busy(ref mut rx) => {
                     let (res, mut buf, inner) = ready!(Pin::new(rx).poll(cx))?;
@@ -114,19 +161,26 @@ where
         loop {
             match self.state {
                 State::Idle(ref mut buf_cell) => {
-                    let mut buf = buf_cell.take().unwrap();
+                    let Some(mut buf) = buf_cell.take() else {
+                        return Poll::Ready(Err(gone()));
+                    };
 
                     assert!(buf.is_empty());
 
                     let n = buf.copy_from(src, DEFAULT_MAX_BUF_SIZE);
                     let mut inner = self.inner.take().unwrap();
 
-                    self.state = State::Busy(sys::run(move || {
+                    let rx = spawn(self.mandatory, move || {
                         let n = buf.len();
                         let res = buf.write_to(&mut inner).map(|()| n);
 
                         (res, buf, inner)
-                    }));
+                    });
+
+                    let Some(rx) = rx else {
+                        return Poll::Ready(Err(gone()));
+                    };
+                    self.state = State::Busy(rx);
                     self.need_flush = true;
 
                     return Poll::Ready(Ok(n));
@@ -150,13 +204,20 @@ where
                 // The buffer is not used here
                 State::Idle(ref mut buf_cell) => {
                     if need_flush {
-                        let buf = buf_cell.take().unwrap();
+                        let Some(buf) = buf_cell.take() else {
+                            return Poll::Ready(Err(gone()));
+                        };
                         let mut inner = self.inner.take().unwrap();
 
-                        self.state = State::Busy(sys::run(move || {
+                        let rx = spawn(self.mandatory, move || {
                             let res = inner.flush().map(|()| 0);
                             (res, buf, inner)
-                        }));
+                        });
+
+                        let Some(rx) = rx else {
+                            return Poll::Ready(Err(gone()));
+                        };
+                        self.state = State::Busy(rx);
 
                         self.need_flush = false;
                     } else {
@@ -175,8 +236,8 @@ where
         }
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        Poll::Ready(Ok(()))
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        self.poll_flush(cx)
     }
 }
 
@@ -285,9 +346,10 @@ cfg_io_uring! {
         /// for the kernel to write into.
         pub(crate) fn prepare_uring_read(&mut self, max_buf_size: usize) -> (*mut u8, u32) {
             assert!(self.is_empty());
+            let max_buf_size = cmp::min(max_buf_size, u32::MAX as usize);
             self.buf.reserve(max_buf_size);
             let spare = self.buf.spare_capacity_mut();
-            let len = std::cmp::min(spare.len(), max_buf_size);
+            let len = cmp::min(spare.len(), max_buf_size);
             let ptr = spare.as_mut_ptr().cast::<u8>();
             (ptr, len as u32)
         }
@@ -335,5 +397,81 @@ cfg_fs! {
 
             max_buf_size - rem
         }
+    }
+}
+
+fn gone() -> io::Error {
+    io::Error::other(crate::util::error::RUNTIME_SHUTTING_DOWN_ERROR)
+}
+
+#[cfg(all(
+    test,
+    not(loom),
+    not(target_family = "wasm"),
+    feature = "rt",
+    feature = "io-util"
+))]
+mod tests {
+    use super::Blocking;
+    use crate::io::AsyncWriteExt;
+    use std::io::{self, Write};
+    use std::sync::{Arc, Barrier};
+    use tokio_test::assert_pending;
+
+    #[derive(Default)]
+    struct MockWriter {
+        written: Vec<u8>,
+        flush_count: usize,
+        barrier: Option<Arc<Barrier>>,
+    }
+
+    impl Write for MockWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(barrier) = self.barrier.take() {
+                barrier.wait();
+            }
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flush_count += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn shutdown_flushes_in_flight_write() {
+        let rt = crate::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mock = MockWriter {
+            barrier: Some(barrier.clone()),
+            ..Default::default()
+        };
+
+        // SAFETY: `MockWriter` does not implement `Read`.
+        let mut writer = unsafe { Blocking::new(mock) };
+
+        rt.block_on(async {
+            // No writes yet: shutdown should not flush.
+            writer.shutdown().await.unwrap();
+            assert_eq!(writer.inner.as_ref().unwrap().flush_count, 0);
+
+            writer.write_all(b"hello").await.unwrap();
+
+            let mut shutdown = tokio_test::task::spawn(writer.shutdown());
+            assert_pending!(shutdown.poll());
+            drop(shutdown);
+
+            barrier.wait();
+            writer.shutdown().await.unwrap();
+        });
+
+        let inner = writer.inner.unwrap();
+        assert_eq!(inner.written, b"hello");
+        assert_eq!(inner.flush_count, 1);
     }
 }

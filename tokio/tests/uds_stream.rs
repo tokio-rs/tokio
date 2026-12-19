@@ -1,4 +1,9 @@
-#![cfg(feature = "full")]
+#![cfg(all(
+    feature = "net",
+    feature = "macros",
+    feature = "rt",
+    feature = "io-util"
+))]
 #![warn(rust_2018_idioms)]
 #![cfg(unix)]
 #![cfg(not(miri))] // No Unix domain sockets on miri.
@@ -110,6 +115,13 @@ async fn try_read_write() -> std::io::Result<()> {
 
     let (server, _) = listener.accept().await?;
     let mut written = msg.to_vec();
+
+    // An accepted socket starts out assumed readable; a read that finds
+    // nothing clears that.
+    assert_eq!(
+        server.try_read(&mut [0; 1]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
 
     // Track the server receiving data
     let mut readable = task::spawn(server.readable());
@@ -271,7 +283,10 @@ macro_rules! assert_not_writable_by_polling {
 async fn poll_read_ready() {
     let (mut client, mut server) = create_pair().await;
 
-    // Initial state - not readable.
+    // Initial state - an accepted socket is assumed readable until a read
+    // finds nothing.
+    assert_readable_by_polling!(server);
+    read_until_pending(&mut server);
     assert_not_readable_by_polling!(server);
 
     // There is data in the buffer - readable.
@@ -348,6 +363,13 @@ async fn try_read_buf() -> std::io::Result<()> {
     let (server, _) = listener.accept().await?;
     let mut written = msg.to_vec();
 
+    // An accepted socket starts out assumed readable; a read that finds
+    // nothing clears that.
+    assert_eq!(
+        server.try_read(&mut [0; 1]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
     // Track the server receiving data
     let mut readable = task::spawn(server.readable());
     assert_pending!(readable.poll());
@@ -416,7 +438,9 @@ async fn try_read_buf() -> std::io::Result<()> {
 
 // https://github.com/tokio-rs/tokio/issues/3879
 #[tokio::test]
-#[cfg(not(target_os = "macos"))]
+// emscripten's node-backed AF_UNIX inherits BSD accept-queue semantics (a
+// queued connection survives the listener close), same as macOS.
+#[cfg(not(any(target_os = "macos", target_os = "emscripten")))]
 async fn epollhup() -> io::Result<()> {
     let dir = tempfile::Builder::new()
         .prefix("tokio-uds-tests")
@@ -472,4 +496,33 @@ async fn abstract_socket_name() {
 
     // `as_abstract_name` removes leading zero bytes
     assert_eq!(abstract_path_name, b"aaa");
+}
+
+// Both ends of a fresh pair are writable without a driver event, but not
+// readable until the peer writes.
+#[cfg(not(target_os = "emscripten"))] // No `socketpair(2)` on emscripten's node backend.
+#[tokio::test(flavor = "current_thread")]
+async fn pair_starts_writable() -> io::Result<()> {
+    let (a, mut b) = UnixStream::pair()?;
+
+    // Nothing has polled the driver since `pair()`.
+    let mut writable = task::spawn(a.writable());
+    assert_ready_ok!(writable.poll());
+    assert_eq!(a.try_write(b"hi")?, 2);
+    let mut write = task::spawn(b.write_all(b"yo"));
+    assert_ready_ok!(write.poll());
+    drop(write);
+
+    let (c, _d) = UnixStream::pair()?;
+    let mut readable = task::spawn(c.readable());
+    assert_pending!(readable.poll());
+    assert_eq!(
+        c.try_read(&mut [0u8; 1]).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+
+    // The peer's bytes still arrive through the normal event path.
+    a.readable().await?;
+    assert_eq!(a.try_read(&mut [0u8; 8])?, 2);
+    Ok(())
 }

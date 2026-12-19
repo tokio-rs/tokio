@@ -166,7 +166,7 @@ impl TcpListener {
             .async_io(Interest::READABLE, || self.io.accept())
             .await?;
 
-        let stream = TcpStream::new(mio)?;
+        let stream = TcpStream::new_accepted(mio)?;
         Ok((stream, addr))
     }
 
@@ -182,7 +182,7 @@ impl TcpListener {
 
             match self.io.accept() {
                 Ok((io, addr)) => {
-                    let io = TcpStream::new(io)?;
+                    let io = TcpStream::new_accepted(io)?;
                     return Poll::Ready(Ok((io, addr)));
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -383,6 +383,11 @@ impl TcpListener {
     /// ```
     pub fn set_ttl(&self, ttl: u32) -> io::Result<()> {
         self.io.set_ttl(ttl)
+    }
+
+    /// Returns the value of the `SO_ERROR` option.
+    pub fn take_error(&self) -> io::Result<Option<io::Error>> {
+        self.io.take_error()
     }
 }
 

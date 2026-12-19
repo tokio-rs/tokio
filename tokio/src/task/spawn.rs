@@ -3,7 +3,6 @@ use crate::task::JoinHandle;
 use crate::util::trace::SpawnMeta;
 
 use std::future::Future;
-use std::pin::Pin;
 
 cfg_rt! {
     /// Spawns a new asynchronous task, returning a
@@ -177,10 +176,9 @@ cfg_rt! {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let fut_size = std::mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
-            let future: Pin<Box<dyn Future<Output = F::Output> + Send>> = Box::pin(future);
-            spawn_inner(future, SpawnMeta::new_unnamed(fut_size))
+            spawn_inner(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
         } else {
             spawn_inner(future, SpawnMeta::new_unnamed(fut_size))
         }

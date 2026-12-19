@@ -7,17 +7,17 @@ use std::task::{ready, Context, Poll};
 
 /// Try to read data from an `AsyncRead` into an implementer of the [`BufMut`] trait.
 ///
-/// [`BufMut`]: bytes::Buf
+/// [`BufMut`]: bytes::BufMut
 ///
 /// # Example
 ///
 /// ```
 /// use bytes::{Bytes, BytesMut};
-/// use tokio_stream as stream;
-/// use tokio::io::Result;
-/// use tokio_util::io::{StreamReader, poll_read_buf};
 /// use std::future::poll_fn;
 /// use std::pin::Pin;
+/// use tokio::io::Result;
+/// use tokio_stream as stream;
+/// use tokio_util::io::{poll_read_buf, StreamReader};
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> std::io::Result<()> {
 ///
@@ -85,13 +85,13 @@ pub fn poll_read_buf<T: AsyncRead + ?Sized, B: BufMut>(
 ///
 /// # Examples
 ///
-/// [`File`] implements [`AsyncWrite`] and [`Cursor<&[u8]>`] implements
+/// [`File`] implements [`AsyncWrite`] and [`Cursor<&[u8]>`][`Cursor`] implements
 /// [`Buf`]:
 ///
 /// ```no_run
-/// use tokio_util::io::poll_write_buf;
-/// use tokio::io;
 /// use tokio::fs::File;
+/// use tokio::io;
+/// use tokio_util::io::poll_write_buf;
 ///
 /// use bytes::Buf;
 /// use std::future::poll_fn;
@@ -115,7 +115,8 @@ pub fn poll_read_buf<T: AsyncRead + ?Sized, B: BufMut>(
 ///
 /// [`Buf`]: bytes::Buf
 /// [`AsyncWrite`]: tokio::io::AsyncWrite
-/// [`File`]: tokio::fs::File
+/// [`File`]: https://docs.rs/tokio/latest/tokio/fs/struct.File.html
+/// [`Cursor`]: std::io::Cursor
 /// [vectored writes]: tokio::io::AsyncWrite::poll_write_vectored
 #[cfg_attr(not(feature = "io"), allow(unreachable_pub))]
 pub fn poll_write_buf<T: AsyncWrite + ?Sized, B: Buf>(

@@ -72,7 +72,8 @@ pub(crate) use self::impl_aix::get_peer_cred;
     target_os = "fuchsia",
     target_os = "hurd",
     target_os = "nuttx",
-    target_os = "vita"
+    target_os = "vita",
+    target_os = "emscripten"
 ))]
 pub(crate) use self::impl_noproc::get_peer_cred;
 
@@ -91,7 +92,7 @@ pub(crate) mod impl_linux {
     use crate::net::unix::{self, UnixStream};
 
     use libc::{c_void, getsockopt, socklen_t, SOL_SOCKET, SO_PEERCRED};
-    use std::{io, mem};
+    use std::io;
 
     #[cfg(target_os = "openbsd")]
     use libc::sockpeercred as ucred;
@@ -116,10 +117,10 @@ pub(crate) mod impl_linux {
                 gid: 0,
             };
 
-            let ucred_size = mem::size_of::<ucred>();
+            let ucred_size = size_of::<ucred>();
 
             // These paranoid checks should be optimized-out
-            assert!(mem::size_of::<u32>() <= mem::size_of::<usize>());
+            assert!(size_of::<u32>() <= size_of::<usize>());
             assert!(ucred_size <= u32::MAX as usize);
 
             let mut ucred_size = ucred_size as socklen_t;
@@ -131,7 +132,7 @@ pub(crate) mod impl_linux {
                 &mut ucred as *mut ucred as *mut c_void,
                 &mut ucred_size,
             );
-            if ret == 0 && ucred_size as usize == mem::size_of::<ucred>() {
+            if ret == 0 && ucred_size as usize == size_of::<ucred>() {
                 Ok(super::UCred {
                     uid: ucred.uid as unix::uid_t,
                     gid: ucred.gid as unix::gid_t,
@@ -144,16 +145,19 @@ pub(crate) mod impl_linux {
     }
 }
 
-#[cfg(any(target_os = "netbsd", target_os = "nto"))]
+#[cfg(target_os = "netbsd")]
 pub(crate) mod impl_netbsd {
     use crate::net::unix::{self, UnixStream};
 
-    use libc::{c_void, getsockopt, socklen_t, unpcbid, LOCAL_PEEREID, SOL_SOCKET};
+    use libc::{c_void, getsockopt, socklen_t, unpcbid, LOCAL_PEEREID};
     use std::io;
-    use std::mem::size_of;
     use std::os::unix::io::AsRawFd;
 
     pub(crate) fn get_peer_cred(sock: &UnixStream) -> io::Result<super::UCred> {
+        // `SOL_LOCAL` is not re-exported by `libc` for NetBSD; it is defined
+        // as 0 in `<sys/un.h>`.
+        const SOL_LOCAL: libc::c_int = 0;
+
         unsafe {
             let raw_fd = sock.as_raw_fd();
 
@@ -168,7 +172,7 @@ pub(crate) mod impl_netbsd {
 
             let ret = getsockopt(
                 raw_fd,
-                SOL_SOCKET,
+                SOL_LOCAL,
                 LOCAL_PEEREID,
                 &mut unpcbid as *mut unpcbid as *mut c_void,
                 &mut unpcbid_size,
@@ -223,7 +227,7 @@ pub(crate) mod impl_freebsd {
 
     use libc::{c_void, getsockopt, socklen_t, xucred, LOCAL_PEERCRED, XUCRED_VERSION};
     use std::io;
-    use std::mem::{size_of, MaybeUninit};
+    use std::mem::MaybeUninit;
     use std::os::unix::io::AsRawFd;
 
     pub(crate) fn get_peer_cred(sock: &UnixStream) -> io::Result<super::UCred> {
@@ -297,7 +301,6 @@ pub(crate) mod impl_macos {
 
     use libc::{c_void, getpeereid, getsockopt, pid_t, LOCAL_PEEREPID, SOL_LOCAL};
     use std::io;
-    use std::mem::size_of;
     use std::mem::MaybeUninit;
     use std::os::unix::io::AsRawFd;
 
@@ -404,18 +407,18 @@ pub(crate) mod impl_aix {
     target_os = "fuchsia",
     target_os = "hurd",
     target_os = "nuttx",
-    target_os = "vita"
+    target_os = "vita",
+    target_os = "emscripten"
 ))]
 pub(crate) mod impl_noproc {
     use crate::net::unix::UnixStream;
     use std::io;
 
     pub(crate) fn get_peer_cred(_sock: &UnixStream) -> io::Result<super::UCred> {
-        Ok(super::UCred {
-            uid: 0,
-            gid: 0,
-            pid: None,
-        })
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "SO_PEERCRED is not available on this target",
+        ))
     }
 }
 

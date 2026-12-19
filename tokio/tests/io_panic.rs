@@ -172,6 +172,52 @@ fn new_unsplit_zero_capacity_panic_caller() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[cfg(all(unix, not(target_os = "emscripten")))]
+fn async_fd_register_panic_caller() -> Result<(), Box<dyn Error>> {
+    use tokio::io::unix::AsyncFd;
+    use tokio::runtime::Builder;
+
+    let panic_location_file = test_panic(|| {
+        // Runtime without `enable_io` so it has no IO driver set.
+        let rt = Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let fd = unix::MockFd;
+
+            let _ = unsafe { AsyncFd::register(fd) };
+        });
+    });
+
+    // The panic location should be in this file
+    assert_eq!(&panic_location_file.unwrap(), file!());
+
+    Ok(())
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "emscripten")))]
+fn async_fd_register_with_interest_panic_caller() -> Result<(), Box<dyn Error>> {
+    use tokio::io::unix::AsyncFd;
+    use tokio::io::Interest;
+    use tokio::runtime::Builder;
+
+    let panic_location_file = test_panic(|| {
+        // Runtime without `enable_io` so it has no IO driver set.
+        let rt = Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            let fd = unix::MockFd;
+
+            let _ = unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) };
+        });
+    });
+
+    // The panic location should be in this file
+    assert_eq!(&panic_location_file.unwrap(), file!());
+
+    Ok(())
+}
+
+#[test]
+#[cfg(all(unix, not(target_os = "emscripten")))]
+#[allow(deprecated)]
 fn async_fd_new_panic_caller() -> Result<(), Box<dyn Error>> {
     use tokio::io::unix::AsyncFd;
     use tokio::runtime::Builder;
@@ -194,6 +240,7 @@ fn async_fd_new_panic_caller() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[cfg(all(unix, not(target_os = "emscripten")))]
+#[allow(deprecated)]
 fn async_fd_with_interest_panic_caller() -> Result<(), Box<dyn Error>> {
     use tokio::io::unix::AsyncFd;
     use tokio::io::Interest;
@@ -217,6 +264,7 @@ fn async_fd_with_interest_panic_caller() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[cfg(all(unix, not(target_os = "emscripten")))]
+#[allow(deprecated)]
 fn async_fd_try_new_panic_caller() -> Result<(), Box<dyn Error>> {
     use tokio::io::unix::AsyncFd;
     use tokio::runtime::Builder;
@@ -239,6 +287,7 @@ fn async_fd_try_new_panic_caller() -> Result<(), Box<dyn Error>> {
 
 #[test]
 #[cfg(all(unix, not(target_os = "emscripten")))]
+#[allow(deprecated)]
 fn async_fd_try_with_interest_panic_caller() -> Result<(), Box<dyn Error>> {
     use tokio::io::unix::AsyncFd;
     use tokio::io::Interest;
@@ -252,6 +301,30 @@ fn async_fd_try_with_interest_panic_caller() -> Result<(), Box<dyn Error>> {
 
             let _ = AsyncFd::try_with_interest(fd, Interest::READABLE);
         });
+    });
+
+    // The panic location should be in this file
+    assert_eq!(&panic_location_file.unwrap(), file!());
+
+    Ok(())
+}
+
+#[test]
+fn buf_reader_with_capacity_panic_caller() -> Result<(), Box<dyn Error>> {
+    let panic_location_file = test_panic(|| {
+        let _ = io::BufReader::with_capacity(0, io::empty());
+    });
+
+    // The panic location should be in this file
+    assert_eq!(&panic_location_file.unwrap(), file!());
+
+    Ok(())
+}
+
+#[test]
+fn buf_stream_with_capacity_panic_caller() -> Result<(), Box<dyn Error>> {
+    let panic_location_file = test_panic(|| {
+        let _ = io::BufStream::with_capacity(0, 1, io::duplex(1).0);
     });
 
     // The panic location should be in this file

@@ -61,7 +61,7 @@ use crate::runtime;
 use crate::runtime::scheduler::multi_thread::{
     idle, park, queue, Counters, Handle, Idle, Overflow, Parker, Stats, TraceStatus, Unparker,
 };
-use crate::runtime::scheduler::{Defer, Inject};
+use crate::runtime::scheduler::{inject::InjectQueue, Defer};
 use crate::runtime::task::OwnedTasks;
 use crate::runtime::{
     blocking, driver, scheduler, task, Config, SchedulerMetrics, TimerFlavor, WorkerMetrics,
@@ -69,9 +69,13 @@ use crate::runtime::{
 use crate::runtime::{context, TaskHooks};
 use crate::task::coop;
 use crate::util::atomic_cell::AtomicCell;
+use crate::util::cacheline::CachePadded;
 use crate::util::rand::{FastRand, RngSeedGenerator};
+use crate::util::trace::SpawnMeta;
 
 use std::cell::RefCell;
+use std::io;
+use std::ops::ControlFlow;
 use std::task::Waker;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -174,10 +178,10 @@ pub(crate) struct Shared {
     /// Global task queue used for:
     ///  1. Submit work to the scheduler while **not** currently on a worker thread.
     ///  2. Submit work to the scheduler when a worker run queue is saturated
-    pub(super) inject: Inject<Arc<Handle>>,
+    pub(super) inject: CachePadded<InjectQueue<Arc<Handle>>>,
 
     /// Coordinates idle workers
-    idle: Idle,
+    idle: CachePadded<Idle>,
 
     /// Collection of all active tasks spawned onto this executor.
     pub(crate) owned: OwnedTasks<Arc<Handle>>,
@@ -258,11 +262,6 @@ pub(crate) struct Context {
 /// Starts the workers
 pub(crate) struct Launch(Vec<Arc<Worker>>);
 
-/// Running a task may consume the core. If the core is still available when
-/// running the task completes, it is returned. Otherwise, the worker will need
-/// to stop processing.
-type RunResult = Result<Box<Core>, ()>;
-
 /// A notified task handle
 type Notified = task::Notified<Arc<Handle>>;
 
@@ -327,8 +326,8 @@ pub(super) fn create(
         task_hooks: TaskHooks::from_config(&config),
         shared: Shared {
             remotes: remotes.into_boxed_slice(),
-            inject: Inject::new(),
-            idle,
+            inject: CachePadded::new(InjectQueue::new()),
+            idle: CachePadded::new(idle),
             owned: OwnedTasks::new(size),
             synced: Mutex::new(Synced {
                 idle: idle_synced,
@@ -451,7 +450,7 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
                     // This probably means we are on the current_thread runtime or in a
                     // LocalSet, where it is _not_ okay to block.
                     return Err(
-                        "can call blocking only when running on the multi-threaded runtime",
+                        "cannot call `block_in_place` from a `current_thread` runtime or from within a `LocalSet`",
                     );
                 }
             }
@@ -513,10 +512,32 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
 }
 
 impl Launch {
-    pub(crate) fn launch(mut self) {
-        for worker in self.0.drain(..) {
-            runtime::spawn_blocking(move || run(worker));
+    pub(crate) fn launch(self) -> io::Result<()> {
+        let rt = runtime::Handle::current();
+
+        for worker in &self.0 {
+            let worker_to_run = worker.clone();
+            let fn_size = size_of_val(&worker_to_run);
+            let (_, result) = rt.inner.blocking_spawner().spawn_blocking_inner(
+                move || run(worker_to_run),
+                blocking::Mandatory::NonMandatory,
+                SpawnMeta::new_unnamed(fn_size),
+                &rt,
+            );
+
+            if let Err(error) = result {
+                for worker in self.0 {
+                    if let Some(mut core) = worker.core.take() {
+                        core.pre_shutdown(&worker);
+                        worker.handle.shutdown_core(core);
+                    }
+                }
+
+                return Err(io::Error::from(error));
+            }
         }
+
+        Ok(())
     }
 }
 
@@ -560,9 +581,7 @@ fn run(worker: Arc<Worker>) {
         context::set_scheduler(&cx, || {
             let cx = cx.expect_multi_thread();
 
-            // This should always be an error. It only returns a `Result` to support
-            // using `?` to short circuit.
-            assert!(cx.run(core).is_err());
+            cx.run(core);
 
             // Check if there are any deferred tasks to notify. This can happen when
             // the worker core is lost due to `block_in_place()` being called from
@@ -573,7 +592,7 @@ fn run(worker: Arc<Worker>) {
 }
 
 impl Context {
-    fn run(&self, mut core: Box<Core>) -> RunResult {
+    fn run(&self, mut core: Box<Core>) {
         // Reset `lifo_enabled` here in case the core was previously stolen from
         // a task that had the LIFO slot disabled.
         self.reset_lifo_enabled(&mut core);
@@ -597,7 +616,10 @@ impl Context {
 
             // First, check work available to the current worker.
             if let Some(task) = core.next_task(&self.worker) {
-                core = self.run_task(task, core)?;
+                core = match self.run_task(task, core) {
+                    ControlFlow::Continue(core) => core,
+                    ControlFlow::Break(()) => return,
+                };
                 continue;
             }
 
@@ -609,7 +631,10 @@ impl Context {
             if let Some(task) = core.steal_work(&self.worker) {
                 // Found work, switch back to processing
                 core.stats.start_processing_scheduled_tasks();
-                core = self.run_task(task, core)?;
+                core = match self.run_task(task, core) {
+                    ControlFlow::Continue(core) => core,
+                    ControlFlow::Break(()) => return,
+                };
             } else {
                 // Wait for work
                 core = if !self.defer.is_empty() {
@@ -639,10 +664,12 @@ impl Context {
         core.pre_shutdown(&self.worker);
         // Signal shutdown
         self.worker.handle.shutdown_core(core);
-        Err(())
     }
 
-    fn run_task(&self, task: Notified, mut core: Box<Core>) -> RunResult {
+    /// Running a task may consume the core. If the core is still available when
+    /// running the task completes, it is returned. Otherwise, the worker will need
+    /// to stop processing.
+    fn run_task(&self, task: Notified, mut core: Box<Core>) -> ControlFlow<(), Box<Core>> {
         let task = self.worker.handle.shared.owned.assert_owner(task);
 
         // Make sure the worker is not in the **searching** state. This enables
@@ -674,10 +701,8 @@ impl Context {
 
         self.assert_lifo_enabled_is_correct(&core);
 
-        // Measure the poll start time. Note that we may end up polling other
-        // tasks under this poll-time measurement. Tasks from the LIFO slot
-        // inherit the "parent"'s limits, but their schedule latency is recorded
-        // separately when each task is polled.
+        // Measure each task poll independently. LIFO tasks still inherit the
+        // parent's cooperative budget and scheduler critical section.
         let schedule_latency_context = task
             .get_scheduled_at()
             .prepare(self.worker.handle.shared.schedule_latency_start);
@@ -691,8 +716,6 @@ impl Context {
 
         // Run the task
         coop::budget(|| {
-            // Unlike the poll time above, poll start callback is attached to the task id,
-            // so it is tightly associated with the actual poll invocation.
             #[cfg(tokio_unstable)]
             self.worker
                 .handle
@@ -717,23 +740,22 @@ impl Context {
                         // In this case, we cannot call `reset_lifo_enabled()`
                         // because the core was stolen. The stealer will handle
                         // that at the top of `Context::run`
-                        return Err(());
+                        return ControlFlow::Break(());
                     }
                 };
+
+                core.stats.end_poll();
 
                 // Check for a task in the LIFO slot
                 let task = match core.lifo_slot.take() {
                     Some(task) => task,
                     None => {
                         self.reset_lifo_enabled(&mut core);
-                        core.stats.end_poll();
-                        return Ok(core);
+                        return ControlFlow::Continue(core);
                     }
                 };
 
                 if !coop::has_budget_remaining() {
-                    core.stats.end_poll();
-
                     // Not enough budget left to run the LIFO task, push it to
                     // the back of the queue and return.
                     core.run_queue.push_back_or_overflow(
@@ -744,7 +766,7 @@ impl Context {
                     // If we hit this point, the LIFO slot should be enabled.
                     // There is no need to reset it.
                     debug_assert!(core.lifo_enabled);
-                    return Ok(core);
+                    return ControlFlow::Continue(core);
                 }
 
                 // Track that we are about to run a task from the LIFO slot.
@@ -765,14 +787,12 @@ impl Context {
 
                 let task = self.worker.handle.shared.owned.assert_owner(task);
 
-                // Record the LIFO task's schedule latency independently from
-                // the outer task's poll-time sample. The returned value is the
-                // same sample that is passed to the histogram recorder.
+                // Start a separate poll-time sample without increasing the
+                // number of scheduler critical sections in this batch.
                 let schedule_latency_context = task
                     .get_scheduled_at()
                     .prepare(self.worker.handle.shared.schedule_latency_start);
-                let _task_schedule_latency =
-                    core.stats.record_schedule_latency(schedule_latency_context);
+                let _task_schedule_latency = core.stats.start_lifo_poll(schedule_latency_context);
 
                 *self.core.borrow_mut() = Some(core);
 
@@ -877,19 +897,15 @@ impl Context {
         *self.core.borrow_mut() = Some(core);
 
         #[cfg(feature = "time")]
-        let (duration, auto_advance_duration) = match self.worker.handle.timer_flavor {
-            TimerFlavor::Traditional => (duration, None::<Duration>),
+        let duration = match self.worker.handle.timer_flavor {
+            TimerFlavor::Traditional => duration,
             #[cfg(tokio_unstable)]
             TimerFlavor::Alternative => {
                 // Must happens after taking out the parker, as the `Handle::schedule_local`
                 // will delay the notify if the parker taken out.
                 //
                 // See comments in `Handle::schedule_local` for more details.
-                let MaintainLocalTimer {
-                    park_duration: duration,
-                    auto_advance_duration,
-                } = self.maintain_local_timers_before_parking(duration);
-                (duration, auto_advance_duration)
+                self.maintain_local_timers_before_parking(duration)
             }
         };
 
@@ -904,17 +920,14 @@ impl Context {
 
         #[cfg(feature = "time")]
         match self.worker.handle.timer_flavor {
-            TimerFlavor::Traditional => {
-                // suppress unused variable warning
-                let _ = auto_advance_duration;
-            }
+            TimerFlavor::Traditional => {}
             #[cfg(tokio_unstable)]
             TimerFlavor::Alternative => {
                 // Must happens before placing back the parker, as the `Handle::schedule_local`
                 // will delay the notify if the parker is still in `core`.
                 //
                 // See comments in `Handle::schedule_local` for more details.
-                self.maintain_local_timers_after_parking(auto_advance_duration);
+                self.maintain_local_timers_after_parking();
             }
         }
 
@@ -946,17 +959,11 @@ impl Context {
     ///
     /// * Remove cancelled timers from the local timer wheel.
     /// * Register remote timers to the local timer wheel.
-    /// * Adjust the park duration based on
-    ///   * the next timer expiration time.
-    ///   * whether auto-advancing is required (feature = "test-util").
-    ///
-    /// # Returns
-    ///
-    /// `(Box<Core>, park_duration, auto_advance_duration)`
+    /// * Adjust the park duration based on the next timer expiration time.
     fn maintain_local_timers_before_parking(
         &self,
         park_duration: Option<Duration>,
-    ) -> MaintainLocalTimer {
+    ) -> Option<Duration> {
         let handle = &self.worker.handle;
         let mut wake_queue = time_alt::WakeQueue::new();
 
@@ -995,33 +1002,17 @@ impl Context {
         wake_queue.wake_all();
 
         if should_yield {
-            MaintainLocalTimer {
-                park_duration: Some(Duration::from_millis(0)),
-                auto_advance_duration: None,
-            }
+            Some(Duration::from_millis(0))
         } else {
-            // get the minimum duration
-            let dur = util::time_alt::min_duration(park_duration, next_timer);
-            if util::time_alt::pre_auto_advance(&handle.driver, dur) {
-                MaintainLocalTimer {
-                    park_duration: Some(Duration::ZERO),
-                    auto_advance_duration: dur,
-                }
-            } else {
-                MaintainLocalTimer {
-                    park_duration: dur,
-                    auto_advance_duration: None,
-                }
-            }
+            util::time_alt::min_duration(park_duration, next_timer)
         }
     }
 
     #[cfg(all(tokio_unstable, feature = "time"))]
     /// Maintain local timers after unparking the resource driver.
     ///
-    /// * Auto-advance time, if required (feature = "test-util").
     /// * Process expired timers.
-    fn maintain_local_timers_after_parking(&self, auto_advance_duration: Option<Duration>) {
+    fn maintain_local_timers_after_parking(&self) {
         let handle = &self.worker.handle;
         let mut wake_queue = time_alt::WakeQueue::new();
 
@@ -1037,7 +1028,6 @@ impl Context {
             let core = maybe_core.as_mut().expect("core missing");
             let time_cx = &mut core.time_context;
 
-            util::time_alt::post_auto_advance(&handle.driver, auto_advance_duration);
             util::time_alt::process_expired_timers(
                 &mut time_cx.wheel,
                 &handle.driver,
@@ -1073,7 +1063,6 @@ impl Context {
         })
     }
 
-    #[cfg(tokio_unstable)]
     pub(crate) fn worker_index(&self) -> usize {
         self.worker.index
     }
@@ -1232,10 +1221,11 @@ impl Core {
             return false;
         }
 
-        // When the final worker transitions **out** of searching to parked, it
-        // must check all the queues one last time in case work materialized
-        // between the last work scan and transitioning out of searching.
-        let is_last_searcher = worker.handle.shared.idle.transition_worker_to_parked(
+        // When no searching workers remain after this transition, check all
+        // queues one last time in case work materialized while all workers
+        // still counted as unparked (including when this worker was refused
+        // permission to search and all searchers finished before it parked).
+        let no_searchers_left = worker.handle.shared.idle.transition_worker_to_parked(
             &worker.handle.shared,
             worker.index,
             self.is_searching,
@@ -1245,7 +1235,7 @@ impl Core {
         // only.
         self.is_searching = false;
 
-        if is_last_searcher {
+        if no_searchers_left {
             worker.handle.notify_if_work_pending();
         }
 
@@ -1343,7 +1333,7 @@ impl Core {
 
 impl Worker {
     /// Returns a reference to the scheduler's injection queue.
-    fn inject(&self) -> &Inject<Arc<Handle>> {
+    fn inject(&self) -> &InjectQueue<Arc<Handle>> {
         &self.handle.shared.inject
     }
 }
@@ -1545,13 +1535,6 @@ impl Overflow<Arc<Handle>> for Handle {
     {
         self.shared.inject.push_batch(iter);
     }
-}
-
-#[cfg(all(tokio_unstable, feature = "time"))]
-/// Returned by [`Context::maintain_local_timers_before_parking`].
-struct MaintainLocalTimer {
-    park_duration: Option<Duration>,
-    auto_advance_duration: Option<Duration>,
 }
 
 #[track_caller]

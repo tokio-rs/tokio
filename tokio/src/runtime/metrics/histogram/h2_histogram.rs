@@ -13,7 +13,7 @@ const MAX_PRECISION: u32 = 10;
 
 /// Log Histogram
 ///
-/// This implements an [H2 Histogram](https://iop.systems/blog/h2-histogram/), a histogram similar
+/// This implements an [H2 Histogram](https://h2histogram.org/), a histogram similar
 /// to HdrHistogram, but with better performance. It guarantees an error bound of `2^-p`.
 ///
 /// Unlike a traditional H2 histogram this has two small changes:
@@ -176,7 +176,7 @@ impl LogHistogramBuilder {
         assert!(max_error > 0.0, "max_error must be greater than 0");
         assert!(max_error < 1.0, "max_error must be less than 1");
         let mut p = 2;
-        while 2_f64.powf(-(p as f64)) > max_error && p <= MAX_PRECISION {
+        while p < MAX_PRECISION && 2_f64.powf(-(p as f64)) > max_error {
             p += 1;
         }
         self.precision = Some(p);
@@ -196,7 +196,7 @@ impl LogHistogramBuilder {
     /// # Panics
     /// - `p` > 10
     ///
-    /// [`HistogramScale::Log`]: [crate::runtime::HistogramScale]
+    /// [`HistogramScale::Log`]: crate::runtime::HistogramScale::Log
     pub fn precision_exact(mut self, p: u32) -> Self {
         assert!(p <= MAX_PRECISION, "precision must be <= {MAX_PRECISION}");
         self.precision = Some(p);
@@ -282,7 +282,7 @@ impl Error for InvalidHistogramConfiguration {}
 ///
 /// This function does NOT enforce that the value is within the number of expected buckets.
 fn bucket_index(value: u64, p: u32) -> u64 {
-    // Algorithm described here: https://iop.systems/blog/h2-histogram/
+    // Algorithm described here: https://h2histogram.org/
     // find the highest non-zero digit
     if value == 0 {
         return 0;
@@ -516,6 +516,12 @@ mod test {
             } => required_bucket_count,
         };
         assert_eq!(num_buckets, 27291);
+    }
+
+    #[test]
+    fn max_error_caps_precision() {
+        let conf = LogHistogram::builder().max_error(0.0001).build();
+        assert_eq!(conf.p, super::MAX_PRECISION);
     }
 
     #[test]

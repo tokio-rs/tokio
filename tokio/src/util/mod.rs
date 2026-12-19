@@ -69,7 +69,6 @@ cfg_rt! {
 
     mod wake;
     pub(crate) use wake::WakerRef;
-    pub(crate) use wake::{waker_ref, Wake};
 
     mod sync_wrapper;
     pub(crate) use sync_wrapper::SyncWrapper;
@@ -99,12 +98,4 @@ pub(crate) mod cacheline;
 
 cfg_io_driver_impl! {
     pub(crate) mod ptr_expose;
-}
-
-use std::{ops::DerefMut, pin::Pin};
-
-/// Copy of [`std::pin::Pin::as_deref_mut`].
-// TODO: Remove this once we bump the MSRV to 1.84.
-pub(crate) fn pin_as_deref_mut<P: DerefMut>(ptr: Pin<&mut Pin<P>>) -> Pin<&mut P::Target> {
-    unsafe { ptr.get_unchecked_mut() }.as_mut()
 }

@@ -5,20 +5,25 @@ cfg_signal_internal_and_unix! {
 cfg_io_uring! {
     mod uring;
     use uring::UringContext;
+    pub(crate) use uring::RegisterResult;
     use crate::sync::OnceCell;
 }
 
 use crate::io::interest::Interest;
 use crate::io::ready::Ready;
+#[cfg(tokio_unstable)]
+use crate::loom::sync::atomic::AtomicBool;
 use crate::loom::sync::Mutex;
 use crate::runtime::driver;
 use crate::runtime::io::registration_set;
 use crate::runtime::io::{IoDriverMetrics, RegistrationSet, ScheduledIo};
 
+use crate::loom::sync::Arc;
 use mio::event::Source;
 use std::fmt;
 use std::io;
-use std::sync::Arc;
+#[cfg(tokio_unstable)]
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 /// I/O driver, backed by Mio.
@@ -54,6 +59,12 @@ pub(crate) struct Handle {
     waker: mio::Waker,
 
     pub(crate) metrics: IoDriverMetrics,
+
+    /// Whether the last turn may have left events in the kernel: it filled
+    /// its batch, or was interrupted. An event loop's host is not told of
+    /// those again by an edge-triggered watch of the descriptor.
+    #[cfg(tokio_unstable)]
+    backlog: AtomicBool,
 
     #[cfg(all(
         tokio_unstable,
@@ -140,6 +151,8 @@ impl Driver {
             #[cfg(not(target_os = "wasi"))]
             waker,
             metrics: IoDriverMetrics::default(),
+            #[cfg(tokio_unstable)]
+            backlog: AtomicBool::new(false),
             #[cfg(all(
                 tokio_unstable,
                 feature = "io-uring",
@@ -195,7 +208,23 @@ impl Driver {
 
         // Block waiting for an event to happen, peeling out how many events
         // happened.
-        match self.poll.poll(events, max_wait) {
+        #[cfg(not(all(
+            target_os = "emscripten",
+            not(target_feature = "atomics"),
+            feature = "rt"
+        )))]
+        let polled = self.poll.poll(events, max_wait);
+        #[cfg(all(
+            target_os = "emscripten",
+            not(target_feature = "atomics"),
+            feature = "rt"
+        ))]
+        let polled =
+            crate::runtime::jspi::io_wait(max_wait, |max_wait| self.poll.poll(events, max_wait));
+
+        #[cfg(tokio_unstable)]
+        let interrupted = matches!(&polled, Err(e) if e.kind() == io::ErrorKind::Interrupted);
+        match polled {
             Ok(()) => {}
             Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
             #[cfg(target_os = "wasi")]
@@ -205,6 +234,12 @@ impl Driver {
             }
             Err(e) => panic!("unexpected error when polling the I/O driver: {e:?}"),
         }
+
+        #[cfg(tokio_unstable)]
+        handle.backlog.store(
+            interrupted || events.iter().count() == events.capacity(),
+            Relaxed,
+        );
 
         // Process all the events that came in, dispatching appropriately
         let mut ready_count = 0;
@@ -217,16 +252,12 @@ impl Driver {
                 self.signal_ready = true;
             } else {
                 let ready = Ready::from_mio(event);
-                let ptr = super::EXPOSE_IO.from_exposed_addr(token.0);
 
                 // Safety: we ensure that the pointers used as tokens are not freed
                 // until they are both deregistered from mio **and** we know the I/O
                 // driver is not concurrently polling. The I/O driver holds ownership of
                 // an `Arc<ScheduledIo>` so we can safely cast this to a ref.
-                let io: &ScheduledIo = unsafe { &*ptr };
-
-                io.set_readiness(Tick::Set, |curr| curr | ready);
-                io.wake(ready);
+                unsafe { dispatch_event(token, ready) };
 
                 ready_count += 1;
             }
@@ -264,6 +295,67 @@ impl Driver {
 impl fmt::Debug for Driver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Driver")
+    }
+}
+
+impl Handle {
+    cfg_event_loop! {
+        /// Whether the last turn may have left events in the kernel.
+        pub(crate) fn has_backlog(&self) -> bool {
+            self.backlog.load(Relaxed)
+        }
+
+        /// The reactor's own descriptor (`epoll`, `kqueue`), readable while
+        /// it has pending events.
+        #[cfg(unix)]
+        pub(crate) fn registry_fd(&self) -> Option<std::os::fd::RawFd> {
+            #[cfg(all(
+                not(mio_unsupported_force_poll_poll),
+                any(
+                    // epoll
+                    target_os = "android",
+                    target_os = "emscripten",
+                    target_os = "illumos",
+                    target_os = "linux",
+                    target_os = "redox",
+                    // kqueue
+                    target_os = "dragonfly",
+                    target_os = "freebsd",
+                    target_os = "ios",
+                    target_os = "macos",
+                    target_os = "netbsd",
+                    target_os = "openbsd",
+                    target_os = "tvos",
+                    target_os = "visionos",
+                    target_os = "watchos",
+                ),
+            ))]
+            {
+                use std::os::fd::AsRawFd;
+                Some(self.registry.as_raw_fd())
+            }
+
+            #[cfg(not(all(
+                not(mio_unsupported_force_poll_poll),
+                any(
+                    target_os = "android",
+                    target_os = "emscripten",
+                    target_os = "illumos",
+                    target_os = "linux",
+                    target_os = "redox",
+                    target_os = "dragonfly",
+                    target_os = "freebsd",
+                    target_os = "ios",
+                    target_os = "macos",
+                    target_os = "netbsd",
+                    target_os = "openbsd",
+                    target_os = "tvos",
+                    target_os = "visionos",
+                    target_os = "watchos",
+                ),
+            )))]
+            None
+        }
     }
 }
 
@@ -317,9 +409,15 @@ impl Handle {
         registration: &Arc<ScheduledIo>,
         source: &mut impl Source,
     ) -> io::Result<()> {
-        // Deregister the source with the OS poller **first**
-        // Cleanup ALWAYS happens
-        let os_result = self.registry.deregister(source);
+        // Deregister the source with the OS poller **first**.
+        //
+        // If `deregister` fails (for example, because the caller closed the raw
+        // file descriptor before dropping `AsyncFd`), we must NOT release the
+        // `ScheduledIo` registration. On Linux, if the file descriptor was
+        // duplicated before the original fd number was closed, the open file
+        // description remains registered in epoll with the `ScheduledIo` token
+        // pointer even though `EPOLL_CTL_DEL` fails with `EBADF`.
+        self.registry.deregister(source)?;
 
         if self
             .registrations
@@ -330,7 +428,7 @@ impl Handle {
 
         self.metrics.dec_fd_count();
 
-        os_result // Return error after cleanup
+        Ok(())
     }
 
     fn release_pending_registrations(&self) {
@@ -338,6 +436,23 @@ impl Handle {
             self.registrations.release(&mut self.synced.lock());
         }
     }
+}
+
+/// Dispatches an event received from the poller to the corresponding `ScheduledIo`.
+///
+/// # Safety
+///
+/// `token` must have been obtained from `ScheduledIo::token()`, and that
+/// `ScheduledIo` must remain alive throughout this call. The I/O driver ensures
+/// that pending registrations are not freed until after event dispatch completes.
+pub(super) unsafe fn dispatch_event(token: mio::Token, ready: Ready) {
+    let ptr = super::EXPOSE_IO.from_exposed_addr(token.0);
+
+    // SAFETY: the caller guarantees that the token refers to a live `ScheduledIo`.
+    let io: &ScheduledIo = unsafe { &*ptr };
+
+    io.set_readiness(Tick::Set, |curr| curr | ready);
+    io.wake(ready);
 }
 
 impl fmt::Debug for Handle {
@@ -355,7 +470,15 @@ impl Direction {
     }
 }
 
-#[cfg(all(test, unix, feature = "net", not(loom), not(miri)))]
+// Node has no `socketpair(2)`.
+#[cfg(all(
+    test,
+    unix,
+    feature = "net",
+    not(loom),
+    not(miri),
+    not(target_os = "emscripten")
+))]
 mod tests {
     use super::*;
     use std::io::Write;
@@ -374,10 +497,14 @@ mod tests {
         // A poll that does not wait takes the busy batch.
         driver.turn(&handle, Some(Duration::ZERO));
         assert_eq!(driver.events_busy.as_ref().unwrap().iter().count(), 2);
+        #[cfg(tokio_unstable)]
+        assert!(handle.has_backlog());
 
         // The rest stays queued for the next poll, which takes the main batch.
         driver.turn(&handle, Some(Duration::from_millis(100)));
         assert_eq!(driver.events.iter().count(), 3);
+        #[cfg(tokio_unstable)]
+        assert!(!handle.has_backlog());
 
         for (mut rx, _tx, reg) in sources {
             handle.deregister_source(&reg, &mut rx).unwrap();

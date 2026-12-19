@@ -13,7 +13,7 @@ use crate::signal::RxFuture;
 use crate::sync::watch;
 
 use mio::net::UnixStream;
-use std::io::{self, Error, ErrorKind, Write};
+use std::io::{self, Error, Write};
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
 
@@ -52,11 +52,8 @@ impl Storage for OsStorage {
         self.get(id).map(|si| &si.event_info)
     }
 
-    fn for_each<'a, F>(&'a self, f: F)
-    where
-        F: FnMut(&'a EventInfo),
-    {
-        self.0.iter().map(|si| &si.event_info).for_each(f);
+    fn iter(&self) -> impl Iterator<Item = &EventInfo> {
+        self.0.iter().map(|si| &si.event_info)
     }
 }
 
@@ -66,11 +63,12 @@ pub(crate) struct OsExtraData {
     pub(crate) receiver: UnixStream,
 }
 
-impl Default for OsExtraData {
-    fn default() -> Self {
-        let (receiver, sender) = UnixStream::pair().expect("failed to create UnixStream");
+impl OsExtraData {
+    /// Creates the `socketpair` used to wake the signal driver.
+    pub(crate) fn new() -> io::Result<Self> {
+        let (receiver, sender) = UnixStream::pair()?;
 
-        Self { sender, receiver }
+        Ok(Self { sender, receiver })
     }
 }
 
@@ -269,19 +267,18 @@ fn action(globals: &'static Globals, signal: libc::c_int) {
 fn signal_enable(signal: SignalKind, handle: &Handle) -> io::Result<()> {
     let signal = signal.0;
     if signal <= 0 || signal_hook_registry::FORBIDDEN.contains(&signal) {
-        return Err(Error::new(
-            ErrorKind::Other,
-            format!("Refusing to register signal {signal}"),
-        ));
+        return Err(Error::other(format!(
+            "Refusing to register signal {signal}"
+        )));
     }
 
     // Check that we have a signal driver running
     handle.check_inner()?;
 
-    let globals = globals();
+    let globals = globals()?;
     let siginfo = match globals.storage().get(signal as EventId) {
         Some(slot) => slot,
-        None => return Err(io::Error::new(io::ErrorKind::Other, "signal too large")),
+        None => return Err(io::Error::other("signal too large")),
     };
 
     siginfo
@@ -293,7 +290,7 @@ fn signal_enable(signal: SignalKind, handle: &Handle) -> io::Result<()> {
         })
         .map_err(|e| {
             e.map_or_else(
-                || Error::new(ErrorKind::Other, "registering signal handler failed"),
+                || Error::other("registering signal handler failed"),
                 Error::from_raw_os_error,
             )
         })
@@ -415,7 +412,7 @@ pub(crate) fn signal_with_handle(
     // Turn the signal delivery on once we are ready for it
     signal_enable(kind, handle)?;
 
-    Ok(globals().register_listener(kind.0 as EventId))
+    Ok(globals()?.register_listener(kind.0 as EventId))
 }
 
 impl Signal {
@@ -518,7 +515,7 @@ mod tests {
                 signal_enable(SignalKind::from_raw(input), &Handle::default())
                     .unwrap_err()
                     .kind(),
-                ErrorKind::Other,
+                io::ErrorKind::Other,
             );
         }
     }
@@ -532,7 +529,7 @@ mod tests {
                 signal_enable(SignalKind::from_raw(input), &Handle::default())
                     .unwrap_err()
                     .kind(),
-                ErrorKind::Other,
+                io::ErrorKind::Other,
             );
         }
     }

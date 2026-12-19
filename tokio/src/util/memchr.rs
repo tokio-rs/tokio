@@ -24,7 +24,7 @@ fn memchr_inner(needle: u8, haystack: &[u8]) -> Option<usize> {
         //          be to an element inside the array or the ptr will be null
         //          since the ptr is in bounds the offset must also always be non null
         //          and there can't be more than isize::MAX elements inside an array
-        //          as rust guarantees that the maximum number of bytes a allocation
+        //          as rust guarantees that the maximum number of bytes an allocation
         //          may occupy is isize::MAX
         unsafe {
             // TODO(MSRV 1.87): When bumping MSRV, switch to `ptr.byte_offset_from_unsigned(start)`.
@@ -40,12 +40,7 @@ pub(crate) fn memchr(needle: u8, haystack: &[u8]) -> Option<usize> {
     //         or `memchr_inner` None which is guarded by the `?` operator above
     //         therefore the index must **always** point to an element in the array
     //         and so this indexing operation is safe
-    // TODO(MSRV 1.81): When bumping MSRV, switch to `std::hint::assert_unchecked(haystack.get(..=index).is_some());`
-    unsafe {
-        if haystack.get(..=index).is_none() {
-            std::hint::unreachable_unchecked()
-        }
-    }
+    unsafe { std::hint::assert_unchecked(haystack.get(..=index).is_some()) };
 
     Some(index)
 }

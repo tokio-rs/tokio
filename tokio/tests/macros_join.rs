@@ -76,20 +76,19 @@ async fn two_await() {
 #[cfg(target_pointer_width = "64")]
 fn join_size() {
     use futures::future;
-    use std::mem;
 
     let fut = async {
         let ready = future::ready(0i32);
         tokio::join!(ready)
     };
-    assert_eq!(mem::size_of_val(&fut), 32);
+    assert_eq!(size_of_val(&fut), 32);
 
     let fut = async {
         let ready1 = future::ready(0i32);
         let ready2 = future::ready(0i32);
         tokio::join!(ready1, ready2)
     };
-    assert_eq!(mem::size_of_val(&fut), 48);
+    assert_eq!(size_of_val(&fut), 48);
 }
 
 async fn non_cooperative_task(permits: Arc<Semaphore>) -> usize {
@@ -197,20 +196,19 @@ async fn futures_are_polled_in_order_in_biased_mode() {
 #[cfg(target_pointer_width = "64")]
 fn join_size_biased() {
     use futures::future;
-    use std::mem;
 
     let fut = async {
         let ready = future::ready(0i32);
         tokio::join!(biased; ready)
     };
-    assert_eq!(mem::size_of_val(&fut), 24);
+    assert_eq!(size_of_val(&fut), 24);
 
     let fut = async {
         let ready1 = future::ready(0i32);
         let ready2 = future::ready(0i32);
         tokio::join!(biased; ready1, ready2)
     };
-    assert_eq!(mem::size_of_val(&fut), 40);
+    assert_eq!(size_of_val(&fut), 40);
 }
 
 #[tokio::test]
@@ -253,4 +251,30 @@ async fn caller_names_const_count() {
     // This passing demonstrates that the const in the macro is
     // not shadowing the caller-specified COUNT value
     assert_eq!(2, res);
+}
+
+// Regression test for: https://github.com/tokio-rs/tokio/issues/7031
+// An uninhabited output type must not trigger `unreachable_code` in the caller.
+#[deny(unreachable_code)]
+#[maybe_tokio_test]
+async fn uninhabited_output_type() {
+    use std::convert::Infallible;
+    use std::future::pending;
+
+    let mut join = task::spawn(async { tokio::join!(pending::<Infallible>(), async { 1 }) });
+    assert_pending!(join.poll());
+
+    let mut join =
+        task::spawn(async { tokio::join!(biased; pending::<Infallible>(), async { 1 }) });
+    assert_pending!(join.poll());
+
+    let mut join = task::spawn(async { tokio::join!(async { 1 }, pending::<Infallible>()) });
+    assert_pending!(join.poll());
+
+    let mut join =
+        task::spawn(async { tokio::join!(biased; async { 1 }, pending::<Infallible>()) });
+    assert_pending!(join.poll());
+
+    let mut join = task::spawn(async { tokio::join!(pending::<Infallible>()) });
+    assert_pending!(join.poll());
 }

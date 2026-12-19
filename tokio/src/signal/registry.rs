@@ -1,6 +1,7 @@
 use crate::signal::unix::{OsExtraData, OsStorage};
 use crate::sync::watch;
 
+use std::io;
 use std::ops;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -31,10 +32,8 @@ pub(crate) trait Storage {
     /// Gets the `EventInfo` for `id` if it exists.
     fn event_info(&self, id: EventId) -> Option<&EventInfo>;
 
-    /// Invokes `f` once for each defined `EventInfo` in this storage.
-    fn for_each<'a, F>(&'a self, f: F)
-    where
-        F: FnMut(&'a EventInfo);
+    /// Returns an iterator over the storage.
+    fn iter(&self) -> impl Iterator<Item = &EventInfo>;
 }
 
 impl Storage for Vec<EventInfo> {
@@ -42,11 +41,8 @@ impl Storage for Vec<EventInfo> {
         self.get(id)
     }
 
-    fn for_each<'a, F>(&'a self, f: F)
-    where
-        F: FnMut(&'a EventInfo),
-    {
-        self.iter().for_each(f);
+    fn iter(&self) -> impl Iterator<Item = &EventInfo> {
+        self.as_slice().iter()
     }
 }
 
@@ -87,20 +83,13 @@ impl<S: Storage> Registry<S> {
     ///
     /// Returns `true` if an event was delivered to at least one listener.
     fn broadcast(&self) -> bool {
-        let mut did_notify = false;
-        self.storage.for_each(|event_info| {
+        self.storage
+            .iter()
             // Any signal of this kind arrived since we checked last?
-            if !event_info.pending.swap(false, Ordering::SeqCst) {
-                return;
-            }
-
+            .filter(|event_info| event_info.pending.swap(false, Ordering::SeqCst))
             // Ignore errors if there are no listeners
-            if event_info.tx.send(()).is_ok() {
-                did_notify = true;
-            }
-        });
-
-        did_notify
+            .map(|event_info| event_info.tx.send(()).is_ok())
+            .fold(false, |acc, x| acc | x)
     }
 }
 
@@ -142,25 +131,50 @@ impl Globals {
     }
 }
 
-fn globals_init() -> Globals
+fn globals_init() -> io::Result<Globals>
 where
-    OsExtraData: 'static + Send + Sync + Default,
+    OsExtraData: 'static + Send + Sync,
     OsStorage: 'static + Send + Sync + Default,
 {
-    Globals {
-        extra: OsExtraData::default(),
+    Ok(Globals {
+        extra: OsExtraData::new()?,
         registry: Registry::new(OsStorage::default()),
-    }
+    })
 }
 
-pub(crate) fn globals() -> &'static Globals
+static GLOBALS: OnceLock<Globals> = OnceLock::new();
+
+/// Returns the process-wide signal registry, initializing it on first use.
+///
+/// A failed initialization is not cached so that a subsequent call can succeed
+/// if the underlying error (such as file descriptor exhaustion) is transient.
+pub(crate) fn globals() -> io::Result<&'static Globals>
 where
-    OsExtraData: 'static + Send + Sync + Default,
+    OsExtraData: 'static + Send + Sync,
     OsStorage: 'static + Send + Sync + Default,
 {
-    static GLOBALS: OnceLock<Globals> = OnceLock::new();
+    if let Some(globals) = GLOBALS.get() {
+        return Ok(globals);
+    }
 
-    GLOBALS.get_or_init(globals_init)
+    let globals = globals_init()?;
+
+    // Two threads can race here and both build a `Globals`; the loser is
+    // dropped. Nothing can observe the discarded one because handlers are only
+    // registered after a successful return, so this is only wasted work.
+    // (`OnceLock::get_or_try_init` is still unstable.)
+    Ok(GLOBALS.get_or_init(|| globals))
+}
+
+/// Returns the signal registry, assuming initialization already succeeded.
+///
+/// Only call this after [`globals`] has returned `Ok`, which is the case for
+/// every user of the signal driver: the driver can only exist once the
+/// registry was initialized.
+pub(crate) fn globals_unchecked() -> &'static Globals {
+    GLOBALS
+        .get()
+        .expect("signal registry used before initialization")
 }
 
 #[cfg(all(test, not(loom)))]

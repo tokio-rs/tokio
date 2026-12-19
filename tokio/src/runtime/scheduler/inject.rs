@@ -14,6 +14,7 @@ pub(crate) use synced::Synced;
 
 cfg_rt_multi_thread! {
     mod rt_multi_thread;
+    pub(crate) use rt_multi_thread::InjectQueue;
 }
 
 mod metrics;
@@ -33,6 +34,10 @@ impl<T: 'static> Inject<T> {
             shared,
             synced: Mutex::new(synced),
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.shared.is_empty()
     }
 
     // Kind of annoying to have to include the cfg here

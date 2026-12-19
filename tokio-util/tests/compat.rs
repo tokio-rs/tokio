@@ -4,6 +4,9 @@
 
 use futures_io::SeekFrom;
 use futures_util::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use std::io::{self, IoSlice};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use tempfile::NamedTempFile;
 use tokio::fs::OpenOptions;
 use tokio_util::compat::TokioAsyncWriteCompatExt;
@@ -41,4 +44,218 @@ async fn compat_file_seek() -> futures_util::io::Result<()> {
     assert_eq!(&buf[..num_bytes], &[0, 1, 8, 9, 4, 5, 6, 7]);
 
     Ok(())
+}
+
+#[derive(Default)]
+struct SeekFailsOnce {
+    started: Vec<SeekFrom>,
+    pending: Option<u64>,
+    yielded: bool,
+    position: u64,
+}
+
+impl tokio::io::AsyncRead for SeekFailsOnce {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        unreachable!("this test only seeks")
+    }
+}
+
+impl tokio::io::AsyncSeek for SeekFailsOnce {
+    fn start_seek(mut self: Pin<&mut Self>, pos: SeekFrom) -> io::Result<()> {
+        let SeekFrom::Start(offset) = pos else {
+            panic!("expected an absolute seek");
+        };
+        assert!(self.pending.replace(offset).is_none());
+        self.started.push(pos);
+        Ok(())
+    }
+
+    fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+        if self.pending.is_some() && !self.yielded {
+            self.yielded = true;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        if let Some(offset) = self.pending.take() {
+            if self.started.len() == 1 {
+                return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+            }
+            self.position = offset;
+        }
+        Poll::Ready(Ok(self.position))
+    }
+}
+
+#[test]
+fn tokio_to_futures_retries_seek_after_completion_error() {
+    use futures_io::AsyncSeek as _;
+    use tokio_test::{assert_pending, assert_ready_err, assert_ready_ok};
+    use tokio_util::compat::TokioAsyncReadCompatExt;
+
+    let mut seeker = SeekFailsOnce::default().compat();
+    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    let pos = SeekFrom::Start(8);
+
+    assert_pending!(Pin::new(&mut seeker).poll_seek(&mut cx, pos));
+    // A different seek first finishes the abandoned operation and sees its error.
+    let err = assert_ready_err!(Pin::new(&mut seeker).poll_seek(&mut cx, SeekFrom::Start(16)));
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        assert_ready_ok!(Pin::new(&mut seeker).poll_seek(&mut cx, pos)),
+        8
+    );
+    assert_eq!(seeker.get_ref().started, [pos, pos]);
+}
+
+struct VectoredWriter {
+    bufs: Vec<Vec<u8>>,
+    result: Poll<Result<usize, io::ErrorKind>>,
+    called: bool,
+}
+
+impl tokio::io::AsyncWrite for VectoredWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        panic!("vectored writes should not call poll_write");
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        assert!(bufs
+            .iter()
+            .map(|buf| &buf[..])
+            .eq(self.bufs.iter().map(|buf| &buf[..])));
+        self.called = true;
+        if self.result.is_pending() {
+            cx.waker().wake_by_ref();
+        }
+        self.result.map(|result| result.map_err(io::Error::from))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[test]
+fn tokio_to_futures_vectored_write() {
+    for bufs in [
+        vec![],
+        vec![IoSlice::new(b""), IoSlice::new(b"")],
+        vec![IoSlice::new(b"abc"), IoSlice::new(b"def")],
+        vec![
+            IoSlice::new(b""),
+            IoSlice::new(b"abc"),
+            IoSlice::new(b""),
+            IoSlice::new(b"def"),
+            IoSlice::new(b""),
+        ],
+    ] {
+        let len = bufs.iter().map(|buf| buf.len()).sum::<usize>();
+        for result in [
+            Poll::Ready(Ok(len)),
+            Poll::Ready(Ok(len.min(4))),
+            Poll::Ready(Ok(0)),
+            Poll::Pending,
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe)),
+        ] {
+            let inner = VectoredWriter {
+                bufs: bufs.iter().map(|buf| buf.to_vec()).collect(),
+                result,
+                called: false,
+            };
+            let mut writer = inner.compat_write();
+            let mut task = tokio_test::task::spawn(());
+            let actual = task.enter(|cx, _| {
+                futures_io::AsyncWrite::poll_write_vectored(Pin::new(&mut writer), cx, &bufs)
+            });
+            assert_eq!(
+                actual.map(|result| result.map_err(|err| err.kind())),
+                result
+            );
+            assert!(writer.get_ref().called);
+            assert_eq!(task.is_woken(), result.is_pending());
+        }
+    }
+}
+
+#[tokio::test]
+async fn tokio_to_futures_vectored_write_scalar_fallback() {
+    let inner = tokio_test::io::Builder::new().write(b"abc").build();
+    let mut writer = inner.compat_write();
+    let bufs = [
+        IoSlice::new(b""),
+        IoSlice::new(b"abc"),
+        IoSlice::new(b"def"),
+    ];
+    assert_eq!(writer.write_vectored(&bufs).await.unwrap(), 3);
+}
+
+struct FuturesVectoredWriter {
+    bufs: Vec<Vec<u8>>,
+    called: bool,
+}
+
+impl futures_io::AsyncWrite for FuturesVectoredWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        panic!("vectored writes should not call poll_write");
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        assert!(bufs
+            .iter()
+            .map(|buf| &buf[..])
+            .eq(self.bufs.iter().map(|buf| &buf[..])));
+        self.called = true;
+        Poll::Ready(Ok(bufs.iter().map(|buf| buf.len()).sum()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn futures_to_tokio_vectored_write() {
+    use tokio::io::AsyncWriteExt as _;
+    use tokio_util::compat::FuturesAsyncWriteCompatExt;
+
+    let inner = FuturesVectoredWriter {
+        bufs: vec![b"abc".to_vec(), b"def".to_vec()],
+        called: false,
+    };
+    let mut writer = inner.compat_write();
+    let bufs = [IoSlice::new(b"abc"), IoSlice::new(b"def")];
+    assert_eq!(writer.write_vectored(&bufs).await.unwrap(), 6);
+    assert!(writer.get_ref().called);
 }
