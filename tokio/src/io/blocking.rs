@@ -236,8 +236,8 @@ where
         }
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        Poll::Ready(Ok(()))
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+        self.poll_flush(cx)
     }
 }
 
@@ -402,4 +402,76 @@ cfg_fs! {
 
 fn gone() -> io::Error {
     io::Error::other(crate::util::error::RUNTIME_SHUTTING_DOWN_ERROR)
+}
+
+#[cfg(all(
+    test,
+    not(loom),
+    not(target_family = "wasm"),
+    feature = "rt",
+    feature = "io-util"
+))]
+mod tests {
+    use super::Blocking;
+    use crate::io::AsyncWriteExt;
+    use std::io::{self, Write};
+    use std::sync::{Arc, Barrier};
+    use tokio_test::assert_pending;
+
+    #[derive(Default)]
+    struct MockWriter {
+        written: Vec<u8>,
+        flush_count: usize,
+        barrier: Option<Arc<Barrier>>,
+    }
+
+    impl Write for MockWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(barrier) = self.barrier.take() {
+                barrier.wait();
+            }
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flush_count += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn shutdown_flushes_in_flight_write() {
+        let rt = crate::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let mock = MockWriter {
+            barrier: Some(barrier.clone()),
+            ..Default::default()
+        };
+
+        // SAFETY: `MockWriter` does not implement `Read`.
+        let mut writer = unsafe { Blocking::new(mock) };
+
+        rt.block_on(async {
+            // No writes yet: shutdown should not flush.
+            writer.shutdown().await.unwrap();
+            assert_eq!(writer.inner.as_ref().unwrap().flush_count, 0);
+
+            writer.write_all(b"hello").await.unwrap();
+
+            let mut shutdown = tokio_test::task::spawn(writer.shutdown());
+            assert_pending!(shutdown.poll());
+            drop(shutdown);
+
+            barrier.wait();
+            writer.shutdown().await.unwrap();
+        });
+
+        let inner = writer.inner.unwrap();
+        assert_eq!(inner.written, b"hello");
+        assert_eq!(inner.flush_count, 1);
+    }
 }
