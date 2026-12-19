@@ -57,6 +57,9 @@ pub struct DuplexStream {
 /// reader and writer or by calling [`SimplexStream::new_unsplit`] that will
 /// create a handle for both reading and writing.
 ///
+/// Dropping the reader or the writer returned by [`simplex`] does not close
+/// the pipe, see [Closing the pipe](simplex#closing-the-pipe).
+///
 /// # Example
 ///
 /// ```
@@ -252,6 +255,35 @@ impl Wakers {
 ///
 /// let mut buf = [0u8; 5];
 /// simplex_stream.read_exact(&mut buf).await?;
+/// assert_eq!(&buf, b"hello");
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Closing the pipe
+///
+/// Unlike [`duplex`], dropping one half of the pipe does not close it. A read
+/// waiting for data is not woken when the [`WriteHalf`] is dropped, and a
+/// write waiting for free space in the buffer is not woken when the
+/// [`ReadHalf`] is dropped, so both can wait forever.
+///
+/// To signal the end of the data, shut the writer down with
+/// [`shutdown`](crate::io::AsyncWriteExt::shutdown) before dropping it. The
+/// reader then reads what is left in the buffer, and then gets EOF. There is
+/// no way for the reader to close the pipe, so if the reader can go away
+/// first, the writer needs another way to find out, for instance a timeout or
+/// a cancellation signal.
+///
+/// ```
+/// # async fn ex() -> std::io::Result<()> {
+/// # use tokio::io::{AsyncReadExt, AsyncWriteExt};
+/// let (mut reader, mut writer) = tokio::io::simplex(64);
+/// writer.write_all(b"hello").await?;
+/// writer.shutdown().await?;
+/// drop(writer);
+///
+/// let mut buf = Vec::new();
+/// reader.read_to_end(&mut buf).await?;
 /// assert_eq!(&buf, b"hello");
 /// # Ok(())
 /// # }
