@@ -221,6 +221,9 @@
 //! - A [`LocalSet`](crate::task::LocalSet) only executes local tasks spawned on
 //!   it when the `LocalSet` is `.awaited` or otherwise driven using one of its
 //!   methods for this purpose.
+//! - Under `tokio_unstable`, the [`event_loop`] module may be used to manually
+//!   drive the runtime, for example from within an existing loop such as libuv,
+//!   a GUI toolkit, or another reactor.
 //!
 //! Please be aware that [`Handle::block_on`] does not drive the runtime.
 //! There must be at least one call to [`Runtime::block_on`] when using the current
@@ -625,6 +628,10 @@ cfg_rt! {
 
     mod local_runtime;
     pub use local_runtime::{LocalRuntime, LocalOptions};
+
+    cfg_event_loop! {
+        pub mod event_loop;
+    }
 
     mod id;
     pub use id::Id;

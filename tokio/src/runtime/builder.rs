@@ -159,6 +159,10 @@ pub struct Builder {
 
     /// When true, the blocking pool uses the sharded queue implementation.
     pub(super) sharded_blocking_queue: bool,
+
+    /// For an event loop: invoked when a wakeup finds the host idle.
+    #[cfg(tokio_unstable)]
+    on_work_available: Option<Callback>,
 }
 
 cfg_unstable! {
@@ -373,6 +377,9 @@ impl Builder {
             enable_eager_driver_handoff: false,
 
             sharded_blocking_queue: sharded_blocking_queue_default(),
+
+            #[cfg(tokio_unstable)]
+            on_work_available: None,
         }
     }
 
@@ -1148,6 +1155,7 @@ impl Builder {
     /// Returns an error if the I/O driver or other OS resources required by the
     /// runtime cannot be initialized.
     pub fn build(&mut self) -> io::Result<Runtime> {
+        self.assert_not_event_loop();
         match &self.kind {
             Kind::CurrentThread => self.build_current_thread_runtime(),
             #[cfg(feature = "rt-multi-thread")]
@@ -1184,10 +1192,144 @@ impl Builder {
     /// Returns an error if the I/O driver or other OS resources required by the
     /// runtime cannot be initialized.
     pub fn build_local(&mut self, _options: LocalOptions) -> io::Result<LocalRuntime> {
+        self.assert_not_event_loop();
         match &self.kind {
             Kind::CurrentThread => self.build_current_thread_local_runtime(),
             #[cfg(feature = "rt-multi-thread")]
             Kind::MultiThread => panic!("multi_thread is not supported for LocalRuntime"),
+        }
+    }
+
+    fn assert_not_event_loop(&self) {
+        #[cfg(tokio_unstable)]
+        assert!(
+            self.on_work_available.is_none(),
+            "`on_work_available` requires `build_event_loop` or `build_local_event_loop`"
+        );
+    }
+
+    cfg_event_loop! {
+        /// Creates the configured runtime as an [`EventLoop`].
+        ///
+        /// An [`EventLoop`] allows precise control over how the Tokio runtime
+        /// is driven, and makes it possible to drive it on the same thread as
+        /// another event loop. See [the module docs] for details.
+        ///
+        /// # Panics
+        ///
+        /// This will panic if the runtime is configured with
+        /// [`new_multi_thread()`]: only a `current_thread` runtime can be an
+        /// event loop.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the I/O driver or other OS resources required
+        /// by the runtime cannot be initialized.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use tokio::runtime::Builder;
+        ///
+        /// let mut el = Builder::new_current_thread()
+        ///     .enable_all()
+        ///     .build_event_loop()
+        ///     .unwrap();
+        ///
+        /// let jh = el.handle().spawn(async { 1 + 1 });
+        /// while !jh.is_finished() {
+        ///     el.park_and_tick(None, 64);
+        /// }
+        /// ```
+        ///
+        /// [`new_multi_thread()`]: Builder::new_multi_thread
+        /// [`EventLoop`]: crate::runtime::event_loop::EventLoop
+        /// [the module docs]: crate::runtime::event_loop
+        pub fn build_event_loop(&mut self) -> io::Result<crate::runtime::event_loop::EventLoop> {
+            self.assert_current_thread_event_loop();
+            let runtime = self.build_current_thread_runtime()?;
+            Ok(crate::runtime::event_loop::EventLoop::new(runtime))
+        }
+
+        /// Creates the configured runtime as a [`LocalEventLoop`].
+        ///
+        /// A [`LocalEventLoop`] allows precise control over how the Tokio
+        /// runtime is driven, and makes it possible to drive it on the same
+        /// thread as another event loop. See [the module docs] for details.
+        ///
+        /// # Panics
+        ///
+        /// This will panic if the runtime is configured with
+        /// [`new_multi_thread()`].
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the I/O driver or other OS resources required
+        /// by the runtime cannot be initialized.
+        ///
+        /// [`new_multi_thread()`]: Builder::new_multi_thread
+        /// [`LocalEventLoop`]: crate::runtime::event_loop::LocalEventLoop
+        /// [the module docs]: crate::runtime::event_loop
+        pub fn build_local_event_loop(
+            &mut self,
+            _options: LocalOptions,
+        ) -> io::Result<crate::runtime::event_loop::LocalEventLoop> {
+            self.assert_current_thread_event_loop();
+            let runtime = self.build_current_thread_local_runtime()?;
+            Ok(crate::runtime::event_loop::LocalEventLoop::new(runtime))
+        }
+
+        /// Sets a callback for when an event loop becomes runnable.
+        ///
+        /// The callback is only guaranteed to be called when the user of the
+        /// event loop needs to call [`tick`] again.
+        ///
+        /// * For example, if the event loop is idle and [`wake()`] is called on a
+        ///   waker associated with a task on that event loop, or a new task is
+        ///   spawned, then it's guaranteed that this callback will be called.
+        ///   (But only once per tick.)
+        ///
+        /// * On the other hand, if such a wakeup occurs while the event loop is
+        ///   inside a call to [`tick`], then the runtime may consume the wakeup
+        ///   directly without invoking this callback.
+        ///
+        /// * Additionally, events from I/O resources or timers firing are not
+        ///   handled with this callback. You must use [`next_sleep`] and
+        ///   [`event_fd`] to be informed of such events.
+        ///
+        /// Spurious calls to the callback can occur.
+        ///
+        /// The callback runs on the thread that makes the wakeup, inside its
+        /// spawn, wake or unpark call. It must not call into the runtime, tick
+        /// the loop itself, or take a lock that thread may hold: it should post
+        /// a tick to the host.
+        ///
+        /// This is for a host whose wait is not descriptor-based, such as a
+        /// parent executor that sleeps on a futex, and for an event loop
+        /// without the I/O driver, which has no descriptor.
+        ///
+        /// # Panics
+        ///
+        /// [`build`](Self::build) and [`build_local`](Self::build_local)
+        /// panic if this is set: only an event loop has a host to notify.
+        ///
+        /// [`event_fd`]: crate::runtime::event_loop::EventLoop::event_fd
+        /// [`next_sleep`]: crate::runtime::event_loop::EventLoop::next_sleep
+        /// [`tick`]: crate::runtime::event_loop::EventLoop::tick
+        /// [`wake()`]: std::task::Waker::wake
+        pub fn on_work_available<F>(&mut self, f: F) -> &mut Self
+        where
+            F: Fn() + Send + Sync + 'static,
+        {
+            self.on_work_available = Some(std::sync::Arc::new(f));
+            self
+        }
+
+        fn assert_current_thread_event_loop(&self) {
+            #[cfg(feature = "rt-multi-thread")]
+            if let Kind::MultiThread = self.kind {
+                panic!("multi_thread is not supported for an event loop");
+            }
         }
     }
 
@@ -1308,6 +1450,9 @@ impl Builder {
     /// # }
     /// # }
     /// ```
+    ///
+    /// An event loop built with `build_event_loop` has no `event_interval`:
+    /// the host bounds each batch with `tick`'s `max_tasks`.
     #[track_caller]
     pub fn event_interval(&mut self, val: u32) -> &mut Self {
         assert!(val > 0, "event_interval must be greater than 0");
@@ -1787,6 +1932,8 @@ impl Builder {
                 after_unpark: self.after_unpark.clone(),
                 before_spawn: self.before_spawn.clone(),
                 #[cfg(tokio_unstable)]
+                on_work_available: self.on_work_available.clone(),
+                #[cfg(tokio_unstable)]
                 before_poll: self.before_poll.clone(),
                 #[cfg(tokio_unstable)]
                 after_poll: self.after_poll.clone(),
@@ -2209,6 +2356,8 @@ cfg_rt_multi_thread! {
                     before_park: self.before_park.clone(),
                     after_unpark: self.after_unpark.clone(),
                     before_spawn: self.before_spawn.clone(),
+                    #[cfg(tokio_unstable)]
+                    on_work_available: None,
                     #[cfg(tokio_unstable)]
                     before_poll: self.before_poll.clone(),
                     #[cfg(tokio_unstable)]

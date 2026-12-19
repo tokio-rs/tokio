@@ -1021,3 +1021,12 @@ mod unstable {
         assert_value!(tokio::task::join_set::Builder<'_, YY>: Send & Sync & Unpin);
     }
 }
+
+#[cfg(tokio_unstable)]
+mod event_loop {
+    use super::*;
+
+    assert_value!(tokio::runtime::event_loop::EventLoop: Send & Sync & Unpin);
+    assert_value!(tokio::runtime::event_loop::LocalEventLoop: !Send & !Sync & Unpin);
+    assert_value!(tokio::runtime::event_loop::Unparker: Send & Sync & Unpin);
+}
