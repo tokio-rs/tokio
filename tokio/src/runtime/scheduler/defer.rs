@@ -31,7 +31,7 @@ impl Defer {
 
     pub(crate) fn wake(&self) {
         while let Some(waker) = self.deferred.borrow_mut().pop() {
-            waker.wake();
+            let _ = crate::runtime::task::catch_unwind(|| waker.wake());
         }
     }
 

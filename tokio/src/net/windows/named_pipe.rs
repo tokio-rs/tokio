@@ -23,12 +23,7 @@ cfg_io_util! {
 #[cfg(windows)]
 mod doc {
     pub(super) use crate::os::windows::ffi::OsStrExt;
-    pub(super) mod windows_sys {
-        pub(crate) use windows_sys::{
-            Win32::Foundation::*, Win32::Storage::FileSystem::*, Win32::System::Pipes::*,
-            Win32::System::SystemServices::*,
-        };
-    }
+    pub(super) use crate::windows as windows_sys;
     pub(super) use mio::windows as mio_windows;
 }
 
@@ -1785,7 +1780,7 @@ impl ServerOptions {
             access_system_security: false,
             pipe_mode: PipeMode::Byte,
             reject_remote_clients: true,
-            max_instances: windows_sys::PIPE_UNLIMITED_INSTANCES,
+            max_instances: windows_sys::PIPE_UNLIMITED_INSTANCES as u32,
             out_buffer_size: 65536,
             in_buffer_size: 65536,
             default_timeout: 0,
@@ -2361,8 +2356,8 @@ impl ServerOptions {
         let h = unsafe {
             windows_sys::CreateNamedPipeW(
                 addr.as_ptr(),
-                open_mode,
-                pipe_mode,
+                open_mode as u32,
+                pipe_mode as u32,
                 self.max_instances,
                 self.out_buffer_size,
                 self.in_buffer_size,
@@ -2416,8 +2411,8 @@ impl ClientOptions {
         Self {
             generic_read: true,
             generic_write: true,
-            security_qos_flags: windows_sys::SECURITY_IDENTIFICATION
-                | windows_sys::SECURITY_SQOS_PRESENT,
+            security_qos_flags: (windows_sys::SECURITY_IDENTIFICATION
+                | windows_sys::SECURITY_SQOS_PRESENT) as u32,
             pipe_mode: PipeMode::Byte,
         }
     }
@@ -2467,7 +2462,7 @@ impl ClientOptions {
     /// [Impersonation Levels]: https://docs.microsoft.com/en-us/windows/win32/api/winnt/ne-winnt-security_impersonation_level
     pub fn security_qos_flags(&mut self, flags: u32) -> &mut Self {
         // See: https://github.com/rust-lang/rust/pull/58216
-        self.security_qos_flags = flags | windows_sys::SECURITY_SQOS_PRESENT;
+        self.security_qos_flags = flags | windows_sys::SECURITY_SQOS_PRESENT as u32;
         self
     }
 
@@ -2564,7 +2559,7 @@ impl ClientOptions {
                 access |= windows_sys::GENERIC_READ;
             }
             if self.generic_write {
-                access |= windows_sys::GENERIC_WRITE;
+                access |= windows_sys::GENERIC_WRITE as u32;
             }
             access
         };
@@ -2579,7 +2574,7 @@ impl ClientOptions {
                 desired_access,
                 0,
                 attrs as *mut _,
-                windows_sys::OPEN_EXISTING,
+                windows_sys::OPEN_EXISTING as u32,
                 self.get_flags(),
                 null_mut(),
             )
@@ -2596,13 +2591,13 @@ impl ClientOptions {
         let handle = unsafe { OwnedHandle::from_raw_handle(h as _) };
 
         if matches!(self.pipe_mode, PipeMode::Message) {
-            let mode = windows_sys::PIPE_READMODE_MESSAGE;
+            let mut mode = windows_sys::PIPE_READMODE_MESSAGE as u32;
             // SAFETY: `handle` wraps a valid, open handle that we own for the
             // duration of this call.
             let result = unsafe {
                 windows_sys::SetNamedPipeHandleState(
                     handle.as_raw_handle() as _,
-                    &mode,
+                    &mut mode,
                     ptr::null_mut(),
                     ptr::null_mut(),
                 )
@@ -2620,7 +2615,7 @@ impl ClientOptions {
     }
 
     fn get_flags(&self) -> u32 {
-        self.security_qos_flags | windows_sys::FILE_FLAG_OVERLAPPED
+        self.security_qos_flags | windows_sys::FILE_FLAG_OVERLAPPED as u32
     }
 }
 
@@ -2725,11 +2720,11 @@ unsafe fn named_pipe_info(handle: RawHandle) -> io::Result<PipeInfo> {
     let mut end = PipeEnd::Client;
     let mut mode = PipeMode::Byte;
 
-    if flags & windows_sys::PIPE_SERVER_END != 0 {
+    if flags & windows_sys::PIPE_SERVER_END as u32 != 0 {
         end = PipeEnd::Server;
     }
 
-    if flags & windows_sys::PIPE_TYPE_MESSAGE != 0 {
+    if flags & windows_sys::PIPE_TYPE_MESSAGE as u32 != 0 {
         mode = PipeMode::Message;
     }
 

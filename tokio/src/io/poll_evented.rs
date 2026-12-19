@@ -196,7 +196,7 @@ feature! {
             &'a self,
             cx: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
-            #[allow(unused_variables)] short_read_means_drained: bool,
+            short_read_means_drained: bool,
         ) -> Poll<io::Result<()>>
         where
             &'a E: io::Read + 'a,
@@ -208,8 +208,6 @@ feature! {
 
                 let b = unsafe { &mut *(buf.unfilled_mut() as *mut [std::mem::MaybeUninit<u8>] as *mut [u8]) };
 
-                // used only when the cfgs below apply
-                #[allow(unused_variables)]
                 let len = b.len();
 
                 match self.io.as_ref().unwrap().read(b) {
@@ -222,7 +220,8 @@ feature! {
                         //
                         // Read more:
                         // https://github.com/tokio-rs/tokio/issues/5866
-                        #[cfg(all(
+                        if cfg!(all(
+                            // keep in sync with poll_write
                             not(mio_unsupported_force_poll_poll),
                             any(
                                 // epoll
@@ -241,8 +240,7 @@ feature! {
                                 target_os = "visionos",
                                 target_os = "watchos",
                             )
-                        ))]
-                        if short_read_means_drained && 0 < n && n < len {
+                        )) && short_read_means_drained && read_drained(n, len) {
                             self.registration.clear_readiness(evt);
                         }
 
@@ -266,10 +264,48 @@ feature! {
         {
             use std::io::Write;
 
-            // A positive short write (e.g. Linux MAX_RW_COUNT) does not imply
-            // WouldBlock, and there may be no new edge, so keep write readiness.
-            self.registration
-                .poll_write_io(cx, || self.io.as_ref().unwrap().write(buf))
+            loop {
+                let evt = ready!(self.registration.poll_write_ready(cx))?;
+
+                match self.io.as_ref().unwrap().write(buf) {
+                    Ok(n) => {
+                        // if we write only part of our buffer, this is sufficient on unix to show
+                        // that the socket buffer is full.  Unfortunately this assumption
+                        // fails for level-triggered selectors (like on Windows or poll even for
+                        // UNIX): https://github.com/tokio-rs/tokio/issues/5866
+                        #[cfg(all(
+                            // keep in sync with poll_read
+                            not(mio_unsupported_force_poll_poll),
+                            any(
+                                // epoll
+                                target_os = "android",
+                                target_os = "illumos",
+                                target_os = "linux",
+                                target_os = "redox",
+                                // kqueue
+                                target_os = "dragonfly",
+                                target_os = "freebsd",
+                                target_os = "ios",
+                                target_os = "macos",
+                                target_os = "netbsd",
+                                target_os = "openbsd",
+                                target_os = "tvos",
+                                target_os = "visionos",
+                                target_os = "watchos",
+                            )
+                        ))]
+                        if 0 < n && n < buf.len() {
+                            self.registration.clear_readiness(evt);
+                        }
+
+                        return Poll::Ready(Ok(n));
+                    },
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        self.registration.clear_readiness(evt);
+                    }
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+            }
         }
 
         #[cfg(any(feature = "net", feature = "process"))]
@@ -284,6 +320,23 @@ feature! {
             use std::io::Write;
             self.registration.poll_write_io(cx, || self.io.as_ref().unwrap().write_vectored(bufs))
         }
+    }
+
+    fn read_drained(n: usize, len: usize) -> bool {
+        // The OS or standard library can cap a single read. Below 1 GiB,
+        // a read cannot have hit those caps.
+        0 < n && n < len && n < 1 << 30
+    }
+
+    #[cfg(all(test, not(loom)))]
+    #[test]
+    fn kernel_capped_read_does_not_mean_drained() {
+        let len = 1 << 31;
+        // INT_MAX and Linux MAX_RW_COUNT with 4 KiB and 64 KiB pages.
+        assert!(!read_drained(len - 1, len));
+        assert!(!read_drained(len - 4096, len));
+        assert!(!read_drained(len - 65536, len));
+        assert!(read_drained(512, len));
     }
 }
 

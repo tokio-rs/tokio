@@ -127,6 +127,19 @@ pub(super) enum Scheduler {
     MultiThread(MultiThread),
 }
 
+cfg_event_loop! {
+    impl Runtime {
+        /// The scheduler of a runtime known to be `current_thread`.
+        pub(crate) fn current_thread(&self) -> &CurrentThread {
+            match &self.scheduler {
+                Scheduler::CurrentThread(s) => s,
+                #[cfg(feature = "rt-multi-thread")]
+                Scheduler::MultiThread(_) => unreachable!("event loops are current_thread"),
+            }
+        }
+    }
+}
+
 impl Runtime {
     pub(super) fn from_parts(
         scheduler: Scheduler,
@@ -248,7 +261,7 @@ impl Runtime {
         let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
             self.handle
-                .spawn_named(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
+                .spawn_named(AutoBox::box_send(future), SpawnMeta::new_unnamed(fut_size))
         } else {
             self.handle
                 .spawn_named(future, SpawnMeta::new_unnamed(fut_size))
@@ -342,7 +355,10 @@ impl Runtime {
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
-            self.block_on_inner(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
+            self.block_on_inner(
+                AutoBox::box_borrowed(future),
+                SpawnMeta::new_unnamed(fut_size),
+            )
         } else {
             self.block_on_inner(future, SpawnMeta::new_unnamed(fut_size))
         }

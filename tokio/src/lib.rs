@@ -661,6 +661,17 @@ mod trace {
 
 mod util;
 
+// Regenerate with `cargo test -p tests-build --test windows_bindings` on Windows.
+#[cfg(all(windows, any(feature = "net", feature = "process", feature = "signal")))]
+#[allow(
+    clippy::upper_case_acronyms,
+    dead_code,
+    non_camel_case_types,
+    non_snake_case,
+    unreachable_pub
+)]
+mod windows;
+
 /// Due to the `Stream` trait's inclusion in `std` landing later than Tokio's 1.0
 /// release, most of the Tokio stream utilities have been moved into the [`tokio-stream`]
 /// crate.
