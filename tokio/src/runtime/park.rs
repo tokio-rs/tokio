@@ -241,8 +241,11 @@ impl Inner {
         ))]
         // Wasm without atomics doesn't have threads (except modern WASI targets like
         // wasip2/wasip3 with component-model threading), so just sleep.
+        //
+        // `wasm32-wasip1-threads` also lands here on stable Rust, which does not
+        // report its `atomics` feature.
         {
-            let _m = m;
+            drop(m);
             std::thread::sleep(dur);
         }
 
@@ -460,4 +463,58 @@ unsafe fn wake_by_ref(raw: *const ()) {
 #[cfg(loom)]
 pub(crate) fn current_thread_park_count() -> usize {
     CURRENT_THREAD_PARK_COUNT.with(|count| count.load(SeqCst))
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
+
+    #[test]
+    fn timed_park_releases_lock() {
+        const TIMEOUT: Duration = Duration::from_secs(2);
+        let max_held = TIMEOUT / 4;
+
+        let mut park = ParkThread::new();
+        let unpark = park.unpark();
+        let inner = park.inner.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let done2 = done.clone();
+
+        // Targets without threads, such as plain `wasm32-wasip1`, skip this.
+        let Ok(checker) = std::thread::Builder::new().spawn(move || {
+            let released = 'parks: loop {
+                while inner.state.load(SeqCst) != PARKED {
+                    std::thread::yield_now();
+                }
+                let start = Instant::now();
+                loop {
+                    if inner.mutex.try_lock().is_some() {
+                        break 'parks true;
+                    }
+                    if inner.state.load(SeqCst) != PARKED {
+                        continue 'parks;
+                    }
+                    if start.elapsed() > max_held {
+                        break 'parks false;
+                    }
+                    std::thread::yield_now();
+                }
+            };
+            done2.store(true, SeqCst);
+            unpark.unpark();
+            released
+        }) else {
+            return;
+        };
+
+        while !done.load(SeqCst) {
+            park.park_timeout(TIMEOUT);
+        }
+        assert!(
+            checker.join().unwrap(),
+            "the lock stayed held during a timed park"
+        );
+    }
 }
