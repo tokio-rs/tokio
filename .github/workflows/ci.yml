@@ -78,6 +78,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.event_name != 'pull_request' }}
           # FIXME: temporary workaround, see: https://github.com/Swatinem/rust-cache/issues/341
           cache-bin: ${{ matrix.os != 'macos-latest' }}
 
@@ -113,6 +114,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.event_name != 'pull_request' }}
           # FIXME: temporary workaround, see: https://github.com/Swatinem/rust-cache/issues/341
           cache-bin: ${{ matrix.os != 'macos-latest' }}
 
@@ -155,6 +157,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.event_name != 'pull_request' }}
           # FIXME: temporary workaround, see: https://github.com/Swatinem/rust-cache/issues/341
           cache-bin: ${{ matrix.os != 'macos-latest' }}
 
@@ -191,6 +194,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.event_name != 'pull_request' }}
           # FIXME: temporary workaround, see: https://github.com/Swatinem/rust-cache/issues/341
           cache-bin: ${{ matrix.os != 'macos-latest' }}
 
@@ -233,6 +237,8 @@ jobs:
         run: sed -i '/\[features\]/a plsend = ["parking_lot/send_guard"]' tokio/Cargo.toml
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       - name: Check tests --features ${{ env.TOKIO_STABLE_FEATURES }}
         run: |
@@ -258,6 +264,8 @@ jobs:
         uses: taiki-e/install-action@valgrind
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       # Compile tests
       - name: cargo build test-mem
         run: cargo build --features rt-net --bin test-mem
@@ -302,6 +310,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.event_name != 'pull_request' }}
           # FIXME: temporary workaround, see: https://github.com/Swatinem/rust-cache/issues/341
           cache-bin: ${{ matrix.os != 'macos-latest' }}
       # Run `tokio` with "unstable" cfg flag.
@@ -341,6 +350,8 @@ jobs:
           tool: cargo-nextest
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: test tokio full with sharded blocking queue
         run: cargo nextest run --features full
         working-directory: tokio
@@ -368,6 +379,8 @@ jobs:
           tool: cargo-nextest
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       # Run `tokio` with "unstable" and "taskdump" cfg flags.
       - name: test tokio full --cfg unstable --cfg taskdump
         run: |
@@ -400,6 +413,8 @@ jobs:
         with:
           tool: cargo-nextest
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       # Since the internal-mt-counters feature is only for debugging purposes,
       # we can enable all features including unstable.
       - name: check tokio full --cfg unstable --cfg internal-mt-counters
@@ -430,6 +445,8 @@ jobs:
         with:
           tool: cargo-nextest
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: miri
         run: |
           cargo miri nextest run --features full --lib --no-fail-fast
@@ -453,6 +470,8 @@ jobs:
         with:
           tool: cargo-nextest
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: miri
         run: |
           cargo miri nextest run --features full --test '*' --no-fail-fast
@@ -472,6 +491,8 @@ jobs:
           toolchain: ${{ env.rust_miri_nightly }}
           components: miri
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: miri-doc-test
         run: |
           cargo miri test --doc --features $TOKIO_STABLE_FEATURES --no-fail-fast
@@ -494,6 +515,8 @@ jobs:
           toolchain: ${{ env.rust_nightly }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: asan
         run: cargo test --workspace --features $TOKIO_STABLE_FEATURES --target x86_64-unknown-linux-gnu --tests -- --test-threads 1 --nocapture
         env:
@@ -543,6 +566,8 @@ jobs:
           target: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       # We don't use --all-features since io-uring will be enabled and is not supported on those targets.
       - run: cargo check --workspace --features $TOKIO_STABLE_FEATURES --target ${{ matrix.target }}
         env:
@@ -571,6 +596,8 @@ jobs:
         with:
           tool: cargo-hack
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo hack check -Zbuild-std --workspace --each-feature --target ${{ matrix.target.name }} --exclude-features "${{ matrix.target.exclude_features }}"
         env:
           RUSTFLAGS: --cfg tokio_unstable -Dwarnings
@@ -612,6 +639,8 @@ jobs:
           qemu: '7.2'
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Tests run with all features (including parking_lot)
         run: |
           set -euxo pipefail
@@ -662,6 +691,8 @@ jobs:
           qemu: '7.2'
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       # The `tokio_no_parking_lot` cfg is here to ensure the `sed` above does not silently break.
       - name: Tests run with all features (without parking_lot)
         run: |
@@ -700,6 +731,8 @@ jobs:
           qemu: '7.2'
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: test tokio --all-features
         run: |
           cargo nextest run -Zbuild-std -Zjson-target-spec --config unstable.json-target-spec=true --target target-specs/i686-unknown-linux-gnu.json -p tokio --features $TOKIO_STABLE_FEATURES,taskdump
@@ -726,6 +759,8 @@ jobs:
           tool: cargo-hack
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       # https://github.com/tokio-rs/tokio/pull/5356
       # https://github.com/tokio-rs/tokio/issues/5373
@@ -763,6 +798,8 @@ jobs:
         uses: taiki-e/install-action@cargo-hack
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: check --feature-powerset ${{ matrix.name }}
         run: cargo hack check --all --feature-powerset --exclude-features "${{ matrix.exclude_features }}" --depth 2 --keep-going
         env:
@@ -782,6 +819,8 @@ jobs:
         with:
           tool: cargo-hack
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: "cargo check"
         run: |
           # `cargo check -p tokio --all-features` must pass without `tokio_unstable`;
@@ -810,6 +849,8 @@ jobs:
         uses: taiki-e/install-action@cargo-hack
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: "check -Z minimal-versions"
         run: |
           # Remove dev-dependencies from Cargo.toml to prevent the next `cargo update`
@@ -856,6 +897,8 @@ jobs:
           toolchain: ${{ env.rust_stable }}
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       # Check fmt
       - name: "rustfmt --check"
         # Workaround for rust-lang/cargo#7732
@@ -876,6 +919,8 @@ jobs:
           toolchain: ${{ env.rust_clippy }}
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       # Run clippy
       - name: "clippy --workspace --features ${{ env.TOKIO_STABLE_FEATURES }}"
         run: |
@@ -915,6 +960,8 @@ jobs:
         with:
           toolchain: ${{ env.rust_nightly }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: "doc --lib --all-features"
         run: cargo doc --lib --no-deps --document-private-items --features $TOKIO_STABLE_FEATURES,${{ matrix.run.extra_features }}
         env:
@@ -932,6 +979,8 @@ jobs:
         with:
           toolchain: ${{ env.rust_stable }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: build --cfg loom
         run: cargo test --no-run --lib --features full
         working-directory: tokio
@@ -991,6 +1040,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.event_name != 'pull_request' }}
           # The cargo workspaces and target directory configuration.
           # These entries are separated by newlines and have the form
           # `$workspace -> $target`. The `$target` part is treated as a directory
@@ -1041,6 +1091,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.event_name != 'pull_request' }}
           # The cargo workspaces and target directory configuration.
           # These entries are separated by newlines and have the form
           # `$workspace -> $target`. The `$target` part is treated as a directory
@@ -1068,6 +1119,8 @@ jobs:
           toolchain: ${{ env.rust_nightly }}
           target: x86_64-fortanix-unknown-sgx
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       # NOTE: Currently the only test we can run is to build tokio with rt and sync features.
       - name: build tokio
         run: cargo build --target x86_64-fortanix-unknown-sgx --features rt,sync
@@ -1111,6 +1164,8 @@ jobs:
         uses: taiki-e/install-action@wasm-pack
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: test tokio (${{ matrix.name }})
         run: wasm-pack test --node -- --features "${{ matrix.features }}"
         working-directory: tokio
@@ -1142,6 +1197,8 @@ jobs:
           tool: cargo-hack,wasmtime@46.0.1
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: WASI test tokio full
         run: cargo test -p tokio --target ${{ matrix.target }} --features "sync,macros,io-util,rt,time"
         env:
@@ -1203,6 +1260,8 @@ jobs:
           tool: cargo-nextest,wasmtime-cli@51.0.0
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       - name: test tokio --target wasm32-wasip2
         run: cargo nextest run --target wasm32-wasip2 --features net,macros,rt,io-util
@@ -1240,6 +1299,8 @@ jobs:
           node-version: 26
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
 
       - name: Install cargo-hack
         uses: taiki-e/install-action@v2
@@ -1314,6 +1375,8 @@ jobs:
           # the README for details: https://github.com/awslabs/cargo-check-external-types
           toolchain: nightly-2025-08-06
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Install cargo-check-external-types
         uses: taiki-e/cache-cargo-install-action@v3
         with:
@@ -1336,6 +1399,8 @@ jobs:
         with:
           toolchain: ${{ env.rust_nightly }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz
       - name: Check /tokio/
