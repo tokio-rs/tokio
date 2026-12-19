@@ -147,6 +147,12 @@ impl Inner {
             return;
         }
 
+        // Within an event loop's tick a zero-duration park is a probe: the
+        // host already has the turn, and there is no activation to suspend.
+        if dur == Some(Duration::ZERO) && crate::runtime::jspi::in_host_turn() {
+            return;
+        }
+
         // If JSPI is disabled, then we cannot park on JSPI, so instead use a
         // spin loop for a timed park, and a panic for any other suspension.
         // A zero-duration park returns immediately as on native.
@@ -223,15 +229,24 @@ impl Inner {
             Err(actual) => panic!("inconsistent park_timeout state; actual = {actual}"),
         }
 
-        #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+        #[cfg(not(all(
+            target_family = "wasm",
+            not(target_feature = "atomics"),
+            not(all(target_os = "wasi", not(target_env = "p1")))
+        )))]
         // Wait with a timeout, and if we spuriously wake up or otherwise wake up
         // from a notification, we just want to unconditionally set the state back to
         // empty, either consuming a notification or un-flagging ourselves as
         // parked.
         let (_m, _result) = self.condvar.wait_timeout(m, dur).unwrap();
 
-        #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
-        // Wasm without atomics doesn't have threads, so just sleep.
+        #[cfg(all(
+            target_family = "wasm",
+            not(target_feature = "atomics"),
+            not(all(target_os = "wasi", not(target_env = "p1")))
+        ))]
+        // Wasm without atomics doesn't have threads (except modern WASI targets like
+        // wasip2/wasip3 with component-model threading), so just sleep.
         {
             let _m = m;
             std::thread::sleep(dur);

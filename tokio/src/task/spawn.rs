@@ -176,9 +176,9 @@ cfg_rt! {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        let fut_size = std::mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
-            spawn_inner(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
+            spawn_inner(AutoBox::box_send(future), SpawnMeta::new_unnamed(fut_size))
         } else {
             spawn_inner(future, SpawnMeta::new_unnamed(fut_size))
         }

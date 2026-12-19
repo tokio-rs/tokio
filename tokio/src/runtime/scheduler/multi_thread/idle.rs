@@ -192,7 +192,7 @@ impl State {
 
     /// Track a sleeping worker
     ///
-    /// Returns `true` if this is the final searching worker.
+    /// Returns `true` if no searching workers remain after this transition.
     fn dec_num_unparked(cell: &AtomicUsize, is_searching: bool) -> bool {
         let mut dec = 1 << UNPARK_SHIFT;
 
@@ -202,7 +202,7 @@ impl State {
 
         let prev = State(cell.fetch_sub(dec, SeqCst));
         debug_assert!(prev.num_unparked() > 0, "{prev:?}");
-        is_searching && prev.num_searching() == 1
+        prev.num_searching() == usize::from(is_searching)
     }
 
     /// Number of workers currently searching

@@ -56,7 +56,7 @@ Make sure you enable the full features of the tokio crate on Cargo.toml:
 
 ```toml
 [dependencies]
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.2", features = ["full"] }
 ```
 Then, on your main.rs:
 
@@ -207,6 +207,10 @@ Note that although we try to avoid the situation where a dependency transitively
 increases the MSRV of Tokio, we do not guarantee that this does not happen.
 However, every minor release will have some set of versions of dependencies that
 works with the MSRV of that minor release.
+
+An exception to this is the optional `parking_lot` feature, which is not
+included in `full`. Enabling the `parking_lot` feature requires the MSRV of the
+`parking_lot` crate.
 
 ## Release schedule
 

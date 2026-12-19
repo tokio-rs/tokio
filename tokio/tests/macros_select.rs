@@ -229,7 +229,6 @@ async fn nested() {
 mod pointer_64_tests {
     use super::maybe_tokio_test;
     use futures::future;
-    use std::mem;
 
     #[maybe_tokio_test]
     async fn struct_size_1() {
@@ -241,7 +240,7 @@ mod pointer_64_tests {
             }
         };
 
-        assert_eq!(mem::size_of_val(&fut), 32);
+        assert_eq!(size_of_val(&fut), 32);
     }
 
     #[maybe_tokio_test]
@@ -256,7 +255,7 @@ mod pointer_64_tests {
             }
         };
 
-        assert_eq!(mem::size_of_val(&fut), 40);
+        assert_eq!(size_of_val(&fut), 40);
     }
 
     #[maybe_tokio_test]
@@ -273,7 +272,7 @@ mod pointer_64_tests {
             }
         };
 
-        assert_eq!(mem::size_of_val(&fut), 48);
+        assert_eq!(size_of_val(&fut), 48);
     }
 }
 
@@ -923,10 +922,7 @@ fn cfg_disabled_branch_has_no_future_or_output_storage() {
         }
     };
 
-    assert_eq!(
-        std::mem::size_of_val(&with_disabled),
-        std::mem::size_of_val(&baseline)
-    );
+    assert_eq!(size_of_val(&with_disabled), size_of_val(&baseline));
 }
 
 #[maybe_tokio_test]
