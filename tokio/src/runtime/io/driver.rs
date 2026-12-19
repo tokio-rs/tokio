@@ -266,6 +266,10 @@ impl Driver {
                     .expect("failed to flush io_uring completion queue overflow");
                 ctx.dispatch_completions();
             }
+
+            let deferred = std::mem::take(&mut ctx.deferred);
+            drop(guard);
+            UringContext::process_deferred(deferred);
         }
 
         handle.metrics.incr_ready_count_by(ready_count);
