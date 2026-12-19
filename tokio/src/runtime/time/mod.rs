@@ -28,7 +28,7 @@ use crate::runtime::scheduler;
 use crate::time::error::Error;
 #[cfg(feature = "test-util")]
 use crate::time::ClockState;
-use crate::time::{Clock, Duration};
+use crate::time::{Clock, Duration, Instant};
 use crate::util::WakeList;
 
 use std::fmt;
@@ -226,14 +226,14 @@ impl Driver {
                         duration = std::cmp::min(limit, duration);
                     }
 
-                    self.park_thread_timeout(rt_handle, duration);
+                    self.park_thread_timeout(rt_handle, Some(now), duration);
                 } else {
                     self.park.park_timeout(rt_handle, Duration::from_secs(0));
                 }
             }
             None => {
                 if let Some(duration) = limit {
-                    self.park_thread_timeout(rt_handle, duration);
+                    self.park_thread_timeout(rt_handle, None, duration);
                 } else {
                     self.park.park(rt_handle);
                 }
@@ -245,9 +245,16 @@ impl Driver {
     }
 
     cfg_test_util! {
-        fn park_thread_timeout(&mut self, rt_handle: &driver::Handle, duration: Duration) {
+        /// `now` is the clock reading `duration` was computed from, if any.
+        fn park_thread_timeout(
+            &mut self,
+            rt_handle: &driver::Handle,
+            now: Option<Instant>,
+            duration: Duration,
+        ) {
             let handle = rt_handle.time();
             let clock = rt_handle.clock();
+            let now = now.unwrap_or_else(|| clock.now());
 
             match clock.state() {
                 ClockState::Paused => {
@@ -259,9 +266,7 @@ impl Driver {
                     // advance the clock.
                     if !handle.did_wake() {
                         // Simulate advancing time
-                        if let Err(msg) = clock.advance(duration) {
-                            panic!("{}", msg);
-                        }
+                        clock.try_auto_advance(now, duration);
                     }
                 }
                 ClockState::PausedInhibited if !duration.is_zero() => {
@@ -274,7 +279,12 @@ impl Driver {
     }
 
     cfg_not_test_util! {
-        fn park_thread_timeout(&mut self, rt_handle: &driver::Handle, duration: Duration) {
+        fn park_thread_timeout(
+            &mut self,
+            rt_handle: &driver::Handle,
+            _now: Option<Instant>,
+            duration: Duration,
+        ) {
             self.park.park_timeout(rt_handle, duration);
         }
     }
