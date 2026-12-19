@@ -960,6 +960,37 @@ async fn peek_entries_sharing_a_wheel_slot() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn peek_entries_sharing_a_deadline_above_level_zero() {
+    // Entries that share a deadline in a level-one slot are reordered when the
+    // slot cascades down, so `peek` has to account for that to agree with
+    // `poll_expired`.
+    let mut queue = task::spawn(DelayQueue::new());
+
+    let now = Instant::now();
+
+    let first = queue.insert_at("first", now + ms(100));
+    let second = queue.insert_at("second", now + ms(100));
+
+    let peeked = queue.peek().unwrap();
+    assert!(peeked == first || peeked == second);
+
+    sleep(ms(100)).await;
+
+    assert_eq!(queue.peek(), Some(peeked));
+
+    let entry = assert_ready_some!(poll!(queue));
+    assert_eq!(entry.key(), peeked);
+
+    let other = if peeked == first { second } else { first };
+    assert_eq!(queue.peek(), Some(other));
+
+    let entry = assert_ready_some!(poll!(queue));
+    assert_eq!(entry.key(), other);
+
+    assert!(queue.peek().is_none());
+}
+
+#[tokio::test(start_paused = true)]
 async fn wake_after_remove_last() {
     let mut queue = task::spawn(DelayQueue::new());
     let key = queue.insert("foo", ms(1000));

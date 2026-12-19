@@ -1264,7 +1264,7 @@ impl<T> wheel::Stack for Stack<T> {
         self.head
     }
 
-    fn peek_earliest(&self, store: &Self::Store) -> Option<Self::Owned> {
+    fn peek_earliest(&self, store: &Self::Store, last_tie_wins: bool) -> Option<Self::Owned> {
         let head = self.head?;
         let mut earliest = (head, store[head].when);
         let mut curr = store[head].next;
@@ -1272,10 +1272,7 @@ impl<T> wheel::Stack for Stack<T> {
         while let Some(key) = curr {
             let data = &store[key];
 
-            // The comparison is strict so that the first entry seen wins a tie,
-            // which agrees with `pop` when every entry in the slot shares a
-            // deadline.
-            if data.when < earliest.1 {
+            if data.when < earliest.1 || (last_tie_wins && data.when == earliest.1) {
                 earliest = (key, data.when);
             }
 
