@@ -1167,8 +1167,9 @@ impl Builder {
     ///
     /// # Errors
     ///
-    /// Returns an error if the I/O driver or other OS resources required by the
-    /// runtime cannot be initialized.
+    /// Returns an error if the I/O driver cannot be initialized or if the
+    /// operating system cannot create resources required by the runtime, such
+    /// as worker threads for a multi-thread runtime.
     pub fn build(&mut self) -> io::Result<Runtime> {
         self.assert_not_event_loop();
         match &self.kind {
