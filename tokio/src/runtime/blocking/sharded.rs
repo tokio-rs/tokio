@@ -187,7 +187,7 @@ impl ShardedImpl {
     /// has already popped it.
     fn remove(&self, index: usize, id: task::Id, metrics: &SpawnerMetrics) -> Option<Task> {
         let mut shard = self.shards[index].lock();
-        let position = shard.queue.iter().position(|task| task.id() == id)?;
+        let position = shard.queue.iter().rposition(|task| task.id() == id)?;
         let task = shard.queue.remove(position)?;
         metrics.dec_queue_depth();
         if shard.queue.is_empty() {
