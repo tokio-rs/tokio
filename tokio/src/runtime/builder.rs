@@ -756,8 +756,13 @@ impl Builder {
         self
     }
 
-    /// Executes function `f` after each thread is started but before it starts
-    /// doing work.
+    /// Executes function `f` on each thread spawned by the runtime before that
+    /// thread starts doing work. This includes async worker threads and
+    /// blocking pool threads.
+    ///
+    /// This callback does not run on the thread calling [`Runtime::block_on`].
+    /// If the runtime's work depends on thread-local state, initialize it
+    /// separately on the calling thread before calling `block_on`.
     ///
     /// This is intended for bookkeeping and monitoring use cases.
     ///
@@ -785,7 +790,10 @@ impl Builder {
         self
     }
 
-    /// Executes function `f` before each thread stops.
+    /// Executes function `f` before each thread spawned by the runtime stops.
+    /// This includes async worker threads and blocking pool threads.
+    ///
+    /// This callback does not run on the thread calling [`Runtime::block_on`].
     ///
     /// This is intended for bookkeeping and monitoring use cases.
     ///
@@ -819,6 +827,11 @@ impl Builder {
     ///
     /// This can be used to start work only when the executor is idle, or for bookkeeping
     /// and monitoring purposes.
+    ///
+    /// On a multi-thread runtime, this callback runs on async worker threads,
+    /// not on the thread calling [`Runtime::block_on`]. On a current-thread
+    /// runtime, it runs on the thread driving the scheduler via `block_on`.
+    /// It does not run when a thread parks while waiting for blocking pool work.
     ///
     /// Note: There can only be one park callback for a runtime; calling this function
     /// more than once replaces the last callback defined, rather than adding to it.
@@ -899,6 +912,8 @@ impl Builder {
     /// This is intended for bookkeeping and monitoring use cases; note that work
     /// in this callback will increase latencies when the application has allowed one or
     /// more runtime threads to go idle.
+    ///
+    /// This callback runs on the same threads as [`Builder::on_thread_park`].
     ///
     /// Note: There can only be one unpark callback for a runtime; calling this function
     /// more than once replaces the last callback defined, rather than adding to it.
