@@ -91,7 +91,10 @@ impl<'a> Builder<'a> {
     {
         let fut_size = size_of::<Fut>();
         Ok(if AutoBox::<Fut>::SHOULD_BOX {
-            super::spawn::spawn_inner(AutoBox::box_send(future), SpawnMeta::new(self.name, fut_size))
+            super::spawn::spawn_inner(
+                AutoBox::box_send(future),
+                SpawnMeta::new(self.name, fut_size),
+            )
         } else {
             super::spawn::spawn_inner(future, SpawnMeta::new(self.name, fut_size))
         })
@@ -112,7 +115,10 @@ impl<'a> Builder<'a> {
     {
         let fut_size = size_of::<Fut>();
         Ok(if AutoBox::<Fut>::SHOULD_BOX {
-            handle.spawn_named(AutoBox::box_send(future), SpawnMeta::new(self.name, fut_size))
+            handle.spawn_named(
+                AutoBox::box_send(future),
+                SpawnMeta::new(self.name, fut_size),
+            )
         } else {
             handle.spawn_named(future, SpawnMeta::new(self.name, fut_size))
         })
