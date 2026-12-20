@@ -314,7 +314,7 @@ where
         // prevent a `Pending` shutdown from ever being polled to completion.
         if !self.state.borrow().shutdown_started {
             ready!(self.as_mut().poll_flush(cx))?;
-            self.state.borrow_mut().shutdown_started = true;
+            self.as_mut().project().state.borrow_mut().shutdown_started = true;
         }
         ready!(self.project().inner.poll_shutdown(cx))?;
 
