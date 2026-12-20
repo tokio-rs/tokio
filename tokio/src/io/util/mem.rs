@@ -56,7 +56,7 @@ pub struct DuplexStream {
 /// Use [`SimplexStream::new_unsplit`] to create a single handle for both
 /// reading and writing. If you need separate read and write halves, prefer
 /// [`tokio_util::io::simplex::new`] (from `tokio-util` with the `io`
-/// feature), as splitting a `SimplexStream` with [`split`](crate::io::split)
+/// feature), as splitting a `SimplexStream` with [`split`](crate::io::split())
 /// does not close the pipe when one half is dropped.
 ///
 /// # Example
