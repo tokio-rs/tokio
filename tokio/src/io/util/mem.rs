@@ -251,6 +251,8 @@ impl Wakers {
 /// `tokio_util::io::simplex::new` returns `(Sender, Receiver)`, whereas this
 /// function returns `(reader, writer)`.
 ///
+/// Despite being deprecated, this function will never be removed.
+///
 /// # Unify reader and writer
 ///
 /// The reader and writer half can be unified into a single structure
