@@ -61,10 +61,29 @@ cfg_test_util! {
         }
     }
 
+    /// Applies a manual change to the current runtime's clock, then wakes the
+    /// runtime so a driver parked on a timeout from the old clock re-parks.
+    #[track_caller]
+    fn change_clock(f: impl FnOnce(&Clock) -> Result<(), &'static str>) {
+        with_clock(|maybe_clock| match maybe_clock {
+            Some(clock) => f(clock),
+            None => Err("time cannot be frozen from outside the Tokio runtime"),
+        });
+
+        crate::runtime::Handle::current().inner.unpark_timer();
+    }
+
     /// A handle to a source of time.
     #[derive(Debug)]
     pub(crate) struct Clock {
         inner: Mutex<Inner>,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum ClockState {
+        Running,
+        Paused,
+        PausedInhibited,
     }
 
     // Used to track if the clock was ever paused. This is an optimization to
@@ -159,12 +178,7 @@ cfg_test_util! {
     /// [`spawn_blocking`]: crate::task::spawn_blocking
     #[track_caller]
     pub fn pause() {
-        with_clock(|maybe_clock| {
-            match maybe_clock {
-                Some(clock) => clock.pause(),
-                None => Err("time cannot be frozen from outside the Tokio runtime"),
-            }
-        });
+        change_clock(Clock::pause);
     }
 
     /// Resumes time.
@@ -268,14 +282,7 @@ cfg_test_util! {
     ///
     /// [`sleep`]: fn@crate::time::sleep
     pub async fn advance(duration: Duration) {
-        with_clock(|maybe_clock| {
-            let clock = match maybe_clock {
-                Some(clock) => clock,
-                None => return Err("time cannot be frozen from outside the Tokio runtime"),
-            };
-
-            clock.advance(duration)
-        });
+        change_clock(|clock| clock.advance(duration));
 
         crate::task::yield_now().await;
     }
@@ -351,9 +358,15 @@ cfg_test_util! {
             inner.auto_advance_inhibit_count -= 1;
         }
 
-        pub(crate) fn can_auto_advance(&self) -> bool {
+        pub(crate) fn state(&self) -> ClockState {
             let inner = self.inner.lock();
-            inner.unfrozen.is_none() && inner.auto_advance_inhibit_count == 0
+            if inner.unfrozen.is_some() {
+                ClockState::Running
+            } else if inner.auto_advance_inhibit_count == 0 {
+                ClockState::Paused
+            } else {
+                ClockState::PausedInhibited
+            }
         }
 
         pub(crate) fn advance(&self, duration: Duration) -> Result<(), &'static str> {

@@ -240,3 +240,37 @@ fn concurrent_permit_updates() {
         assert_eq!(semaphore.available_permits(), 5);
     })
 }
+
+#[test]
+fn repoll_assign_close_conserves_permits() {
+    let mut builder = loom::model::Builder::new();
+    builder.preemption_bound = Some(3);
+    builder.check(|| {
+        let semaphore = Arc::new(Semaphore::new(0));
+        let semaphore2 = semaphore.clone();
+        let thread = thread::spawn(move || {
+            block_on(async move {
+                let mut acquire = Box::pin(semaphore2.acquire(1));
+                let got = poll_fn(|cx| {
+                    let result = match acquire.as_mut().poll(cx) {
+                        Poll::Pending => acquire.as_mut().poll(cx),
+                        result => result,
+                    };
+                    Poll::Ready(matches!(result, Poll::Ready(Ok(()))))
+                })
+                .await;
+                drop(acquire);
+                if got {
+                    semaphore2.release(1);
+                }
+            });
+        });
+
+        semaphore.release(1);
+        semaphore.release(1);
+        semaphore.close();
+        thread.join().unwrap();
+
+        assert_eq!(semaphore.available_permits(), 2);
+    });
+}

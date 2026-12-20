@@ -401,7 +401,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::error::Error as StdError;
 use std::io::{self, Cursor};
-use std::{cmp, fmt, mem};
+use std::{cmp, fmt};
 
 /// Configure length delimited `LengthDelimitedCodec`s.
 ///
@@ -547,6 +547,17 @@ impl LengthDelimitedCodec {
                 }
             }
         };
+
+        // Reject the frame if the frame ends before its own length field.
+        //
+        // In the worst case, this can lead to infinite loops if not
+        // rejected.
+        if n.saturating_add(self.builder.get_num_skip()) < head_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the frame is shorter than its own length field",
+            ));
+        }
 
         src.advance(self.builder.get_num_skip());
 
@@ -869,7 +880,7 @@ impl Builder {
     /// # pub fn main() {}
     /// ```
     pub fn length_field_type<T: builder::LengthFieldType>(&mut self) -> &mut Self {
-        self.length_field_length(mem::size_of::<T>())
+        self.length_field_length(size_of::<T>())
     }
 
     /// Sets the number of bytes used to represent the length field

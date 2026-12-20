@@ -16,11 +16,20 @@ cfg_io_std! {
     /// to occur as a single write, so multiple threads writing data with
     /// [`write_all`] may result in interleaved output.
     ///
+    /// For technical reasons, writes to stderr are performed as ordinary
+    /// blocking writes on a thread from Tokio's [blocking thread pool], and it
+    /// is impossible to cancel a write once it has been started. Dropping the
+    /// `Stderr` handle, or a future that is waiting for a write to complete,
+    /// does not stop the write, and the data is still written. Runtime shutdown
+    /// waits for such writes to finish, so a write that blocks (for example,
+    /// because stderr is a pipe that is not being read) can make shutdown hang.
+    ///
     /// Created by the [`stderr`] function.
     ///
     /// [`stderr`]: stderr()
     /// [`AsyncWrite`]: AsyncWrite
     /// [`write_all`]: crate::io::AsyncWriteExt::write_all()
+    /// [blocking thread pool]: fn@crate::task::spawn_blocking
     ///
     /// # Examples
     ///
