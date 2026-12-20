@@ -51,12 +51,13 @@ pub struct DuplexStream {
     write: Arc<Mutex<SimplexStream>>,
 }
 
-/// A unidirectional pipe to read and write bytes in memory.
+/// A unidirectional in-memory pipe for reading and writing bytes.
 ///
-/// Use [`SimplexStream::new_unsplit`] to create a single handle for reading
-/// and writing. For separate sender and receiver handles that close on drop,
-/// use [`tokio_util::io::simplex::new`](https://docs.rs/tokio-util/latest/tokio_util/io/simplex/fn.new.html)
-/// with the `tokio-util` crate's `io` feature.
+/// Use [`SimplexStream::new_unsplit`] to create a single handle for both
+/// reading and writing. If you need separate read and write halves, prefer
+/// [`tokio_util::io::simplex::new`] (from `tokio-util` with the `io`
+/// feature), as splitting a `SimplexStream` with [`split`](crate::io::split)
+/// does not close the pipe when one half is dropped.
 ///
 /// # Example
 ///
@@ -73,6 +74,8 @@ pub struct DuplexStream {
 /// # Ok(())
 /// # }
 /// ```
+///
+/// [`tokio_util::io::simplex::new`]: https://docs.rs/tokio-util/latest/tokio_util/io/simplex/fn.new.html
 #[derive(Debug)]
 #[cfg_attr(docsrs, doc(cfg(feature = "io-util")))]
 pub struct SimplexStream {
@@ -239,11 +242,14 @@ impl Wakers {
 ///
 /// # Deprecation
 ///
-/// Dropping either half does not close the pipe or wake the other half.
-/// This may leave reads or writes pending forever. Use
-/// [`tokio_util::io::simplex::new`](https://docs.rs/tokio-util/latest/tokio_util/io/simplex/fn.new.html)
-/// with the `tokio-util` crate's `io` feature instead. The replacement
-/// returns `(Sender, Receiver)` rather than `(reader, writer)`.
+/// This function is deprecated because dropping either half does not close
+/// the pipe or notify the other half, which can cause reads or writes on the
+/// remaining half to hang forever.
+///
+/// Prefer [`tokio_util::io::simplex::new`] (from `tokio-util` with the `io`
+/// feature), which closes the pipe when either half is dropped. Note that
+/// `tokio_util::io::simplex::new` returns `(Sender, Receiver)`, whereas this
+/// function returns `(reader, writer)`.
 ///
 /// # Unify reader and writer
 ///
@@ -270,7 +276,9 @@ impl Wakers {
 /// # Panics
 ///
 /// This function panics if `max_buf_size` is 0.
-#[deprecated(note = "use `tokio_util::io::simplex::new` to close the pipe on drop")]
+///
+/// [`tokio_util::io::simplex::new`]: https://docs.rs/tokio-util/latest/tokio_util/io/simplex/fn.new.html
+#[deprecated(note = "use `tokio_util::io::simplex::new` instead")]
 #[track_caller]
 #[cfg_attr(docsrs, doc(cfg(feature = "io-util")))]
 pub fn simplex(max_buf_size: usize) -> (ReadHalf<SimplexStream>, WriteHalf<SimplexStream>) {
