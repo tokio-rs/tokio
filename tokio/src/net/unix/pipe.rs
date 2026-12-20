@@ -351,11 +351,6 @@ enum PipeEnd {
 /// Note that using read-write access mode with FIFO files is not defined by
 /// the POSIX standard and it is only guaranteed to work on Linux.
 ///
-/// Shutting down a `Sender` closes its file descriptor, so the reader sees
-/// EOF and later writes fail with a broken pipe error. After the shutdown,
-/// `as_raw_fd()` and `as_fd()` panic, since there is no descriptor left
-/// to borrow.
-///
 /// ```ignore
 /// use tokio::io::AsyncWriteExt;
 /// use tokio::net::unix::pipe;
@@ -372,6 +367,11 @@ enum PipeEnd {
 /// # Ok(())
 /// # }
 /// ```
+///
+/// Shutting down a `Sender` closes its file descriptor, so the reader sees
+/// EOF. Further writes, readiness checks, and conversions to an owned file
+/// descriptor return a broken pipe error. Accessing the file descriptor via
+/// `as_raw_fd()` or `as_fd()` after shutdown panics.
 ///
 /// [`ENXIO`]: https://docs.rs/libc/latest/libc/constant.ENXIO.html
 #[derive(Debug)]
