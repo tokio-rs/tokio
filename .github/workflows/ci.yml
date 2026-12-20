@@ -1105,7 +1105,20 @@ jobs:
         working-directory: quinn
         env:
           RUSTFLAGS: ""
-        run: cargo test
+        run: |
+          # Quinn's lockfile can pin a different version of Tokio despite the patch.
+          tokio=$(cargo metadata --manifest-path ../tokio/Cargo.toml --format-version 1 --no-deps |
+            jq -ej '.packages[] | select(.name == "tokio") | [.version, .id] | @tsv')
+          read -r version expected <<< "$tokio"
+          cargo update -p tokio --precise "$version"
+
+          # The same version may also be available on crates.io.
+          actual=$(cargo pkgid --locked tokio)
+          if [[ "$actual" != "$expected" ]]; then
+            echo "Expected $expected, got $actual" >&2
+            exit 1
+          fi
+          cargo test --locked
 
   x86_64-fortanix-unknown-sgx:
     name: build tokio for x86_64-fortanix-unknown-sgx
