@@ -119,6 +119,7 @@ impl<T, U> Framed<T, U> {
                     write: WriteFrame {
                         buffer: BytesMut::with_capacity(capacity),
                         backpressure_boundary: capacity,
+                        shutdown_started: false,
                     },
                 },
             },

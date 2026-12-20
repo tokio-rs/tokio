@@ -35,6 +35,7 @@ pub(crate) struct ReadFrame {
 pub(crate) struct WriteFrame {
     pub(crate) buffer: BytesMut,
     pub(crate) backpressure_boundary: usize,
+    pub(crate) shutdown_started: bool,
 }
 
 #[derive(Default)]
@@ -59,6 +60,7 @@ impl Default for WriteFrame {
         Self {
             buffer: BytesMut::with_capacity(INITIAL_CAPACITY),
             backpressure_boundary: INITIAL_CAPACITY,
+            shutdown_started: false,
         }
     }
 }
@@ -90,6 +92,7 @@ impl From<BytesMut> for WriteFrame {
         Self {
             buffer,
             backpressure_boundary: INITIAL_CAPACITY,
+            shutdown_started: false,
         }
     }
 }
@@ -305,7 +308,14 @@ where
     }
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        ready!(self.as_mut().poll_flush(cx))?;
+        // Once shutdown has started, resume it directly instead of flushing
+        // again: shutdown implies a flush, and some writers (e.g. compression
+        // encoders) reject a flush after shutdown has begun, which would
+        // prevent a `Pending` shutdown from ever being polled to completion.
+        if !self.state.borrow().shutdown_started {
+            ready!(self.as_mut().poll_flush(cx))?;
+            self.state.borrow_mut().shutdown_started = true;
+        }
         ready!(self.project().inner.poll_shutdown(cx))?;
 
         Poll::Ready(Ok(()))

@@ -210,3 +210,57 @@ impl AsyncWrite for Mock {
         unimplemented!()
     }
 }
+
+// A writer whose shutdown is `Pending` once (backpressure while writing a
+// trailer) and which rejects a flush after shutdown has begun, like a
+// compression encoder. `poll_close` must resume the shutdown instead of
+// flushing again.
+struct FlushAfterShutdownWriter {
+    shutdown_started: bool,
+    shutdown_polls: usize,
+}
+
+impl AsyncWrite for FlushAfterShutdownWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.shutdown_started {
+            Ready(Err(io::Error::other("Flush after close")))
+        } else {
+            Ready(Ok(()))
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.shutdown_started = true;
+        self.shutdown_polls += 1;
+        if self.shutdown_polls == 1 {
+            cx.waker().wake_by_ref();
+            Pending
+        } else {
+            Ready(Ok(()))
+        }
+    }
+}
+
+#[test]
+fn close_resumes_shutdown_without_flushing_again() {
+    let mut task = task::spawn(());
+    let writer = FlushAfterShutdownWriter {
+        shutdown_started: false,
+        shutdown_polls: 0,
+    };
+    let mut framed = FramedWrite::new(writer, U32Encoder);
+
+    task.enter(|cx, _| {
+        assert!(pin!(framed).poll_close(cx).is_pending());
+        assert!(assert_ready!(pin!(framed).poll_close(cx)).is_ok());
+        assert_eq!(2, framed.get_ref().shutdown_polls);
+    });
+}
