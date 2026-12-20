@@ -859,6 +859,7 @@ impl AsyncWrite for Sender {
 }
 
 impl AsRawFd for Sender {
+    #[track_caller]
     fn as_raw_fd(&self) -> RawFd {
         self.io
             .as_ref()
@@ -868,6 +869,7 @@ impl AsRawFd for Sender {
 }
 
 impl AsFd for Sender {
+    #[track_caller]
     fn as_fd(&self) -> BorrowedFd<'_> {
         unsafe { BorrowedFd::borrow_raw(self.as_raw_fd()) }
     }
