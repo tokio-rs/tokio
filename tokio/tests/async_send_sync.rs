@@ -110,6 +110,7 @@ macro_rules! async_assert_fn_unpin {
 
 macro_rules! async_assert_fn {
     ($($f:ident $(< $($generic:ty),* > )? )::+($($arg:ty),*): $($tok:tt)*) => {
+        #[allow(deprecated)]
         #[allow(unreachable_code)]
         #[allow(unused_variables)]
         const _: fn() = || {
