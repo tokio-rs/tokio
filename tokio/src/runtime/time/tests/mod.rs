@@ -64,6 +64,36 @@ fn advance_wakes_parked_driver() {
     });
 }
 
+/// `resume()` from another thread must wake a driver that is parked without a
+/// timeout while auto-advance is inhibited.
+#[test]
+#[cfg(all(feature = "test-util", not(loom)))]
+fn resume_wakes_parked_driver() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (done_tx, done_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let rt = rt(true);
+        let clock = rt.handle().inner.driver().clock();
+        clock.inhibit_auto_advance();
+        let deadline = clock.now() + Duration::from_millis(10);
+        let handle = rt.handle().clone();
+        let resumer = thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _enter = handle.enter();
+            crate::time::resume();
+        });
+        rt.block_on(async move { crate::time::sleep_until(deadline).await });
+        resumer.join().unwrap();
+        done_tx.send(()).unwrap();
+    });
+
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("driver did not wake when time was resumed");
+}
+
 /// `pause()` from another thread must wake a driver that is parked on a
 /// real-time timeout, so it can auto-advance to the timer. Loom never times
 /// out a park, so a missing wake shows up as a deadlock.

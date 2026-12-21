@@ -206,9 +206,20 @@ impl Driver {
         let handle = rt_handle.time();
         match handle.next_timeout(rt_handle.clock()) {
             Some(Duration::ZERO) => self.park.park_timeout(rt_handle, Duration::ZERO),
-            Some(duration) => {
-                self.park_thread_timeout(rt_handle, limit.map_or(duration, |d| d.min(duration)));
-            }
+            Some(duration) => match limit {
+                Some(limit) => {
+                    self.park_thread_timeout(rt_handle, limit.min(duration));
+                }
+                // A paused clock never reaches the timer's deadline, so a
+                // real-time timeout would only wake the driver for nothing.
+                #[cfg(feature = "test-util")]
+                None if rt_handle.clock().state() == ClockState::PausedInhibited => {
+                    self.park.park(rt_handle);
+                }
+                None => {
+                    self.park_thread_timeout(rt_handle, duration);
+                }
+            },
             None => match limit {
                 Some(duration) => self.park_thread_timeout(rt_handle, duration),
                 None => self.park.park(rt_handle),
