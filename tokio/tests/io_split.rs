@@ -120,3 +120,51 @@ fn method_delegation() {
         assert!(w.shutdown().await.is_ok());
     });
 }
+
+#[test]
+fn panic_in_one_half_does_not_break_the_other() {
+    struct PanicOnRead;
+
+    impl AsyncRead for PanicOnRead {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            panic!("poll_read panicked");
+        }
+    }
+
+    impl AsyncWrite for PanicOnRead {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<Result<usize, io::Error>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), io::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let (mut r, mut w) = split(PanicOnRead);
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        tokio_test::block_on(r.read(&mut [0; 1]))
+    }));
+    assert!(res.is_err());
+
+    tokio_test::block_on(async {
+        assert_eq!(1, w.write(b"x").await.unwrap());
+    });
+    r.unsplit(w);
+}
