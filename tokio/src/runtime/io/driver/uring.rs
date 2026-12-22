@@ -11,6 +11,9 @@ use super::{Handle, TOKEN_WAKEUP};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::{io, mem, task::Waker};
 
+#[allow(dead_code)] // Until completion dispatch uses the queue.
+mod defer;
+
 /// Number of submission queue entries the ring is created with.
 ///
 /// The ring's mappings are page aligned, so the memory it costs is a step
