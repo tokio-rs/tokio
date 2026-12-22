@@ -2,10 +2,9 @@ use io_uring::{squeue::Entry, IoUring, Probe};
 use mio::unix::SourceFd;
 use slab::Slab;
 
-use crate::runtime::driver::op::CancelData;
-use crate::runtime::driver::op::CqeResult;
-use crate::runtime::driver::op::{Cancellable, Lifecycle};
-use crate::{io::Interest, loom::sync::Mutex};
+use crate::io::Interest;
+use crate::loom::sync::Mutex;
+use crate::runtime::driver::op::{CancelData, Cancellable, Lifecycle};
 
 use super::{Handle, TOKEN_WAKEUP};
 
@@ -211,18 +210,11 @@ impl UringContext {
                     };
                     let _ = crate::runtime::task::catch_unwind(|| waker.wake());
                 }
-                Some(Lifecycle::Cancelled(cancel_data)) => {
-                    if let CancelData::Open(_) = cancel_data {
-                        if let Ok(fd) = CqeResult::from(cqe).result {
-                            // SAFETY: the successful CQE result provides
-                            // a non-negative integer, and the event is
-                            // related to an open operation.
-                            unsafe { OwnedFd::from_raw_fd(fd as i32) };
-                        }
-                    }
+                Some(Lifecycle::Cancelled(_)) => {
                     // Op future was cancelled, so we discard the result.
-                    let lifecycle = ops.remove(idx);
-                    let _ = crate::runtime::task::catch_unwind(|| drop(lifecycle));
+                    let cancelled = ops.remove(idx);
+                    drop(cancelled_fd(&cancelled, cqe));
+                    let _ = crate::runtime::task::catch_unwind(|| drop(cancelled));
                 }
                 Some(other) => {
                     panic!("unexpected lifecycle for slot {idx}: {other:?}");
@@ -261,6 +253,16 @@ impl UringContext {
 
     pub(crate) fn remove_op(&mut self, index: usize) -> Lifecycle {
         self.ops.remove(index)
+    }
+}
+
+// Successful opens transfer ownership of the returned fd, even on cancellation.
+fn cancelled_fd(cancelled: &Lifecycle, cqe: io_uring::cqueue::Entry) -> Option<OwnedFd> {
+    if matches!(cancelled, Lifecycle::Cancelled(CancelData::Open(_))) && cqe.result() >= 0 {
+        // SAFETY: This is the successful result of the cancelled open operation.
+        Some(unsafe { OwnedFd::from_raw_fd(cqe.result()) })
+    } else {
+        None
     }
 }
 
@@ -306,18 +308,9 @@ impl Drop for UringContext {
 
             for cqe in self.ring_mut().completion() {
                 let idx = cqe.user_data() as usize;
-
-                if let Some(Lifecycle::Cancelled(CancelData::Open(_))) = ops.get_mut(idx) {
-                    if let Ok(fd) = CqeResult::from(cqe).result {
-                        // SAFETY: the successful CQE result provides
-                        // a non-negative integer, and the event is
-                        // related to an open operation.
-                        unsafe { OwnedFd::from_raw_fd(fd as i32) };
-                    }
-                };
-
-                let lifecycle = ops.remove(idx);
-                let _ = crate::runtime::task::catch_unwind(|| drop(lifecycle));
+                let cancelled = ops.remove(idx);
+                drop(cancelled_fd(&cancelled, cqe));
+                let _ = crate::runtime::task::catch_unwind(|| drop(cancelled));
             }
         }
     }
@@ -438,14 +431,7 @@ impl Handle {
                 // `cancelled` drops after this unlock, as the owner of a write's
                 // `Bytes` buffer may cancel another operation from its destructor.
                 drop(guard);
-                if let Lifecycle::Cancelled(CancelData::Open(_)) = &cancelled {
-                    if let Ok(fd) = CqeResult::from(cqe).result {
-                        // SAFETY: the successful CQE result provides
-                        // a non-negative integer, and the event is
-                        // related to an open operation.
-                        unsafe { OwnedFd::from_raw_fd(fd as i32) };
-                    }
-                }
+                drop(cancelled_fd(&cancelled, cqe));
             }
             prev => {
                 drop(guard);
