@@ -675,7 +675,7 @@ impl<T> DelayQueue<T> {
                     crate::time::Round::Down,
                 );
                 if now > self.wheel.elapsed() {
-                    self.wheel.poll(now, &mut self.slab);
+                    self.wheel.set_elapsed(now);
                     self.wheel_now = now;
                     result = self.wheel.insert(when, key, &mut self.slab);
                 }

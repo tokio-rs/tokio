@@ -225,7 +225,7 @@ where
         None
     }
 
-    fn set_elapsed(&mut self, when: u64) {
+    pub(crate) fn set_elapsed(&mut self, when: u64) {
         assert!(
             self.elapsed <= when,
             "elapsed={:?}; when={:?}",
