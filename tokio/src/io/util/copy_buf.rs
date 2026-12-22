@@ -18,6 +18,7 @@ cfg_io_util! {
         reader: &'a mut R,
         writer: &'a mut W,
         amt: u64,
+        read_done: bool,
         need_flush: bool,
     }
 
@@ -76,6 +77,7 @@ cfg_io_util! {
             reader,
             writer,
             amt: 0,
+            read_done: false,
             need_flush: false,
         }.await
     }
@@ -102,6 +104,12 @@ where
         // Keep track of task budget
         let coop = ready!(crate::task::coop::poll_proceed(cx));
         loop {
+            // Don't read again after EOF if flushing the writer was pending.
+            if self.read_done {
+                ready!(Pin::new(&mut self.writer).poll_flush(cx))?;
+                return Poll::Ready(Ok(self.amt));
+            }
+
             let me = &mut *self;
             let buffer = match Pin::new(&mut *me.reader).poll_fill_buf(cx) {
                 Poll::Ready(Ok(buffer)) => {
@@ -146,8 +154,8 @@ where
             };
 
             if buffer.is_empty() {
-                ready!(Pin::new(&mut self.writer).poll_flush(cx))?;
-                return Poll::Ready(Ok(self.amt));
+                self.read_done = true;
+                continue;
             }
 
             let i = match ready!(Pin::new(&mut *me.writer).poll_write(cx, buffer)) {
