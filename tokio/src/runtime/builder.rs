@@ -149,6 +149,7 @@ pub struct Builder {
     pub(super) metrics_schedule_latency_histogram: HistogramBuilder,
 
     /// When true, enables PSI-style stall tracking.
+    #[cfg_attr(not(feature = "rt-multi-thread"), allow(dead_code))]
     pub(super) metrics_stall_tracking: bool,
 
     #[cfg(tokio_unstable)]

@@ -438,6 +438,10 @@ impl RuntimeMetrics {
         /// Wall time minus this value is the worker's non-idle time, which
         /// weights [`worker_total_stall_duration()`] when aggregating across
         /// workers (as the kernel weights per-CPU stall by non-idle time).
+        /// Unlike [`worker_total_busy_duration()`], which is batched and only
+        /// flushed when the worker parks, this metric includes the in-progress
+        /// park interval on read, so `wall_time - park_duration` stays accurate
+        /// even while a worker is continuously busy or continuously parked.
         /// Monotonically increasing. Returns zero unless
         /// [`stall_tracking_enabled()`] is `true`.
         ///
@@ -447,6 +451,7 @@ impl RuntimeMetrics {
         /// greater than or equal to `num_workers()`.
         ///
         /// [`worker_total_stall_duration()`]: Self::worker_total_stall_duration
+        /// [`worker_total_busy_duration()`]: Self::worker_total_busy_duration
         /// [`stall_tracking_enabled()`]: Self::stall_tracking_enabled
         pub fn worker_total_park_duration(&self, worker: usize) -> Duration {
             self.handle

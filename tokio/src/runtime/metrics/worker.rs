@@ -5,8 +5,8 @@ use std::sync::Mutex;
 use std::thread::ThreadId;
 
 cfg_unstable_metrics! {
-    use crate::loom::sync::Arc;
     use crate::runtime::metrics::{Histogram, WorkerStall};
+    use std::time::Instant;
 }
 
 /// Retrieve runtime worker metrics.
@@ -74,7 +74,7 @@ pub(crate) struct WorkerMetrics {
     #[cfg(tokio_unstable)]
     /// If `Some`, tracks PSI-style stall time. Only populated by the
     /// multi-threaded scheduler.
-    pub(crate) stall: Option<Arc<WorkerStall>>,
+    pub(crate) stall: Option<WorkerStall>,
 }
 
 impl WorkerMetrics {
@@ -110,6 +110,9 @@ impl WorkerMetrics {
                         .as_ref()
                         .map(|histogram_builder| histogram_builder.build());
                 }
+                worker_metrics.stall = config
+                    .metrics_stall_tracking
+                    .then(|| WorkerStall::new(Instant::now()));
 
                 worker_metrics
             }

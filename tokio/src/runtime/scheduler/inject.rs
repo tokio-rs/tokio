@@ -1,8 +1,6 @@
 //! Inject queue used to send wakeups to a work-stealing scheduler
 
 use crate::loom::sync::Mutex;
-#[cfg(tokio_unstable)]
-use crate::runtime::metrics::StallTime;
 use crate::runtime::task;
 
 mod pop;
@@ -26,8 +24,6 @@ mod metrics;
 pub(crate) struct Inject<T: 'static> {
     shared: Shared<T>,
     synced: Mutex<Synced>,
-    #[cfg(tokio_unstable)]
-    stall: Option<StallTime>,
 }
 
 impl<T: 'static> Inject<T> {
@@ -37,39 +33,6 @@ impl<T: 'static> Inject<T> {
         Inject {
             shared,
             synced: Mutex::new(synced),
-            #[cfg(tokio_unstable)]
-            stall: None,
-        }
-    }
-
-    #[cfg(all(tokio_unstable, feature = "rt-multi-thread"))]
-    pub(crate) fn with_stall(stall: Option<StallTime>) -> Inject<T> {
-        let (shared, synced) = Shared::new();
-
-        Inject {
-            shared,
-            synced: Mutex::new(synced),
-            stall,
-        }
-    }
-
-    #[cfg(all(tokio_unstable, feature = "rt-multi-thread"))]
-    pub(crate) fn stall(&self) -> Option<&StallTime> {
-        self.stall.as_ref()
-    }
-
-    /// Reconciles the queue's stall state with its length while holding
-    /// `self.synced`, serializing stall state updates with queue mutations so
-    /// a racing drain cannot leave the timer stuck open on an empty queue.
-    #[inline]
-    pub(super) fn sync_stall_locked(&self, _synced: &Synced) {
-        #[cfg(tokio_unstable)]
-        if let Some(stall) = &self.stall {
-            if self.shared.is_empty() {
-                stall.close_if(|| self.shared.is_empty());
-            } else {
-                stall.open();
-            }
         }
     }
 
@@ -98,7 +61,6 @@ impl<T: 'static> Inject<T> {
         let mut synced = self.synced.lock();
         // safety: passing correct `Synced`
         unsafe { self.shared.push(&mut synced, task) }
-        self.sync_stall_locked(&synced);
     }
 
     pub(crate) fn pop(&self) -> Option<task::Notified<T>> {
@@ -108,8 +70,6 @@ impl<T: 'static> Inject<T> {
 
         let mut synced = self.synced.lock();
         // safety: passing correct `Synced`
-        let task = unsafe { self.shared.pop(&mut synced) };
-        self.sync_stall_locked(&synced);
-        task
+        unsafe { self.shared.pop(&mut synced) }
     }
 }

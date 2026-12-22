@@ -170,10 +170,9 @@ struct Core {
     /// Fast random number generator.
     rand: FastRand,
 
-    /// PSI-style stall state of this worker, if enabled. Same as
-    /// `WorkerMetrics::stall` for this worker's index.
+    /// Index of this worker in `Handle::shared.worker_metrics`.
     #[cfg(tokio_unstable)]
-    stall: Option<Arc<WorkerStall>>,
+    index: usize,
 }
 
 /// State shared across all workers
@@ -294,17 +293,15 @@ pub(super) fn create(
     let mut worker_metrics = Vec::with_capacity(size);
 
     // Create the local queues
-    for _ in 0..size {
+    for index in 0..size {
+        #[cfg(not(tokio_unstable))]
+        let _ = index;
+
         let (steal, run_queue) = queue::local();
 
         let park = park.clone();
         let unpark = park.unpark();
-        #[cfg_attr(not(tokio_unstable), allow(unused_mut))]
-        let mut metrics = WorkerMetrics::from_config(&config);
-        #[cfg(tokio_unstable)]
-        if config.metrics_stall_tracking {
-            metrics.stall = Some(WorkerStall::new(Instant::now()));
-        }
+        let metrics = WorkerMetrics::from_config(&config);
         let stats = Stats::new(&metrics);
 
         cores.push(Box::new(Core {
@@ -324,7 +321,7 @@ pub(super) fn create(
             stats,
             rand: FastRand::from_seed(config.seed_generator.next_seed()),
             #[cfg(tokio_unstable)]
-            stall: metrics.stall.clone(),
+            index,
         }));
 
         remotes.push(Remote { steal, unpark });
@@ -506,8 +503,8 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
         if let Some(task) = core.lifo_slot.take() {
             core.run_queue
                 .push_back_or_overflow(task, &*cx.worker.handle, &mut core.stats);
-            core.sync_stall();
         }
+        core.sync_stall(&cx.worker.handle);
 
         // We are taking the core from the context and sending it to another
         // thread.
@@ -608,8 +605,9 @@ fn run(worker: Arc<Worker>) {
 
             // Check if there are any deferred tasks to notify. This can happen when
             // the worker core is lost due to `block_in_place()` being called from
-            // within the task.
-            cx.wake_deferred();
+            // within the task. Do not touch `WorkerStall::deferred` here, as a
+            // replacement thread may already own this worker's core.
+            cx.defer.wake();
         });
     });
 }
@@ -773,7 +771,7 @@ impl Context {
 
                 // Check for a task in the LIFO slot
                 let task = core.lifo_slot.take();
-                core.sync_stall();
+                core.sync_stall(&self.worker.handle);
                 let task = match task {
                     Some(task) => task,
                     None => {
@@ -790,7 +788,7 @@ impl Context {
                         &*self.worker.handle,
                         &mut core.stats,
                     );
-                    core.sync_stall();
+                    core.sync_stall(&self.worker.handle);
                     // If we hit this point, the LIFO slot should be enabled.
                     // There is no need to reset it.
                     debug_assert!(core.lifo_enabled);
@@ -895,19 +893,7 @@ impl Context {
                 core.stats
                     .submit(&self.worker.handle.shared.worker_metrics[self.worker.index]);
 
-                #[cfg(tokio_unstable)]
-                let stall = &self.worker.handle.shared.worker_metrics[self.worker.index].stall;
-                #[cfg(tokio_unstable)]
-                if let Some(stall) = stall {
-                    stall.parked.open();
-                }
-
                 core = self.park_internal(core, None);
-
-                #[cfg(tokio_unstable)]
-                if let Some(stall) = stall {
-                    stall.parked.set(false);
-                }
 
                 core.stats.unparked();
 
@@ -955,7 +941,16 @@ impl Context {
         let had_driver = if let Some(timeout) = duration {
             park.park_timeout(&self.worker.handle.driver, timeout)
         } else {
-            park.park(&self.worker.handle.driver)
+            #[cfg(tokio_unstable)]
+            if let Some(stall) = self.stall() {
+                stall.parked.set(true);
+            }
+            let had_driver = park.park(&self.worker.handle.driver);
+            #[cfg(tokio_unstable)]
+            if let Some(stall) = self.stall() {
+                stall.parked.set(false);
+            }
+            had_driver
         };
 
         self.wake_deferred();
@@ -975,6 +970,7 @@ impl Context {
 
         // Remove `core` from context
         core = self.core.borrow_mut().take().expect("core missing");
+        core.sync_stall(&self.worker.handle);
 
         // Place `park` back in `core`
         core.park = Some(park);
@@ -1023,7 +1019,7 @@ impl Context {
     fn stall(&self) -> Option<&WorkerStall> {
         self.worker.handle.shared.worker_metrics[self.worker.index]
             .stall
-            .as_deref()
+            .as_ref()
     }
 
     #[cfg(all(tokio_unstable, feature = "time"))]
@@ -1155,9 +1151,9 @@ impl Core {
             worker
                 .handle
                 .next_remote_task()
-                .or_else(|| self.next_local_task())
+                .or_else(|| self.next_local_task(&worker.handle))
         } else {
-            let maybe_task = self.next_local_task();
+            let maybe_task = self.next_local_task(&worker.handle);
 
             if maybe_task.is_some() {
                 return maybe_task;
@@ -1212,24 +1208,26 @@ impl Core {
 
                 ret
             });
-            self.sync_stall();
+            self.sync_stall(&worker.handle);
             ret
         }
     }
 
-    fn next_local_task(&mut self) -> Option<Notified> {
+    fn next_local_task(&mut self, handle: &Handle) -> Option<Notified> {
         let task = self.lifo_slot.take().or_else(|| self.run_queue.pop());
-        self.sync_stall();
+        self.sync_stall(handle);
         task
     }
 
     /// Reconciles this worker's stall state with its LIFO slot and run queue.
     /// Must be called after every change to either made by the owner.
     #[inline]
-    fn sync_stall(&self) {
+    fn sync_stall(&self, handle: &Handle) {
+        #[cfg(not(tokio_unstable))]
+        let _ = handle;
         #[cfg(tokio_unstable)]
-        if let Some(stall) = &self.stall {
-            stall.sync(self.lifo_slot.is_some(), self.run_queue.has_tasks());
+        if let Some(stall) = &handle.shared.worker_metrics[self.index].stall {
+            stall.sync(self.lifo_slot.is_some(), || self.run_queue.has_tasks());
         }
     }
 
@@ -1269,7 +1267,7 @@ impl Core {
                         .waiting
                         .close_if(|| target.steal.is_empty() && !victim.has_unstealable());
                 }
-                self.sync_stall();
+                self.sync_stall(&worker.handle);
                 return Some(task);
             }
         }
@@ -1410,7 +1408,7 @@ impl Core {
         let mut park = self.park.take().expect("park missing");
 
         // Drain the queue
-        while self.next_local_task().is_some() {}
+        while self.next_local_task(handle).is_some() {}
 
         park.shutdown(&handle.driver);
     }
@@ -1493,7 +1491,7 @@ impl Handle {
             ret
         };
 
-        core.sync_stall();
+        core.sync_stall(self);
 
         // Only notify if not currently parked. If `park` is `None`, then the
         // scheduling is from a resource driver. As notifications often come in

@@ -6,8 +6,9 @@
 //! in-progress interval, so totals are exact integrals of the condition and
 //! can be diffed over any window.
 
+#![cfg_attr(not(feature = "rt-multi-thread"), allow(dead_code))]
+
 use crate::loom::sync::atomic::{AtomicBool, AtomicU64};
-use crate::loom::sync::Arc;
 
 use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::time::{Duration, Instant};
@@ -46,7 +47,9 @@ impl StallTime {
     }
 
     fn now(&self) -> u64 {
-        (self.base.elapsed().as_nanos() as u64).max(1)
+        u64::try_from(self.base.elapsed().as_nanos())
+            .unwrap_or(u64::MAX)
+            .max(1)
     }
 
     /// Records that the condition holds. Reads the clock only when the
@@ -145,13 +148,13 @@ pub(crate) struct WorkerStall {
 }
 
 impl WorkerStall {
-    pub(crate) fn new(base: Instant) -> Arc<WorkerStall> {
-        Arc::new(WorkerStall {
+    pub(crate) fn new(base: Instant) -> WorkerStall {
+        WorkerStall {
             waiting: StallTime::new(base),
             parked: StallTime::new(base),
             lifo_occupied: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
-        })
+        }
     }
 
     /// Whether runnable tasks are held where stealers cannot reach them.
@@ -160,8 +163,9 @@ impl WorkerStall {
     }
 
     /// Owner-side update of the defer list state. Becoming non-empty opens
-    /// `waiting`; becoming empty only clears the flag, as the deferred tasks
-    /// have just been scheduled and the next `sync` reconciles.
+    /// `waiting`; becoming empty only clears the flag, so callers must
+    /// follow up with [`WorkerStall::sync`] to close `waiting` if no other
+    /// tasks are runnable.
     pub(crate) fn set_deferred(&self, deferred: bool) {
         if self.deferred.load(Relaxed) != deferred {
             self.deferred.store(deferred, SeqCst);
@@ -171,13 +175,24 @@ impl WorkerStall {
         }
     }
 
-    /// Owner-side reconciliation after any change to the LIFO slot or local
-    /// run queue.
-    pub(crate) fn sync(&self, lifo_occupied: bool, run_queue_has_tasks: bool) {
+    /// Owner-side reconciliation after any change to the LIFO slot, local
+    /// run queue, or defer list.
+    pub(crate) fn sync(&self, lifo_occupied: bool, run_queue_has_tasks: impl Fn() -> bool) {
         if self.lifo_occupied.load(Relaxed) != lifo_occupied {
             self.lifo_occupied.store(lifo_occupied, SeqCst);
         }
-        self.waiting
-            .set(lifo_occupied || run_queue_has_tasks || self.deferred.load(Relaxed));
+        if lifo_occupied || self.deferred.load(Relaxed) {
+            self.waiting.open();
+        } else if run_queue_has_tasks() {
+            self.waiting.open();
+            // Re-check in case a stealer emptied the run queue and closed
+            // `waiting` between our first check and `open()`.
+            if !run_queue_has_tasks() {
+                self.waiting
+                    .close_if(|| !run_queue_has_tasks() && !self.has_unstealable());
+            }
+        } else {
+            self.waiting.close_if(|| true);
+        }
     }
 }

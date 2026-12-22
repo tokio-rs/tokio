@@ -184,3 +184,105 @@ fn totals_are_monotonic() {
         }
     });
 }
+
+#[test]
+fn work_stealing_closes_victim_stall() {
+    // With the LIFO slot disabled, spawning a task from a worker puts it in the
+    // worker's stealable local run queue. When the second worker steals it, the
+    // victim's stall interval must close even while the victim stays in a long poll.
+    let rt = Builder::new_multi_thread()
+        .worker_threads(2)
+        .disable_lifo_slot()
+        .enable_metrics_stall_tracking()
+        .enable_all()
+        .build()
+        .unwrap();
+    let metrics = rt.metrics();
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let blocker = rt.spawn(async move {
+        let stolen = tokio::spawn(async move {
+            done_tx.send(()).unwrap();
+        });
+        // Wait until the other worker has stolen and run `stolen`, then keep
+        // spinning on this worker with an empty local queue.
+        done_rx.recv().unwrap();
+        spin(BUSY);
+        stolen.await.unwrap();
+    });
+
+    rt.block_on(blocker).unwrap();
+
+    let total_stall =
+        metrics.worker_total_stall_duration(0) + metrics.worker_total_stall_duration(1);
+    assert!(
+        total_stall < BUSY / 2,
+        "victim stall stayed open after steal: {total_stall:?}"
+    );
+}
+
+#[test]
+fn cancelled_deferred_task_does_not_leak_stall() {
+    // A deferred task (from `yield_now`) that is aborted before the defer list
+    // is flushed schedules nothing locally when woken. The worker must still
+    // close `waiting` before parking.
+    let rt = threaded(1);
+    let metrics = rt.metrics();
+
+    rt.block_on(async {
+        let (yielded_tx, yielded_rx) = tokio::sync::oneshot::channel();
+        let yielder = tokio::spawn(async move {
+            let _ = yielded_tx.send(());
+            tokio::task::yield_now().await;
+        });
+
+        let aborter = tokio::spawn(async move {
+            let _ = yielded_rx.await;
+            // Yield once so `yielder` can call `yield_now` and enter the defer
+            // list, then abort it before the worker flushes the defer list.
+            yielder.abort();
+        });
+
+        let _ = aborter.await;
+    });
+
+    let stall_before = metrics.worker_total_stall_duration(0);
+    std::thread::sleep(BUSY);
+    let stall_delta = metrics.worker_total_stall_duration(0) - stall_before;
+    assert!(
+        stall_delta < BUSY / 4,
+        "stall leaked while idle after cancelled deferred task: {stall_delta:?}"
+    );
+}
+
+#[test]
+fn block_in_place_after_deferred_task_does_not_leak_stall() {
+    // When a worker calls `block_in_place` after a deferred task was aborted,
+    // handing the core off to a replacement thread must close `waiting`.
+    let rt = threaded(1);
+    let metrics = rt.metrics();
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let handle = rt.spawn(async move {
+        let yielder = tokio::spawn(async {
+            tokio::task::yield_now().await;
+        });
+        let aborter = tokio::spawn(async move {
+            yielder.abort();
+            tokio::task::block_in_place(|| {
+                started_tx.send(()).unwrap();
+                std::thread::sleep(BUSY);
+            });
+        });
+        aborter.await.unwrap();
+    });
+
+    started_rx.recv().unwrap();
+    let stall_before = metrics.worker_total_stall_duration(0);
+    rt.block_on(handle).unwrap();
+    let stall_delta = metrics.worker_total_stall_duration(0) - stall_before;
+    assert!(
+        stall_delta < BUSY / 2,
+        "stall leaked across block_in_place: {stall_delta:?}"
+    );
+}
