@@ -74,8 +74,13 @@ impl<T> Mutex<T> {
         self.1.get_mut()
     }
 
-    // Note: Additional methods `is_poisoned` and `into_inner`, can be
-    // provided here as needed.
+    #[inline]
+    pub(crate) fn into_inner(self) -> T {
+        self.1.into_inner()
+    }
+
+    // Note: The additional method `is_poisoned` can be provided here as
+    // needed.
 }
 
 impl<'a, T: ?Sized> Deref for MutexGuard<'a, T> {
