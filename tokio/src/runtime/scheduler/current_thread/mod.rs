@@ -721,6 +721,10 @@ cfg_unstable_metrics! {
             self.worker_metrics(worker).queue_depth()
         }
 
+        pub(crate) fn inject_stall(&self) -> Option<&crate::runtime::metrics::StallTime> {
+            None
+        }
+
         pub(crate) fn num_blocking_threads(&self) -> usize {
             self.blocking_spawner.num_blocking_threads()
         }

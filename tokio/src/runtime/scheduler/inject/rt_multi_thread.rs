@@ -1,5 +1,7 @@
 use super::{Inject, Pop};
 
+#[cfg(tokio_unstable)]
+use crate::runtime::metrics::StallTime;
 use crate::runtime::task;
 
 use std::sync::atomic::Ordering::Release;
@@ -12,8 +14,21 @@ pub(crate) enum InjectQueue<T: 'static> {
 }
 
 impl<T: 'static> InjectQueue<T> {
+    #[cfg(not(tokio_unstable))]
     pub(crate) fn new() -> InjectQueue<T> {
         InjectQueue::Locked(Inject::new())
+    }
+
+    #[cfg(tokio_unstable)]
+    pub(crate) fn with_stall(stall: Option<StallTime>) -> InjectQueue<T> {
+        InjectQueue::Locked(Inject::with_stall(stall))
+    }
+
+    #[cfg(tokio_unstable)]
+    pub(crate) fn stall(&self) -> Option<&StallTime> {
+        match self {
+            InjectQueue::Locked(q) => q.stall(),
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -183,6 +198,7 @@ impl<T: 'static> Inject<T> {
         let len = unsafe { self.shared.len.unsync_load() };
 
         self.shared.len.store(len + num, Release);
+        self.sync_stall_locked(&synced);
     }
 
     /// Pops up to `n` values from the queue, passing an iterator over them to
@@ -192,7 +208,9 @@ impl<T: 'static> Inject<T> {
     pub(crate) fn pop_n<R>(&self, n: usize, f: impl FnOnce(Pop<'_, T>) -> R) -> R {
         let mut synced = self.synced.lock();
         // safety: passing correct `Synced`
-        f(unsafe { self.shared.pop_n(&mut synced, n) })
+        let ret = f(unsafe { self.shared.pop_n(&mut synced, n) });
+        self.sync_stall_locked(&synced);
+        ret
     }
 
     /// Pops every task from the queue into `dst`, holding the queue lock for
@@ -204,5 +222,6 @@ impl<T: 'static> Inject<T> {
         while let Some(task) = unsafe { self.shared.pop(&mut synced) } {
             dst.push(task);
         }
+        self.sync_stall_locked(&synced);
     }
 }
