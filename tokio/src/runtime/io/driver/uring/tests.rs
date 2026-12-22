@@ -409,7 +409,10 @@ mod panics {
         let (index, drops) = cancel_op_with_panicking_buffer(&handle);
         check_register_op_with_full_cq(&handle);
         assert_eq!(drops.load(Relaxed), 1);
-        assert!(!handle.get_uring().lock().ops.contains(index));
+        assert!(!matches!(
+            handle.get_uring().lock().ops.get(index),
+            Some(Lifecycle::Cancelled(_))
+        ));
     }
 
     #[cfg(feature = "io-util")]

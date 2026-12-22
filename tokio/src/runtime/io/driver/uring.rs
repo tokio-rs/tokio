@@ -118,7 +118,7 @@ pub(crate) enum RegisterResult {
     /// In-flight at this slab index.
     Submitted(usize),
 
-    /// Submit failed before reaching the kernel; the slot was removed.
+    /// Submit failed before reaching the kernel; no slot was allocated.
     NotPushed(io::Error),
 
     /// Submit failed after reaching the kernel; the slot is kept and the caller
@@ -368,31 +368,28 @@ impl Handle {
             // `waker` is a parameter, so it is dropped after unlocking.
             return RegisterResult::NotPushed(shutdown_error());
         }
+        // Reserve space before inserting the slab entry.
+        loop {
+            let (must_dispatch, sq_full) = {
+                let (_, sq, cq) = ctx.ring_mut().split();
+                (cq.is_full(), sq.is_full())
+            };
+            if must_dispatch {
+                ctx.dispatch_completions();
+            } else if sq_full {
+                if let Err(e) = ctx.submit() {
+                    return RegisterResult::NotPushed(e);
+                }
+            } else {
+                break;
+            }
+        }
+
         let index = ctx.ops.insert(Lifecycle::Waiting(waker));
         let entry = entry.user_data(index as u64);
-
-        // `entry` has not been pushed yet, so a submit error here means it never
-        // reached the kernel and we can drop the slot before returning.
-        let submit_before_push = |ctx: &mut UringContext| -> io::Result<()> {
-            if let Err(e) = ctx.submit() {
-                ctx.remove_op(index);
-                return Err(e);
-            }
-            Ok(())
-        };
-
-        // SAFETY: entry is valid for the entire duration of the operation
-        while unsafe { ctx.ring_mut().submission().push(&entry).is_err() } {
-            // If the submission queue is full, flush it to the kernel and retry.
-            if let Err(e) = submit_before_push(ctx) {
-                return RegisterResult::NotPushed(e);
-            }
-        }
-
-        // Ensure that the completion queue is not full before submitting the entry.
-        while ctx.ring_mut().completion().is_full() {
-            ctx.dispatch_completions();
-        }
+        // SAFETY: The caller keeps the entry's resources alive. There is
+        // space, since we haven't released the lock since the last check.
+        unsafe { ctx.ring_mut().submission().push(&entry) }.unwrap();
 
         // Note: For now, we submit the entry immediately without utilizing batching.
         //
