@@ -770,6 +770,7 @@ impl<T> Receiver<T> {
     /// After invoking this method [`has_changed()`](Self::has_changed)
     /// returns `true` and [`changed()`](Self::changed) returns
     /// immediately, regardless of whether a new value has been sent.
+    ///
     /// If the channel has been closed, `has_changed()` returns an error
     /// instead, but `changed()` still returns `Ok(())` once.
     ///
