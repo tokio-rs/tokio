@@ -38,6 +38,10 @@ mod defer;
 /// drained before the queue can overflow.
 const DEFAULT_RING_SIZE: u32 = 64;
 
+/// The maximum number of batches of completions to dispatch in each turn of the
+/// driver. This is enough to empty a full completion queue.
+const MAX_BATCHES_PER_TURN: usize = 32;
+
 fn shutdown_error() -> io::Error {
     io::Error::other(crate::util::error::RUNTIME_SHUTTING_DOWN_ERROR)
 }
@@ -339,9 +343,19 @@ impl Handle {
     }
 
     pub(super) fn turn_uring(&self) {
-        while dispatch_batch(self.get_uring().lock())
-            .expect("failed to flush io_uring completion queue overflow")
-        {}
+        for _ in 0..MAX_BATCHES_PER_TURN {
+            let more = dispatch_batch(self.get_uring().lock())
+                .expect("failed to flush io_uring completion queue overflow");
+            if !more {
+                return;
+            }
+        }
+
+        // Don't starve other event sources, but don't rely on another edge
+        // for work that is already visible in the CQ either.
+        self.backlog
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.unpark();
     }
 
     pub(super) fn shutdown_uring(&self) {

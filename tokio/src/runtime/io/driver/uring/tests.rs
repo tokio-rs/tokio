@@ -1,5 +1,5 @@
 use super::super::{Driver, Handle};
-use super::{RegisterResult, SetupStep, UringContext, UringSetupError};
+use super::{RegisterResult, SetupStep, UringContext, UringSetupError, MAX_BATCHES_PER_TURN};
 use crate::io::blocking::Buf;
 use crate::io::uring::utils::ArcFd;
 use crate::runtime::driver::op::{Lifecycle, Op};
@@ -9,7 +9,7 @@ use futures::FutureExt;
 use io_uring::{opcode, Probe};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Wake, Waker};
 use std::time::{Duration, Instant};
@@ -563,6 +563,7 @@ fn turn_wakes_outside_lock() {
 
     driver.turn(&handle, Some(Duration::ZERO));
     assert_eq!(waker.wakes(), 100);
+    assert!(!handle.backlog.load(Relaxed));
 }
 
 // Completions that do not fit in the queue are kept by the kernel until they are
@@ -598,6 +599,55 @@ fn turn_dispatches_overflowed_completions() {
 
     driver.turn(&handle, Some(Duration::ZERO));
     assert_eq!(waker.wakes(), count);
+}
+
+// A turn must end even if there are always more completions than fit in a batch.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn turn_limits_number_of_batches() {
+    struct Resubmit {
+        handle: Weak<Handle>,
+        wakes: AtomicUsize,
+        stop: AtomicBool,
+    }
+
+    impl Wake for Resubmit {
+        fn wake(self: Arc<Self>) {
+            self.wakes.fetch_add(1, Relaxed);
+            if !self.stop.load(Relaxed) {
+                let handle = self.handle.upgrade().unwrap();
+                register_nop(&handle, self.into());
+            }
+        }
+    }
+
+    let Some((mut driver, handle)) = ready_handle() else {
+        return;
+    };
+    let handle = Arc::new(handle);
+    let waker = Arc::new(Resubmit {
+        handle: Arc::downgrade(&handle),
+        wakes: AtomicUsize::new(0),
+        stop: AtomicBool::new(false),
+    });
+    let count = 64;
+    for _ in 0..count {
+        register_nop(&handle, waker.clone().into());
+    }
+
+    driver.turn(&handle, Some(Duration::ZERO));
+    let wakes = waker.wakes.load(Relaxed);
+    assert!(wakes > MAX_BATCHES_PER_TURN);
+    assert!(handle.backlog.load(Relaxed));
+
+    // The remaining completions are dispatched by the next turn, which does not
+    // block.
+    waker.stop.store(true, Relaxed);
+    let start = Instant::now();
+    driver.turn(&handle, Some(Duration::from_secs(10)));
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(waker.wakes.load(Relaxed), wakes + count);
+    assert!(!handle.backlog.load(Relaxed));
 }
 
 #[test]
