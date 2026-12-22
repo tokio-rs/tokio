@@ -122,6 +122,7 @@ fn method_delegation() {
 }
 
 #[test]
+#[cfg(panic = "unwind")]
 fn panic_in_one_half_does_not_break_the_other() {
     struct PanicOnRead;
 
