@@ -187,6 +187,16 @@ impl Driver {
 
     pub(crate) fn shutdown(&mut self, rt_handle: &driver::Handle) {
         let handle = rt_handle.io();
+
+        #[cfg(all(
+            tokio_unstable,
+            feature = "io-uring",
+            feature = "rt",
+            feature = "fs",
+            target_os = "linux",
+        ))]
+        handle.shutdown_uring();
+
         let ios = handle.registrations.shutdown(&mut handle.synced.lock());
 
         // `shutdown()` must be called without holding the lock.

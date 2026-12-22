@@ -1,7 +1,7 @@
 use super::super::{Driver, Handle};
 use super::{RegisterResult, SetupStep, UringContext, UringSetupError};
 use crate::runtime::driver::op::Lifecycle;
-use crate::runtime::Builder;
+use crate::runtime::{is_rt_shutdown_err, Builder};
 
 use io_uring::{opcode, Probe};
 use std::io;
@@ -427,4 +427,33 @@ mod panics {
         assert_eq!(drops1.load(Relaxed), 1);
         assert_eq!(drops2.load(Relaxed), 1);
     }
+}
+
+// Submitting a new op after driver shutdown must fail with `NotPushed`
+// instead of submitting to a ring whose completions will never be dispatched.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn register_op_after_shutdown_fails() {
+    if !host_supports_uring() {
+        return;
+    }
+
+    let rt = Builder::new_current_thread()
+        .enable_io_uring()
+        .build()
+        .unwrap();
+    let rt_handle = rt.handle().clone();
+    let io_handle = rt_handle.inner.driver().io();
+    assert!(io_handle.is_uring_ready(opcode::Nop::CODE));
+
+    drop(rt);
+
+    let entry = opcode::Nop::new().build();
+    // SAFETY: the no-op entry does not reference any buffer.
+    let res = unsafe { io_handle.register_op(entry, futures::task::noop_waker()) };
+    let RegisterResult::NotPushed(err) = res else {
+        panic!("expected NotPushed when registering after shutdown");
+    };
+    assert!(is_rt_shutdown_err(&err), "unexpected error: {err}");
+    assert!(io_handle.get_uring().lock().ops.is_empty());
 }

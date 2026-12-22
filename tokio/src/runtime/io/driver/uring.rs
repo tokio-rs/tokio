@@ -36,6 +36,10 @@ use std::{io, mem, task::Waker};
 /// drained before the queue can overflow.
 const DEFAULT_RING_SIZE: u32 = 64;
 
+fn shutdown_error() -> io::Error {
+    io::Error::other(crate::util::error::RUNTIME_SHUTTING_DOWN_ERROR)
+}
+
 /// The io_uring setup step that failed.
 #[derive(Debug, Clone, Copy)]
 enum SetupStep {
@@ -126,6 +130,7 @@ pub(crate) enum RegisterResult {
 pub(crate) struct UringContext {
     pub(crate) uring: Option<io_uring::IoUring>,
     pub(crate) ops: Slab<Lifecycle>,
+    is_shutdown: bool,
 }
 
 impl UringContext {
@@ -133,6 +138,7 @@ impl UringContext {
         Self {
             ops: Slab::new(),
             uring: None,
+            is_shutdown: false,
         }
     }
 
@@ -340,6 +346,10 @@ impl Handle {
         &self.uring_context
     }
 
+    pub(super) fn shutdown_uring(&self) {
+        self.get_uring().lock().is_shutdown = true;
+    }
+
     /// Returns `true` if io_uring is set up and the given opcode is supported.
     pub(crate) fn is_uring_ready(&self, opcode: u8) -> bool {
         self.uring_probe
@@ -358,10 +368,13 @@ impl Handle {
     pub(crate) unsafe fn register_op(&self, entry: Entry, waker: Waker) -> RegisterResult {
         assert!(self.uring_probe.is_some());
 
-        // Uring is initialized.
-
         let mut guard = self.get_uring().lock();
         let ctx = &mut *guard;
+        // The handle can outlive the driver.
+        if ctx.is_shutdown {
+            // `waker` is a parameter, so it is dropped after unlocking.
+            return RegisterResult::NotPushed(shutdown_error());
+        }
         let index = ctx.ops.insert(Lifecycle::Waiting(waker));
         let entry = entry.user_data(index as u64);
 
