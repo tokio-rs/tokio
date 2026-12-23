@@ -14,6 +14,82 @@ use std::{io, mem, task::Waker};
 
 const DEFAULT_RING_SIZE: u32 = 256;
 
+/// The io_uring setup step that failed.
+#[derive(Debug, Clone, Copy)]
+enum SetupStep {
+    CreateRing,
+    ProbeOpcodes,
+    RegisterRing,
+}
+
+/// An io_uring setup error, with the step that failed and a hint about the
+/// likely cause.
+struct UringSetupError {
+    step: SetupStep,
+    source: io::Error,
+}
+
+impl UringSetupError {
+    /// Wraps `source` into an `io::Error` that keeps its `ErrorKind`.
+    fn into_io_error(step: SetupStep, source: io::Error) -> io::Error {
+        io::Error::new(source.kind(), UringSetupError { step, source })
+    }
+
+    fn hint(&self) -> Option<&'static str> {
+        match (self.step, self.source.raw_os_error()?) {
+            (SetupStep::CreateRing, libc::EPERM) => Some(
+                "io_uring may be disabled by the `kernel.io_uring_disabled` sysctl \
+                 or blocked by a seccomp filter (for example, Docker's default profile)",
+            ),
+            (SetupStep::CreateRing, libc::ENOSYS) => {
+                Some("the kernel doesn't support io_uring (requires Linux 5.6+)")
+            }
+            (SetupStep::CreateRing, libc::ENOMEM) => {
+                Some("the ring may exceed RLIMIT_MEMLOCK (on kernels before 5.12)")
+            }
+            (SetupStep::CreateRing, libc::EMFILE | libc::ENFILE) => {
+                Some("the file descriptor limit has been reached")
+            }
+            (SetupStep::ProbeOpcodes, libc::EINVAL) => {
+                Some("the kernel is too old to probe io_uring opcodes (requires Linux 5.6+)")
+            }
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for UringSetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let step = match self.step {
+            SetupStep::CreateRing => "creating the ring",
+            SetupStep::ProbeOpcodes => "probing supported opcodes",
+            SetupStep::RegisterRing => "registering the ring with the I/O driver",
+        };
+        write!(f, "failed to set up io_uring ({step}): {}", self.source)?;
+        if let Some(hint) = self.hint() {
+            write!(f, "; {hint}")?;
+        }
+        f.write_str(
+            ". Fix the cause, or build the runtime without `enable_io_uring()` to use the \
+             blocking thread pool for file system operations instead",
+        )
+    }
+}
+
+// `Debug` shows the same message as `Display`, so `unwrap()` and `?` in
+// `main` print the hint as well.
+impl std::fmt::Debug for UringSetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for UringSetupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
 /// Outcome of registering an op with the io_uring.
 pub(crate) enum RegisterResult {
     /// In-flight at this slab index.
@@ -61,15 +137,21 @@ impl UringContext {
     /// The ring is stored only after the registration succeeds, so a failure
     /// drops the ring and leaves nothing half set up.
     fn try_init(&mut self, registry: &mio::Registry, probe: &mut Probe) -> io::Result<()> {
-        let uring = IoUring::new(DEFAULT_RING_SIZE)?;
-        uring.submitter().register_probe(probe)?;
+        let uring = IoUring::new(DEFAULT_RING_SIZE)
+            .map_err(|e| UringSetupError::into_io_error(SetupStep::CreateRing, e))?;
+        uring
+            .submitter()
+            .register_probe(probe)
+            .map_err(|e| UringSetupError::into_io_error(SetupStep::ProbeOpcodes, e))?;
 
         let fd = uring.as_raw_fd();
-        registry.register(
-            &mut SourceFd(&fd),
-            TOKEN_WAKEUP,
-            Interest::READABLE.to_mio(),
-        )?;
+        registry
+            .register(
+                &mut SourceFd(&fd),
+                TOKEN_WAKEUP,
+                Interest::READABLE.to_mio(),
+            )
+            .map_err(|e| UringSetupError::into_io_error(SetupStep::RegisterRing, e))?;
         self.uring = Some(uring);
         Ok(())
     }

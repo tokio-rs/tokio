@@ -1,9 +1,10 @@
 use super::super::{Driver, Handle};
-use super::{RegisterResult, UringContext};
+use super::{RegisterResult, SetupStep, UringContext, UringSetupError};
 use crate::runtime::driver::op::Lifecycle;
 use crate::runtime::Builder;
 
 use io_uring::{opcode, Probe};
+use std::io;
 use std::os::fd::AsRawFd;
 
 // Builds a driver whose io_uring context is stored and registered, or returns
@@ -98,11 +99,14 @@ fn register_failure_does_not_store_the_ring() {
     let Err(err) = context.try_init(&handle.registry, &mut Probe::new()) else {
         panic!("registration against /dev/null should fail");
     };
-    // ENOSYS/EPERM would mean setup failed before the registration, so this
-    // wouldn't be testing a registration failure.
+    // Setup must have failed at the registration step, not earlier.
+    let setup_err = err
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<UringSetupError>())
+        .expect("setup error should be a `UringSetupError`");
     assert!(
-        !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)),
-        "unexpected registration error: {err}"
+        matches!(setup_err.step, SetupStep::RegisterRing),
+        "unexpected setup error: {err}"
     );
     assert!(
         context.uring.is_none(),
@@ -196,9 +200,12 @@ fn assert_uring_used_or_build_fails(builder: &mut Builder) {
     let result = builder.build();
 
     if !host_supports_uring() {
+        let err = result.expect_err("build() should fail when io_uring can't be set up");
+        // `build()` returns the wrapped setup error, not the bare OS error.
         assert!(
-            result.is_err(),
-            "build() should fail when io_uring can't be set up"
+            err.get_ref()
+                .is_some_and(|e| e.downcast_ref::<UringSetupError>().is_some()),
+            "build() should return a `UringSetupError`, got: {err:?}"
         );
         return;
     }
@@ -234,4 +241,45 @@ fn runtime_with_enable_all_has_no_uring() {
 #[cfg_attr(miri, ignore)]
 fn runtime_with_enable_all_and_enable_io_uring_requires_uring() {
     assert_uring_used_or_build_fails(Builder::new_current_thread().enable_all().enable_io_uring());
+}
+
+// A setup error keeps the original `ErrorKind` and OS error, and its message
+// (both `Display` and `Debug`) names io_uring, the failed step,
+// a hint about the cause, and how to opt out.
+#[test]
+fn setup_error_is_actionable() {
+    let err = UringSetupError::into_io_error(
+        SetupStep::CreateRing,
+        io::Error::from_raw_os_error(libc::EPERM),
+    );
+
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    let source = err
+        .get_ref()
+        .and_then(|e| e.source())
+        .and_then(|e| e.downcast_ref::<io::Error>())
+        .expect("the original OS error should be the source");
+    assert_eq!(source.raw_os_error(), Some(libc::EPERM));
+
+    for msg in [err.to_string(), format!("{err:?}")] {
+        assert!(
+            msg.contains("failed to set up io_uring (creating the ring)"),
+            "{msg}"
+        );
+        assert!(msg.contains("kernel.io_uring_disabled"), "{msg}");
+        assert!(msg.contains("without `enable_io_uring()`"), "{msg}");
+    }
+}
+
+// The probe step has its own hint for kernels too old to probe opcodes.
+#[test]
+fn probe_einval_error_has_kernel_version_hint() {
+    let err = UringSetupError::into_io_error(
+        SetupStep::ProbeOpcodes,
+        io::Error::from_raw_os_error(libc::EINVAL),
+    );
+
+    let msg = err.to_string();
+    assert!(msg.contains("probing supported opcodes"), "{msg}");
+    assert!(msg.contains("requires Linux 5.6+"), "{msg}");
 }

@@ -2122,8 +2122,9 @@ cfg_io_uring! {
         ///
         /// This also enables the I/O driver.
         ///
-        /// io_uring is set up when the runtime is built. If it can't be set up
-        /// for any reason error is returned
+        /// io_uring is set up when the runtime is built. If it can't be set up,
+        /// an error is returned describing the cause, such as
+        /// io_uring being disabled by the kernel or blocked by a `seccomp` filter.
         ///
         ///
         /// # Example
