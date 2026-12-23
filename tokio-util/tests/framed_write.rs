@@ -212,11 +212,9 @@ impl AsyncWrite for Mock {
 }
 
 // A writer whose shutdown is `Pending` once (backpressure while writing a
-// trailer) and which rejects a flush after shutdown has begun, like a
-// compression encoder. `poll_close` must resume the shutdown instead of
-// flushing again.
+// trailer) and which must never be flushed. `poll_close` drains the buffer
+// and polls the shutdown to completion without flushing.
 struct FlushAfterShutdownWriter {
-    shutdown_started: bool,
     shutdown_polls: usize,
     written: Vec<u8>,
 }
@@ -232,15 +230,10 @@ impl AsyncWrite for FlushAfterShutdownWriter {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.shutdown_started {
-            Ready(Err(io::Error::other("Flush after close")))
-        } else {
-            Ready(Ok(()))
-        }
+        panic!("flush should not be called")
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.shutdown_started = true;
         self.shutdown_polls += 1;
         if self.shutdown_polls == 1 {
             cx.waker().wake_by_ref();
@@ -255,7 +248,6 @@ impl AsyncWrite for FlushAfterShutdownWriter {
 fn close_resumes_shutdown_without_flushing_again() {
     let mut task = task::spawn(());
     let writer = FlushAfterShutdownWriter {
-        shutdown_started: false,
         shutdown_polls: 0,
         written: Vec::new(),
     };

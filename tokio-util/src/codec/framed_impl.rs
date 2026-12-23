@@ -290,12 +290,11 @@ where
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         // Drain any buffered frame bytes, then shut the inner writer down
-        // directly instead of flushing it first: `poll_shutdown` already
-        // implies a flush, and some writers (e.g. compression encoders)
-        // reject a flush after shutdown has begun, which would prevent a
-        // `Pending` shutdown from ever being polled to completion. Once the
-        // buffer is empty, re-polling `poll_close` goes straight to
-        // `poll_shutdown` again.
+        // directly. `poll_shutdown` already implies a flush, and flushing
+        // first would break writers that reject a flush once shutdown has
+        // begun: a `Pending` shutdown could then never be polled to
+        // completion. Once the buffer is empty, re-polling `poll_close`
+        // goes straight to `poll_shutdown` again.
         ready!(self.as_mut().poll_drain_buffer(cx))?;
         ready!(self.project().inner.poll_shutdown(cx))?;
 
