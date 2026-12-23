@@ -107,6 +107,17 @@ where
             // Don't read again after EOF if flushing the writer was pending.
             if self.read_done {
                 ready!(Pin::new(&mut self.writer).poll_flush(cx))?;
+                #[cfg(any(
+                    feature = "fs",
+                    feature = "io-std",
+                    feature = "net",
+                    feature = "process",
+                    feature = "rt",
+                    feature = "signal",
+                    feature = "sync",
+                    feature = "time",
+                ))]
+                coop.made_progress();
                 return Poll::Ready(Ok(self.amt));
             }
 
