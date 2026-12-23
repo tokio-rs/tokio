@@ -48,9 +48,12 @@ fn disabled_by_default() {
         .unwrap();
     let metrics = rt.metrics();
     rt.block_on(async {
-        tokio::spawn(spin_yielding(Duration::from_millis(20), Duration::from_micros(50)))
-            .await
-            .unwrap();
+        tokio::spawn(spin_yielding(
+            Duration::from_millis(20),
+            Duration::from_micros(50),
+        ))
+        .await
+        .unwrap();
     });
 
     assert!(!metrics.stall_tracking_enabled());
@@ -79,7 +82,10 @@ fn idle_worker_is_parked_not_stalled() {
     for worker in 0..2 {
         let stall = metrics.worker_total_stall_duration(worker);
         let parked = metrics.worker_total_park_duration(worker);
-        assert!(stall < Duration::from_millis(10), "worker {worker} stall {stall:?}");
+        assert!(
+            stall < Duration::from_millis(10),
+            "worker {worker} stall {stall:?}"
+        );
         assert!(parked > BUSY / 2, "worker {worker} parked {parked:?}");
     }
 }
@@ -128,7 +134,10 @@ fn contending_tasks_stall_for_the_whole_busy_period() {
             stall > elapsed * 7 / 10,
             "slice {slice:?}: stall {stall:?} of {elapsed:?}"
         );
-        assert!(stall <= elapsed, "slice {slice:?}: stall {stall:?} of {elapsed:?}");
+        assert!(
+            stall <= elapsed,
+            "slice {slice:?}: stall {stall:?} of {elapsed:?}"
+        );
     }
 }
 
@@ -165,7 +174,12 @@ fn totals_are_monotonic() {
 
     rt.block_on(async {
         let tasks: Vec<_> = (0..4)
-            .map(|_| tokio::spawn(spin_yielding(Duration::from_millis(50), Duration::from_micros(20))))
+            .map(|_| {
+                tokio::spawn(spin_yielding(
+                    Duration::from_millis(50),
+                    Duration::from_micros(20),
+                ))
+            })
             .collect();
 
         let mut prev = [Duration::ZERO; 2];
