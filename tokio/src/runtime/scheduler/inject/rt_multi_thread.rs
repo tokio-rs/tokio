@@ -13,11 +13,7 @@ use std::sync::atomic::Ordering::Release;
 /// racing drain cannot leave the timer stuck open on an empty queue.
 #[cfg(tokio_unstable)]
 #[inline]
-fn sync_stall_locked<T: 'static>(
-    shared: &Shared<T>,
-    stall: Option<&StallTime>,
-    _synced: &Synced,
-) {
+fn sync_stall_locked<T: 'static>(shared: &Shared<T>, stall: Option<&StallTime>, _synced: &Synced) {
     if let Some(stall) = stall {
         if shared.is_empty() {
             stall.close_if(|| shared.is_empty());
