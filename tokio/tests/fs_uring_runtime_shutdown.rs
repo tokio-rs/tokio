@@ -17,7 +17,7 @@ use tempfile::NamedTempFile;
 use tokio::runtime::Builder;
 use tokio_test::assert_pending;
 
-use crate::support::io_uring::io_uring_supported;
+use crate::support::io_uring::{io_uring_supported, EnableIoUringIfSupported};
 
 mod support {
     pub(crate) mod io_uring;
@@ -35,7 +35,11 @@ fn shutdown_runtime_while_performing_io_uring_ops() {
 
     let fd_count_before_opens = fs::read_dir("/proc/self/fd").unwrap().count();
 
-    let rt = Builder::new_multi_thread().enable_all().build().unwrap();
+    let rt = Builder::new_multi_thread()
+        .enable_all()
+        .enable_io_uring_if_supported()
+        .build()
+        .unwrap();
 
     rt.block_on(async {
         for _ in 0..128 {

@@ -12,6 +12,33 @@ use std::{
 };
 
 use io_uring::IoUring;
+use tokio::runtime::{Builder, Runtime};
+
+#[allow(dead_code)]
+pub trait EnableIoUringIfSupported {
+    /// Calls `enable_io_uring` when the host supports io_uring. Otherwise the
+    /// runtime is built without it, so `fs` operations use the blocking fallback.
+    fn enable_io_uring_if_supported(&mut self) -> &mut Self;
+}
+
+impl EnableIoUringIfSupported for Builder {
+    fn enable_io_uring_if_supported(&mut self) -> &mut Self {
+        if io_uring_supported() {
+            self.enable_io_uring();
+        }
+        self
+    }
+}
+
+/// A current-thread runtime with io_uring enabled when the host supports it.
+#[allow(dead_code)]
+pub fn uring_rt() -> Runtime {
+    Builder::new_current_thread()
+        .enable_all()
+        .enable_io_uring_if_supported()
+        .build()
+        .unwrap()
+}
 
 // Currently, we are running some of the tests on Kernels where io_uring is not supported
 // to check if the fallback mechanism works, this comes with the limitation that we are not

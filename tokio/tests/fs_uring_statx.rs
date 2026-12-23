@@ -23,7 +23,9 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinSet;
 use tokio_test::assert_pending;
 
-use crate::support::io_uring::{io_uring_supported, uring_fs_op_in_use};
+use crate::support::io_uring::{
+    io_uring_supported, uring_fs_op_in_use, uring_rt, EnableIoUringIfSupported,
+};
 
 mod support {
     pub(crate) mod io_uring;
@@ -34,13 +36,20 @@ fn multi_rt(n: usize) -> Box<dyn Fn() -> Runtime> {
         Builder::new_multi_thread()
             .worker_threads(n)
             .enable_all()
+            .enable_io_uring_if_supported()
             .build()
             .unwrap()
     })
 }
 
 fn current_rt() -> Box<dyn Fn() -> Runtime> {
-    Box::new(|| Builder::new_current_thread().enable_all().build().unwrap())
+    Box::new(|| {
+        Builder::new_current_thread()
+            .enable_all()
+            .enable_io_uring_if_supported()
+            .build()
+            .unwrap()
+    })
 }
 
 fn rt_combinations() -> Vec<Box<dyn Fn() -> Runtime>> {
@@ -126,8 +135,12 @@ fn stat_many_files() {
     }
 }
 
-#[tokio::test]
-async fn stat_small_large_files() {
+#[test]
+fn stat_small_large_files() {
+    uring_rt().block_on(stat_small_large_files_body());
+}
+
+async fn stat_small_large_files_body() {
     let (_tmp, path) = create_large_temp_file();
 
     let exists = try_exists(path).await.unwrap();
@@ -139,18 +152,27 @@ async fn stat_small_large_files() {
     assert!(exists);
 }
 
-#[tokio::test]
-async fn stat_nonexistent_file() {
+#[test]
+fn stat_nonexistent_file() {
+    uring_rt().block_on(stat_nonexistent_file_body());
+}
+
+async fn stat_nonexistent_file_body() {
     let path = tempdir().unwrap().path().join("nonexistent_path");
     let exists = try_exists(path).await.unwrap();
     assert!(!exists);
 }
 
 // Error is not produced on Linux 4.19 (Linux 7.1 it works)
-#[tokio::test]
+#[test]
 #[cfg_attr(miri, ignore)] // No `chmod` in miri.
 #[cfg(unix)]
-async fn stat_permission_denied() {
+fn stat_permission_denied() {
+    uring_rt().block_on(stat_permission_denied_body());
+}
+
+#[cfg(unix)]
+async fn stat_permission_denied_body() {
     if !io_uring_supported() {
         return;
     }
@@ -188,9 +210,14 @@ async fn stat_permission_denied() {
     );
 }
 
-#[tokio::test]
+#[test]
 #[cfg(unix)]
-async fn stat_filesystem_loop() {
+fn stat_filesystem_loop() {
+    uring_rt().block_on(stat_filesystem_loop_body());
+}
+
+#[cfg(unix)]
+async fn stat_filesystem_loop_body() {
     let dir = tempdir().unwrap();
     let first_symlink = dir.path().join("bar");
     let second_symlink = dir.path().join("foo");
@@ -221,8 +248,12 @@ async fn stat_filesystem_loop() {
     );
 }
 
-#[tokio::test]
-async fn stat_path_name_too_long() {
+#[test]
+fn stat_path_name_too_long() {
+    uring_rt().block_on(stat_path_name_too_long_body());
+}
+
+async fn stat_path_name_too_long_body() {
     let dir = tempdir().unwrap();
     // if we stat a file whose name is above PATH_MAX (Linux is 4096 bytes, Windows 260 chars or 32767 chars if extended
     // path is permitted), we should receive an std::io::ErrorKind::InvalidFilename error
@@ -234,8 +265,12 @@ async fn stat_path_name_too_long() {
     );
 }
 
-#[tokio::test]
-async fn cancel_op_future() {
+#[test]
+fn cancel_op_future() {
+    uring_rt().block_on(cancel_op_future_body());
+}
+
+async fn cancel_op_future_body() {
     if !uring_fs_op_in_use(io_uring::opcode::Statx::CODE) {
         return;
     }

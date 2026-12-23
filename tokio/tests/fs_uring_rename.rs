@@ -22,7 +22,9 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinSet;
 use tokio_test::assert_pending;
 
-use crate::support::io_uring::{io_uring_supported, uring_op_supported};
+use crate::support::io_uring::{
+    io_uring_supported, uring_op_supported, uring_rt, EnableIoUringIfSupported,
+};
 
 mod support {
     pub(crate) mod io_uring;
@@ -33,13 +35,20 @@ fn multi_rt(n: usize) -> Box<dyn Fn() -> Runtime> {
         Builder::new_multi_thread()
             .worker_threads(n)
             .enable_all()
+            .enable_io_uring_if_supported()
             .build()
             .unwrap()
     })
 }
 
 fn current_rt() -> Box<dyn Fn() -> Runtime> {
-    Box::new(|| Builder::new_current_thread().enable_all().build().unwrap())
+    Box::new(|| {
+        Builder::new_current_thread()
+            .enable_all()
+            .enable_io_uring_if_supported()
+            .build()
+            .unwrap()
+    })
 }
 
 fn rt_combinations() -> Vec<Box<dyn Fn() -> Runtime>> {
@@ -130,8 +139,12 @@ fn rename_many_files() {
     }
 }
 
-#[tokio::test]
-async fn rename_file() {
+#[test]
+fn rename_file() {
+    uring_rt().block_on(rename_file_body());
+}
+
+async fn rename_file_body() {
     let dir = tempdir().unwrap();
     let src = dir.path().join("src.txt");
     let dst = dir.path().join("dst.txt");
@@ -145,8 +158,12 @@ async fn rename_file() {
     assert_eq!(tokio::fs::read(&dst).await.unwrap(), b"Hello File!");
 }
 
-#[tokio::test]
-async fn rename_replaces_destination() {
+#[test]
+fn rename_replaces_destination() {
+    uring_rt().block_on(rename_replaces_destination_body());
+}
+
+async fn rename_replaces_destination_body() {
     let dir = tempdir().unwrap();
     let src = dir.path().join("src.txt");
     let dst = dir.path().join("dst.txt");
@@ -160,8 +177,12 @@ async fn rename_replaces_destination() {
     assert_eq!(tokio::fs::read(&dst).await.unwrap(), b"source");
 }
 
-#[tokio::test]
-async fn rename_directory() {
+#[test]
+fn rename_directory() {
+    uring_rt().block_on(rename_directory_body());
+}
+
+async fn rename_directory_body() {
     let dir = tempdir().unwrap();
     let src = dir.path().join("src_dir");
     let dst = dir.path().join("dst_dir");
@@ -181,8 +202,12 @@ async fn rename_directory() {
     );
 }
 
-#[tokio::test]
-async fn rename_nonexistent_source() {
+#[test]
+fn rename_nonexistent_source() {
+    uring_rt().block_on(rename_nonexistent_source_body());
+}
+
+async fn rename_nonexistent_source_body() {
     let dir = tempdir().unwrap();
     let src = dir.path().join("nonexistent");
     let dst = dir.path().join("dst");
@@ -191,8 +216,12 @@ async fn rename_nonexistent_source() {
     assert_eq!(result.err().unwrap().raw_os_error().unwrap(), libc::ENOENT);
 }
 
-#[tokio::test]
-async fn rename_path_name_too_long() {
+#[test]
+fn rename_path_name_too_long() {
+    uring_rt().block_on(rename_path_name_too_long_body());
+}
+
+async fn rename_path_name_too_long_body() {
     let dir = tempdir().unwrap();
     let src = dir.path().join("src.txt");
     tokio::fs::write(&src, b"Hello File!").await.unwrap();
@@ -207,8 +236,12 @@ async fn rename_path_name_too_long() {
     );
 }
 
-#[tokio::test]
-async fn cancel_op_future() {
+#[test]
+fn cancel_op_future() {
+    uring_rt().block_on(cancel_op_future_body());
+}
+
+async fn cancel_op_future_body() {
     if !io_uring_supported() {
         return;
     }
