@@ -100,6 +100,12 @@ impl<T: Cancellable> Op<T> {
     /// be valid for the entire duration of the operation, otherwise it may cause memory problems.
     pub(crate) unsafe fn new(entry: Entry, data: T) -> Self {
         let handle = Handle::current();
+        let opcode = entry.get_opcode() as u8;
+        assert!(
+            handle.inner.driver().io().is_uring_ready(opcode),
+            "io_uring op created without checking `uring_supports` (opcode {opcode})"
+        );
+
         Self {
             handle,
             data: Some(data),

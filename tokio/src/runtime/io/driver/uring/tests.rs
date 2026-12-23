@@ -190,9 +190,9 @@ fn runtime_with_enable_io_has_no_uring() {
     });
 }
 
-// Checks a runtime built with io_uring requested: it uses io_uring when the
-// host supports it, and fails to build otherwise.
-fn assert_runtime_requires_uring(builder: &mut Builder) {
+// For a builder that requests io_uring: the runtime uses io_uring if the host
+// supports it, and `build()` fails otherwise.
+fn assert_uring_used_or_build_fails(builder: &mut Builder) {
     let result = builder.build();
 
     if !host_supports_uring() {
@@ -214,13 +214,24 @@ fn assert_runtime_requires_uring(builder: &mut Builder) {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn runtime_with_enable_io_uring_requires_uring() {
-    assert_runtime_requires_uring(Builder::new_current_thread().enable_io_uring());
+    assert_uring_used_or_build_fails(Builder::new_current_thread().enable_io_uring());
 }
 
-// `enable_all` includes `enable_io_uring` when io_uring is compiled in, so it
-// behaves the same.
+// `enable_all` doesn't include `enable_io_uring`, so io_uring is only set up
+// when requested explicitly.
 #[test]
 #[cfg_attr(miri, ignore)]
-fn runtime_with_enable_all_requires_uring() {
-    assert_runtime_requires_uring(Builder::new_current_thread().enable_all());
+fn runtime_with_enable_all_has_no_uring() {
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+
+    rt.block_on(async {
+        assert!(!super::uring_supports(opcode::Read::CODE));
+    });
+}
+
+// `enable_io_uring` on top of `enable_all` sets up io_uring.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn runtime_with_enable_all_and_enable_io_uring_requires_uring() {
+    assert_uring_used_or_build_fails(Builder::new_current_thread().enable_all().enable_io_uring());
 }

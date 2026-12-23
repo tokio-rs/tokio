@@ -14,17 +14,6 @@ use std::{io, mem, task::Waker};
 
 const DEFAULT_RING_SIZE: u32 = 256;
 
-fn register_probe(uring: &IoUring, probe: &mut Probe) -> io::Result<()> {
-    match uring.submitter().register_probe(probe) {
-        Ok(_) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-            // The kernel does not support IORING_REGISTER_PROBE.
-            Err(io::Error::from_raw_os_error(libc::ENOSYS))
-        }
-        Err(e) => Err(e),
-    }
-}
-
 /// Outcome of registering an op with the io_uring.
 pub(crate) enum RegisterResult {
     /// In-flight at this slab index.
@@ -73,7 +62,7 @@ impl UringContext {
     /// drops the ring and leaves nothing half set up.
     fn try_init(&mut self, registry: &mio::Registry, probe: &mut Probe) -> io::Result<()> {
         let uring = IoUring::new(DEFAULT_RING_SIZE)?;
-        register_probe(&uring, probe)?;
+        uring.submitter().register_probe(probe)?;
 
         let fd = uring.as_raw_fd();
         registry.register(
@@ -228,8 +217,9 @@ impl Drop for UringContext {
 /// supported by the kernel.
 ///
 /// Returns `false` if there is no current runtime, the runtime has no IO
-/// driver, or io_uring or opcode is unsupported. In that case the caller
-/// should fall back to the blocking implementation.
+/// driver, the runtime was built without `enable_io_uring`, or the kernel
+/// doesn't support `opcode`. In that case the caller should fall back to the
+/// blocking implementation.
 pub(crate) fn uring_supports(opcode: u8) -> bool {
     crate::runtime::Handle::try_current().is_ok_and(|handle| {
         handle

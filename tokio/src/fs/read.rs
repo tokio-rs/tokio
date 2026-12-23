@@ -76,7 +76,10 @@ pub async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
         use crate::fs::read_uring;
         use crate::runtime::io::uring_supports;
 
-        if uring_supports(io_uring::opcode::Read::CODE) {
+        // `read_uring` uses `Statx` for the size hint as well as `Read`.
+        if uring_supports(io_uring::opcode::Read::CODE)
+            && uring_supports(io_uring::opcode::Statx::CODE)
+        {
             return read_uring(path).await;
         }
     }

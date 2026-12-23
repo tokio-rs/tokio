@@ -447,6 +447,10 @@ impl Handle {
             target_os = "linux"
         ))]
         {
+            assert!(
+                self.uring_probe.is_none(),
+                "io_uring is already set up for this driver"
+            );
             let (context, probe) = UringContext::setup(&self.registry)?;
             self.uring_context = Mutex::new(context);
             self.uring_probe = Some(probe);
