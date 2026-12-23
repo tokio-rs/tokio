@@ -20,14 +20,14 @@ use std::io;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
-#[cfg(not(target_os = "wasi"))]
-use std::time::Duration;
 
 #[tokio::test]
-#[cfg(not(target_os = "wasi"))] // WASI does not yet support `SO_LINGER`
+#[cfg(not(any(target_os = "wasi", target_os = "emscripten")))] // WASI/emscripten do not support `SO_LINGER`
 #[cfg_attr(miri, ignore = "Miri doesn't support `SO_LINGER`")]
 #[expect(deprecated)] // set_linger is deprecated
 async fn set_linger() {
+    use std::time::Duration;
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
 
     let stream = TcpStream::connect(listener.local_addr().unwrap())
@@ -182,8 +182,6 @@ async fn try_read_write() {
 
 #[test]
 fn buffer_not_included_in_future() {
-    use std::mem;
-
     const N: usize = 4096;
 
     let fut = async {
@@ -201,7 +199,7 @@ fn buffer_not_included_in_future() {
         }
     };
 
-    let n = mem::size_of_val(&fut);
+    let n = size_of_val(&fut);
     assert!(n < 1000);
 }
 

@@ -1,4 +1,4 @@
-335
+344
 &
 +
 0o777
@@ -24,6 +24,7 @@
 =
 >
 ABI
+ACKs
 AIO
 APIs
 Adaptors
@@ -75,6 +76,7 @@ Mutex
 NTO
 NUMA
 Nagle
+Nagle's
 NetBSD
 ORed
 OpenBSD
@@ -112,6 +114,7 @@ WebAssembly
 ZST
 \
 accessors
+activations
 adaptor
 adaptors
 ambient
@@ -168,12 +171,14 @@ destructor
 destructors
 destructure
 dns
+durations
 dwOpenMode
 endian
 enqueue
 enqueued
 enum
 eof
+epoll
 errored
 expirations
 fcntl
@@ -187,6 +192,7 @@ fns
 frontend
 fs
 functionalities
+futex
 getters
 goroutines
 gzip
@@ -208,6 +214,7 @@ io_uring
 iteratively
 latencies
 libc
+libuv
 lifecycle
 lifo
 lookups
@@ -240,6 +247,7 @@ parsers
 peekable
 plaintext
 poller
+poller's
 proxied
 pthreads
 qos
@@ -255,6 +263,7 @@ reqwest
 reregistering
 resize
 resized
+runnable
 runtime
 runtime's
 runtimes

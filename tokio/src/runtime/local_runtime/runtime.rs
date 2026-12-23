@@ -8,7 +8,6 @@ use crate::task::JoinHandle;
 use crate::util::trace::SpawnMeta;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::mem;
 use std::time::Duration;
 
 /// A local Tokio runtime.
@@ -48,6 +47,15 @@ pub struct LocalRuntime {
 pub(crate) enum LocalRuntimeScheduler {
     /// Execute all tasks on the current-thread.
     CurrentThread(CurrentThread),
+}
+
+cfg_event_loop! {
+    impl LocalRuntime {
+        pub(crate) fn current_thread(&self) -> &CurrentThread {
+            let LocalRuntimeScheduler::CurrentThread(s) = &self.scheduler;
+            s
+        }
+    }
 }
 
 impl LocalRuntime {
@@ -153,13 +161,14 @@ impl LocalRuntime {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let fut_size = std::mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         let meta = SpawnMeta::new_unnamed(fut_size);
 
         // safety: spawn_local can only be called from `LocalRuntime`, which this is
         unsafe {
             if AutoBox::<F>::SHOULD_BOX {
-                self.handle.spawn_local_named(Box::pin(future), meta)
+                self.handle
+                    .spawn_local_named(AutoBox::box_local(future), meta)
             } else {
                 self.handle.spawn_local_named(future, meta)
             }
@@ -222,11 +231,11 @@ impl LocalRuntime {
     /// ```
     #[track_caller]
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
-        let fut_size = mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         let meta = SpawnMeta::new_unnamed(fut_size);
 
         if AutoBox::<F>::SHOULD_BOX {
-            self.block_on_inner(Box::pin(future), meta)
+            self.block_on_inner(AutoBox::box_borrowed(future), meta)
         } else {
             self.block_on_inner(future, meta)
         }

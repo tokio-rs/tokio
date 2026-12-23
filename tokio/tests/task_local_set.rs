@@ -806,3 +806,50 @@ fn rt() -> runtime::Runtime {
         .build()
         .unwrap()
 }
+
+#[test]
+#[cfg(all(panic = "unwind", not(target_os = "wasi")))]
+fn local_set_wake_by_val_panics_no_leak() {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct PanicsOnWake;
+    impl Wake for PanicsOnWake {
+        fn wake(self: Arc<Self>) {
+            panic!("LocalSet waker panics on wake");
+        }
+    }
+
+    struct Noop;
+    impl Wake for Noop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    let mut local = task::LocalSet::new();
+    let slot = Rc::new(RefCell::new(None::<Waker>));
+    let task_slot = slot.clone();
+    local.spawn_local(futures::future::poll_fn(move |cx| {
+        *task_slot.borrow_mut() = Some(cx.waker().clone());
+        Poll::<()>::Pending
+    }));
+
+    let waker = Waker::from(Arc::new(PanicsOnWake));
+    let _ = Pin::new(&mut local).poll(&mut Context::from_waker(&waker));
+
+    let task_waker = slot.borrow_mut().take().unwrap();
+    task_waker.wake();
+
+    let tracker = Arc::new(Noop);
+    let weak = Arc::downgrade(&tracker);
+    let waker = Waker::from(tracker);
+    let _ = Pin::new(&mut local).poll(&mut Context::from_waker(&waker));
+    drop(waker);
+    drop(slot.borrow_mut().take());
+    drop(local);
+
+    assert!(weak.upgrade().is_none());
+}

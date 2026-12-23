@@ -516,6 +516,12 @@ impl Semaphore {
         };
 
         if waiters.closed {
+            if acquired > 0 {
+                // The permits were removed before the waiters lock was acquired. If
+                // closing won the race, return them to the semaphore before failing.
+                self.permits
+                    .fetch_add(acquired << Self::PERMIT_SHIFT, Release);
+            }
             return Poll::Ready(Err(AcquireError::closed()));
         }
 

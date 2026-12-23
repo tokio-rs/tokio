@@ -1,3 +1,176 @@
+# 1.55.0 (December 20th, 2026)
+
+The 1.55.0 release includes all changes up to 1.54.2.
+
+The `full` feature no longer enables `parking_lot`. To keep using `parking_lot`,
+enable it explicitly. The update to `parking_lot` 0.13 raises the MSRV to 1.95
+when this feature is enabled. ([#8745])
+
+### Added
+
+- macros: support `#[cfg(...)]` on `select!` branches ([#8374])
+- net: add `TcpListener::take_error` ([#8730])
+- net: add `unix::Permissions` and `unix::mode_t`, and support `UnixSocket::set_permissions` on Linux and Android ([#8381])
+- sync: add `RwLock::blocking_read_owned` and `RwLock::blocking_write_owned` ([#8684])
+- sync: add `SetOnce::get_mut` ([#8686])
+- time: add `Interval::deadline` ([#8732])
+- wasm: support the `net` feature on Emscripten ([#8438])
+- wasm: support the `wasm32-wasip3` target ([#8818], [#8820])
+
+### Changed
+
+- fs: use `std::fs::exists` in `try_exists` ([#8651])
+- io: deprecate `tokio::io::simplex` in favor of `tokio_util::io::simplex::new` ([#8652])
+- io: only validate newly appended bytes in `read_line` ([#8717])
+- net: use `windows-bindgen` instead of `windows-sys` for Windows API bindings ([#8850])
+- runtime: coalesce driver wakeups on the `current_thread` runtime ([#8767])
+- runtime: type-erase auto-boxed futures in debug builds ([#8439])
+- sync: avoid reading `max_capacity` when reserving a single mpsc permit ([#8871])
+- sync: use `Notify` instead of a watch channel in `Barrier` ([#8858])
+- time: reuse the timer across `Interval` ticks ([#8761])
+
+### Fixed
+
+- fs: wait for in-flight operations in `File::metadata` and `File::set_permissions` ([#8751], [#8768])
+- fs: wait for in-flight operations before reporting a saved write error ([#8642])
+- io: drop replaced wakers outside the I/O driver locks ([#8706])
+- io: flush pending writes on shutdown of `Stdout` and `Stderr` ([#8930])
+- io: keep readiness after a short read on a pipe ([#8593])
+- io: keep readiness after large reads and writes capped by the OS ([#8924], [#8931])
+- io: reset `BufWriter` seek state after a flush or pre-seek error ([#8835])
+- macros: suppress `clippy::redundant_pub_crate` in `select!` ([#8712])
+- net: close the pipe when `pipe::Sender` is shut down ([#8907])
+- net: report vectored write support on Windows named pipes ([#8826])
+- net: return `Unsupported` instead of root credentials from `peer_cred` on ESP-IDF, Fuchsia, Hurd, NuttX, and Vita ([#8111])
+- process: close `ChildStdin` on shutdown ([#8619])
+- process: reap children if setup fails after spawning the process ([#8359])
+- process: reap children that exit just before they are added to the orphan queue ([#8750])
+- runtime: catch panics from deferred wakers on both runtimes ([#8932])
+- runtime: deliver deferred wakes when `block_on` returns or unwinds on `current_thread` ([#8926], [#8932])
+- runtime: do not leave a blocking task queued if thread creation fails and the spawn is rejected ([#8752])
+- runtime: handle transient thread creation errors on Windows ([#8766], [#8854])
+- runtime: make `Waker::will_wake` recognize cloned wakers in `block_on` and `JoinSet` ([#8819])
+- runtime: return an error from `Builder::build` if worker threads cannot be spawned ([#8752])
+- runtime: wake a parked worker for tasks added to the injection queue ([#8852])
+- signal: return an error if the Unix signal driver cannot create its socket pair ([#8650])
+- sync: account for in-flight sends in `UnboundedReceiver::{len, is_empty, try_recv}` ([#8654])
+- sync: release the waker registered by `oneshot::Sender::closed` on send or drop ([#8910])
+- sync: reset `Barrier` state before waking waiters ([#8645])
+- sync: restore permits when `Semaphore::close` races with polling an acquire future ([#8935])
+- time: avoid oversleeping by a fraction of a millisecond in the timer driver ([#8679])
+- time: wake the driver after manual clock changes ([#8699])
+- wasm: honor wakeups during timed parking on `wasm32-wasip2` and `wasm32-wasip3` ([#8747])
+
+### Unstable
+
+- metrics: count each LIFO poll separately in `worker_poll_count` and the poll time histogram ([#8648])
+- runtime: add `EventLoop` and `LocalEventLoop` to drive Tokio from an external event loop ([#8479])
+- runtime: drop the `io_uring` ring if reactor registration fails ([#8726])
+- runtime: prevent starvation in the sharded blocking queue ([#8532])
+- runtime: remove the task from the sharded queue if `spawn_blocking` fails ([#8836])
+- taskdump: fix panic when a task wakes itself during a `current_thread` task dump ([#8728])
+
+### Documented
+
+- docs: document cancellation behavior of stdio, DNS lookups, and Windows child process I/O ([#8846])
+- io: clarify the return value and error behavior of `AsyncSeekExt::seek` ([#8673])
+- io: fix typos in `AsyncReadExt` and `AsyncWriteExt` docs ([#8841])
+- macros: list `select!`, `join!`, and `try_join!` under the `macros` feature ([#8822])
+- metrics: fix broken link in `LogHistogram` docs ([#8802])
+- net: clarify that `connect` and `accept` do not enable `TCP_NODELAY` ([#8746])
+- net: explain how keeping a `Command` alive can keep a pipe open ([#8756])
+- runtime: clarify which threads run `Builder` thread lifecycle hooks ([#8927])
+- runtime: document worker thread creation errors in `Builder::build` ([#8776])
+- sync: clarify that `SetOnce::wait` waits asynchronously ([#8720])
+- sync: explain that `recv_many` does not wait for `limit` messages ([#8727])
+- task: clarify that `block_in_place` panics inside a `LocalSet` ([#8701])
+- time: document polling `Sleep` after completion ([#8755])
+
+[#8111]: https://github.com/tokio-rs/tokio/pull/8111
+[#8359]: https://github.com/tokio-rs/tokio/pull/8359
+[#8374]: https://github.com/tokio-rs/tokio/pull/8374
+[#8381]: https://github.com/tokio-rs/tokio/pull/8381
+[#8438]: https://github.com/tokio-rs/tokio/pull/8438
+[#8439]: https://github.com/tokio-rs/tokio/pull/8439
+[#8479]: https://github.com/tokio-rs/tokio/pull/8479
+[#8532]: https://github.com/tokio-rs/tokio/pull/8532
+[#8593]: https://github.com/tokio-rs/tokio/pull/8593
+[#8619]: https://github.com/tokio-rs/tokio/pull/8619
+[#8642]: https://github.com/tokio-rs/tokio/pull/8642
+[#8645]: https://github.com/tokio-rs/tokio/pull/8645
+[#8648]: https://github.com/tokio-rs/tokio/pull/8648
+[#8650]: https://github.com/tokio-rs/tokio/pull/8650
+[#8651]: https://github.com/tokio-rs/tokio/pull/8651
+[#8652]: https://github.com/tokio-rs/tokio/pull/8652
+[#8654]: https://github.com/tokio-rs/tokio/pull/8654
+[#8673]: https://github.com/tokio-rs/tokio/pull/8673
+[#8679]: https://github.com/tokio-rs/tokio/pull/8679
+[#8684]: https://github.com/tokio-rs/tokio/pull/8684
+[#8686]: https://github.com/tokio-rs/tokio/pull/8686
+[#8699]: https://github.com/tokio-rs/tokio/pull/8699
+[#8701]: https://github.com/tokio-rs/tokio/pull/8701
+[#8706]: https://github.com/tokio-rs/tokio/pull/8706
+[#8712]: https://github.com/tokio-rs/tokio/pull/8712
+[#8717]: https://github.com/tokio-rs/tokio/pull/8717
+[#8720]: https://github.com/tokio-rs/tokio/pull/8720
+[#8726]: https://github.com/tokio-rs/tokio/pull/8726
+[#8727]: https://github.com/tokio-rs/tokio/pull/8727
+[#8728]: https://github.com/tokio-rs/tokio/pull/8728
+[#8730]: https://github.com/tokio-rs/tokio/pull/8730
+[#8732]: https://github.com/tokio-rs/tokio/pull/8732
+[#8745]: https://github.com/tokio-rs/tokio/pull/8745
+[#8746]: https://github.com/tokio-rs/tokio/pull/8746
+[#8747]: https://github.com/tokio-rs/tokio/pull/8747
+[#8750]: https://github.com/tokio-rs/tokio/pull/8750
+[#8751]: https://github.com/tokio-rs/tokio/pull/8751
+[#8752]: https://github.com/tokio-rs/tokio/pull/8752
+[#8755]: https://github.com/tokio-rs/tokio/pull/8755
+[#8756]: https://github.com/tokio-rs/tokio/pull/8756
+[#8761]: https://github.com/tokio-rs/tokio/pull/8761
+[#8766]: https://github.com/tokio-rs/tokio/pull/8766
+[#8767]: https://github.com/tokio-rs/tokio/pull/8767
+[#8768]: https://github.com/tokio-rs/tokio/pull/8768
+[#8776]: https://github.com/tokio-rs/tokio/pull/8776
+[#8802]: https://github.com/tokio-rs/tokio/pull/8802
+[#8818]: https://github.com/tokio-rs/tokio/pull/8818
+[#8819]: https://github.com/tokio-rs/tokio/pull/8819
+[#8820]: https://github.com/tokio-rs/tokio/pull/8820
+[#8822]: https://github.com/tokio-rs/tokio/pull/8822
+[#8826]: https://github.com/tokio-rs/tokio/pull/8826
+[#8835]: https://github.com/tokio-rs/tokio/pull/8835
+[#8836]: https://github.com/tokio-rs/tokio/pull/8836
+[#8841]: https://github.com/tokio-rs/tokio/pull/8841
+[#8846]: https://github.com/tokio-rs/tokio/pull/8846
+[#8850]: https://github.com/tokio-rs/tokio/pull/8850
+[#8852]: https://github.com/tokio-rs/tokio/pull/8852
+[#8854]: https://github.com/tokio-rs/tokio/pull/8854
+[#8858]: https://github.com/tokio-rs/tokio/pull/8858
+[#8871]: https://github.com/tokio-rs/tokio/pull/8871
+[#8907]: https://github.com/tokio-rs/tokio/pull/8907
+[#8910]: https://github.com/tokio-rs/tokio/pull/8910
+[#8924]: https://github.com/tokio-rs/tokio/pull/8924
+[#8926]: https://github.com/tokio-rs/tokio/pull/8926
+[#8927]: https://github.com/tokio-rs/tokio/pull/8927
+[#8930]: https://github.com/tokio-rs/tokio/pull/8930
+[#8931]: https://github.com/tokio-rs/tokio/pull/8931
+[#8932]: https://github.com/tokio-rs/tokio/pull/8932
+[#8935]: https://github.com/tokio-rs/tokio/pull/8935
+
+# 1.54.2 (December 11th, 2026)
+
+### Fixed
+
+- rt: abort if dropping a caught panic payload panics ([#8869])
+- rt: handle panicking join wakers in task harness ([#8867])
+- rt: handle panicking `LocalSet` waker in `wake_by_val` ([#8870])
+- rt: keep `current_thread` driver when a waker panics during park ([#8880])
+- rt: keep `JOIN_WAKER` consistent when replacing waker panics ([#8868])
+
+### Fixed (unstable)
+
+- io: release cancelled `io_uring` resources outside the ring lock ([#8785])
+- rt: fix `io_uring` shutdown errors ([#8634])
+
 # 1.54.1 (October 21st, 2026)
 
 ### Fixed
@@ -8,7 +181,7 @@
 
 # 1.54.0 (October 19th, 2026)
 
-The 1.54.0 release includes all changes up to 1.53.3.
+The 1.54.0 release includes all changes up to 1.53.3, but changes in 1.53.4 are not included.
 
 The MSRV is increased to 1.85. ([#8514])
 
@@ -163,6 +336,21 @@ The MSRV is increased to 1.85. ([#8514])
 [#8627]: https://github.com/tokio-rs/tokio/pull/8627
 [#8628]: https://github.com/tokio-rs/tokio/pull/8628
 [#8663]: https://github.com/tokio-rs/tokio/pull/8663
+
+# 1.53.4 (December 11th, 2026)
+
+### Fixed
+
+- rt: abort if dropping a caught panic payload panics ([#8869])
+- rt: handle panicking join wakers in task harness ([#8867])
+- rt: handle panicking `LocalSet` waker in `wake_by_val` ([#8870])
+- rt: keep `current_thread` driver when a waker panics during park ([#8880])
+- rt: keep `JOIN_WAKER` consistent when replacing waker panics ([#8868])
+
+### Fixed (unstable)
+
+- io: release cancelled `io_uring` resources outside the ring lock ([#8785])
+- rt: fix `io_uring` shutdown errors ([#8634])
 
 # 1.53.3 (October 13th, 2026)
 
@@ -401,6 +589,29 @@ The 1.52.0 release includes all changes up to 1.51.1, but changes in 1.51.2 and 
 [#8030]: https://github.com/tokio-rs/tokio/pull/8030
 [#8035]: https://github.com/tokio-rs/tokio/pull/8035
 [#8040]: https://github.com/tokio-rs/tokio/pull/8040
+
+# 1.51.7 (December 11th, 2026)
+
+### Fixed
+
+- rt: abort if dropping a caught panic payload panics ([#8869])
+- rt: handle panicking join wakers in task harness ([#8867])
+- rt: handle panicking `LocalSet` waker in `wake_by_val` ([#8870])
+- rt: keep `current_thread` driver when a waker panics during park ([#8880])
+- rt: keep `JOIN_WAKER` consistent when replacing waker panics ([#8868])
+
+### Fixed (unstable)
+
+- io: release cancelled `io_uring` resources outside the ring lock ([#8785])
+- rt: fix `io_uring` shutdown errors ([#8634])
+
+[#8634]: https://github.com/tokio-rs/tokio/pull/8634
+[#8785]: https://github.com/tokio-rs/tokio/pull/8785
+[#8867]: https://github.com/tokio-rs/tokio/pull/8867
+[#8868]: https://github.com/tokio-rs/tokio/pull/8868
+[#8869]: https://github.com/tokio-rs/tokio/pull/8869
+[#8870]: https://github.com/tokio-rs/tokio/pull/8870
+[#8880]: https://github.com/tokio-rs/tokio/pull/8880
 
 # 1.51.6 (October 13th, 2026)
 

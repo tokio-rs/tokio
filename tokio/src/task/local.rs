@@ -15,7 +15,6 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::mem;
 use std::pin::Pin;
 use std::rc::Rc;
 use std::task::Poll;
@@ -396,9 +395,9 @@ cfg_rt! {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let fut_size = std::mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
-            spawn_local_inner(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
+            spawn_local_inner(AutoBox::box_local(future), SpawnMeta::new_unnamed(fut_size))
         } else {
             spawn_local_inner(future, SpawnMeta::new_unnamed(fut_size))
         }
@@ -593,9 +592,9 @@ impl LocalSet {
         F: Future + 'static,
         F::Output: 'static,
     {
-        let fut_size = mem::size_of::<F>();
+        let fut_size = size_of::<F>();
         if AutoBox::<F>::SHOULD_BOX {
-            self.spawn_named(Box::pin(future), SpawnMeta::new_unnamed(fut_size))
+            self.spawn_named(AutoBox::box_local(future), SpawnMeta::new_unnamed(fut_size))
         } else {
             self.spawn_named(future, SpawnMeta::new_unnamed(fut_size))
         }
@@ -1107,8 +1106,11 @@ impl Shared {
                         self.local_state.task_push_back(task);
                     }
                     // We still have to wake the `LocalSet`, because it isn't
-                    // currently being polled.
-                    self.waker.wake();
+                    // currently being polled. Catch panics so a panicking outer
+                    // waker cannot unwind out of `Waker::wake`.
+                    let _ = crate::runtime::task::catch_unwind(|| {
+                        self.waker.wake();
+                    });
                 }
 
                 // We are *not* on the thread that owns the `LocalSet`, so we
@@ -1122,7 +1124,9 @@ impl Shared {
                     if let Some(queue) = lock.as_mut() {
                         queue.push_back(task);
                         drop(lock);
-                        self.waker.wake();
+                        let _ = crate::runtime::task::catch_unwind(|| {
+                            self.waker.wake();
+                        });
                     }
                 }
             }
