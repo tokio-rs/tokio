@@ -35,7 +35,6 @@ pub(crate) struct ReadFrame {
 pub(crate) struct WriteFrame {
     pub(crate) buffer: BytesMut,
     pub(crate) backpressure_boundary: usize,
-    pub(crate) shutdown_started: bool,
 }
 
 #[derive(Default)]
@@ -60,7 +59,6 @@ impl Default for WriteFrame {
         Self {
             buffer: BytesMut::with_capacity(INITIAL_CAPACITY),
             backpressure_boundary: INITIAL_CAPACITY,
-            shutdown_started: false,
         }
     }
 }
@@ -92,7 +90,6 @@ impl From<BytesMut> for WriteFrame {
         Self {
             buffer,
             backpressure_boundary: INITIAL_CAPACITY,
-            shutdown_started: false,
         }
     }
 }
@@ -279,9 +276,43 @@ where
         Ok(())
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        use crate::util::poll_write_buf;
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         trace!("flushing framed transport");
+
+        ready!(self.as_mut().poll_drain_buffer(cx))?;
+
+        // Try flushing the underlying IO
+        ready!(self.project().inner.poll_flush(cx))?;
+
+        trace!("framed transport flushed");
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // Drain any buffered frame bytes, then shut the inner writer down
+        // directly instead of flushing it first: `poll_shutdown` already
+        // implies a flush, and some writers (e.g. compression encoders)
+        // reject a flush after shutdown has begun, which would prevent a
+        // `Pending` shutdown from ever being polled to completion. Once the
+        // buffer is empty, re-polling `poll_close` goes straight to
+        // `poll_shutdown` again.
+        ready!(self.as_mut().poll_drain_buffer(cx))?;
+        ready!(self.project().inner.poll_shutdown(cx))?;
+
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<T, U, W> FramedImpl<T, U, W>
+where
+    T: AsyncWrite,
+    W: BorrowMut<WriteFrame>,
+{
+    /// Write out all buffered frame bytes to the inner writer, without
+    /// flushing it.
+    fn poll_drain_buffer(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        use crate::util::poll_write_buf;
+
         let mut pinned = self.project();
 
         while !pinned.state.borrow_mut().buffer.is_empty() {
@@ -295,28 +326,9 @@ where
                     io::ErrorKind::WriteZero,
                     "failed to \
                      write frame to transport",
-                )
-                .into()));
+                )));
             }
         }
-
-        // Try flushing the underlying IO
-        ready!(pinned.inner.poll_flush(cx))?;
-
-        trace!("framed transport flushed");
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        // Once shutdown has started, resume it directly instead of flushing
-        // again: shutdown implies a flush, and some writers (e.g. compression
-        // encoders) reject a flush after shutdown has begun, which would
-        // prevent a `Pending` shutdown from ever being polled to completion.
-        if !self.state.borrow().shutdown_started {
-            ready!(self.as_mut().poll_flush(cx))?;
-            self.as_mut().project().state.borrow_mut().shutdown_started = true;
-        }
-        ready!(self.project().inner.poll_shutdown(cx))?;
 
         Poll::Ready(Ok(()))
     }

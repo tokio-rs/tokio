@@ -218,14 +218,16 @@ impl AsyncWrite for Mock {
 struct FlushAfterShutdownWriter {
     shutdown_started: bool,
     shutdown_polls: usize,
+    written: Vec<u8>,
 }
 
 impl AsyncWrite for FlushAfterShutdownWriter {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.written.extend_from_slice(buf);
         Ready(Ok(buf.len()))
     }
 
@@ -255,12 +257,17 @@ fn close_resumes_shutdown_without_flushing_again() {
     let writer = FlushAfterShutdownWriter {
         shutdown_started: false,
         shutdown_polls: 0,
+        written: Vec::new(),
     };
     let mut framed = FramedWrite::new(writer, U32Encoder);
 
     task.enter(|cx, _| {
+        // Buffer a frame first: its bytes must be written out before the
+        // inner writer is shut down.
+        pin!(framed).start_send(0x0102_0304).unwrap();
         assert!(pin!(framed).poll_close(cx).is_pending());
         assert!(assert_ready!(pin!(framed).poll_close(cx)).is_ok());
         assert_eq!(2, framed.get_ref().shutdown_polls);
+        assert_eq!(&[1, 2, 3, 4], &framed.get_ref().written[..]);
     });
 }
