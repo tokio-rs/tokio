@@ -17,6 +17,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::mem::ManuallyDrop;
+use std::panic::{self, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use std::task::Poll::{Pending, Ready};
@@ -25,6 +26,10 @@ use std::thread::ThreadId;
 use std::time::Duration;
 use std::time::Instant;
 use std::{fmt, thread};
+
+cfg_event_loop! {
+    mod event_loop;
+}
 
 /// Executes tasks on the current thread
 pub(crate) struct CurrentThread {
@@ -65,9 +70,6 @@ pub(crate) struct Handle {
 struct Core {
     /// Scheduler run queue
     tasks: VecDeque<Notified>,
-
-    /// Deferred wakes travel with the core if a poll hook unwinds.
-    defer: Defer,
 
     /// Current tick
     tick: u32,
@@ -191,7 +193,6 @@ impl CurrentThread {
 
         let core = AtomicCell::new(Some(Box::new(Core {
             tasks: VecDeque::with_capacity(INITIAL_CAPACITY),
-            defer: Defer::new(),
             tick: 0,
             driver: Some(driver),
             metrics: MetricsBatch::new(&handle.shared.worker_metrics),
@@ -255,8 +256,8 @@ impl CurrentThread {
         Some(CoreGuard {
             context: scheduler::Context::CurrentThread(Context {
                 handle: handle.clone(),
-                defer: core.defer.take(),
                 core: RefCell::new(Some(core)),
+                defer: Defer::new(),
             }),
             scheduler: self,
         })
@@ -264,6 +265,11 @@ impl CurrentThread {
 
     pub(crate) fn shutdown(&mut self, handle: &scheduler::Handle) {
         let handle = handle.as_current_thread();
+
+        // An event loop's host is not notified from here on: of the wakes
+        // between the tasks dropped below, or of a wakeup after them.
+        #[cfg(tokio_unstable)]
+        handle.shared.parked.swap(false, AcqRel);
 
         // Avoid a double panic if we are currently panicking and
         // the lock may be poisoned.
@@ -413,9 +419,14 @@ impl Context {
         c
     }
 
-    /// Blocks the current thread until an event is received by the driver,
-    /// including I/O events, timer events, ...
-    fn park(&self, mut core: Box<Core>, handle: &Handle) -> Box<Core> {
+    /// Waits for a driver event or the timeout, polling without waiting if
+    /// work is already pending.
+    fn park(&self, mut core: Box<Core>, timeout: Option<Duration>) -> Box<Core> {
+        let handle = &self.handle;
+        if timeout == Some(Duration::ZERO) || self.has_pending_work(&core) {
+            return self.park_yield(core, handle);
+        }
+
         if let Some(f) = &handle.shared.config.before_park {
             let (c, ()) = self.enter(core, || f());
             core = c;
@@ -438,7 +449,7 @@ impl Context {
                 core.metrics.about_to_park();
                 core.submit_metrics(handle);
 
-                core = self.park_internal(core, handle, None);
+                core = self.park_internal(core, handle, timeout);
 
                 handle.shared.parked.swap(false, AcqRel);
 
@@ -447,19 +458,13 @@ impl Context {
             } else {
                 handle.shared.parked.swap(false, AcqRel);
 
-                core.submit_metrics(handle);
-
-                core = self.park_internal(core, handle, Some(Duration::from_millis(0)));
+                core = self.park_yield(core, handle);
             }
         } else {
-            // `before_park` scheduled work (e.g. an `on_thread_park` hook that woke the
-            // `block_on` future), so we don't block. We must still poll the driver once
-            // without blocking, or timer and I/O events would stall under a runtime driven
-            // by repeated short `block_on` calls. See
+            // Even if `before_park` woke the `block_on` future, poll the driver
+            // so repeated short `block_on` calls cannot starve timers or I/O.
             // <https://github.com/tokio-rs/tokio/issues/8212>.
-            core.submit_metrics(handle);
-
-            core = self.park_internal(core, handle, Some(Duration::from_millis(0)));
+            core = self.park_yield(core, handle);
         }
 
         if let Some(f) = &handle.shared.config.after_unpark {
@@ -478,10 +483,8 @@ impl Context {
     }
 
     fn has_pending_work(&self, core: &Core) -> bool {
-        !core.tasks.is_empty()
-            || !self.defer.is_empty()
-            || self.handle.shared.woken.load(Acquire)
-            || !self.handle.shared.inject.is_empty()
+        self.handle
+            .has_work(!core.tasks.is_empty() || !self.defer.is_empty())
     }
 
     fn park_internal(
@@ -679,6 +682,10 @@ impl Handle {
         self.shared.woken.swap(false, AcqRel)
     }
 
+    pub(crate) fn has_work(&self, local_ready: bool) -> bool {
+        local_ready || self.shared.woken.load(Acquire) || !self.shared.inject.is_empty()
+    }
+
     pub(crate) fn num_alive_tasks(&self) -> usize {
         self.shared.owned.num_alive_tasks()
     }
@@ -695,6 +702,11 @@ impl Handle {
     pub(crate) fn unpark(&self) {
         if self.shared.parked.swap(false, AcqRel) {
             self.driver.unpark();
+
+            #[cfg(tokio_unstable)]
+            if let Some(f) = &self.shared.config.on_work_available {
+                f();
+            }
         }
     }
 }
@@ -931,11 +943,6 @@ impl CoreGuard<'_> {
                     core = c;
 
                     if let Ready(v) = res {
-                        // Deliver deferred wakes rather than carrying them
-                        // to a later call.
-                        if !context.defer.is_empty() {
-                            core = context.park_yield(core, handle);
-                        }
                         return (core, Some(v));
                     }
                 }
@@ -955,11 +962,7 @@ impl CoreGuard<'_> {
                         None => {
                             core.metrics.end_processing_scheduled_tasks();
 
-                            core = if context.has_pending_work(&core) {
-                                context.park_yield(core, handle)
-                            } else {
-                                context.park(core, handle)
-                            };
+                            core = context.park(core, None);
 
                             core.metrics.start_processing_scheduled_tasks();
 
@@ -1005,12 +1008,32 @@ impl CoreGuard<'_> {
         // Remove `core` from `context` to pass into the closure.
         let core = context.core.borrow_mut().take().expect("core missing");
 
-        // Call the closure and place `core` back
-        let (core, ret) = context::set_scheduler(&self.context, || f(core, context));
+        // Call the closure and place `core` back.
+        let ret = context::set_scheduler(&self.context, || {
+            let res = panic::catch_unwind(AssertUnwindSafe(|| f(core, context)));
 
-        *context.core.borrow_mut() = Some(core);
+            let ret = match res {
+                Ok((core, ret)) => {
+                    *context.core.borrow_mut() = Some(core);
+                    Ok(ret)
+                }
+                Err(panic) => Err(panic),
+            };
 
-        ret
+            // Deliver any deferred wakes before leaving the scheduler context,
+            // including when `f` panicked (e.g., from a poll hook). Catching
+            // `f`'s panic ensures we are not actively unwinding during `wake`.
+            context.defer.wake();
+
+            ret
+        });
+
+        drop(self);
+
+        match ret {
+            Ok(ret) => ret,
+            Err(panic) => panic::resume_unwind(panic),
+        }
     }
 }
 
@@ -1018,9 +1041,7 @@ impl Drop for CoreGuard<'_> {
     fn drop(&mut self) {
         let context = self.context.expect_current_thread();
 
-        if let Some(mut core) = context.core.borrow_mut().take() {
-            core.defer = context.defer.take();
-
+        if let Some(core) = context.core.borrow_mut().take() {
             // Replace old scheduler back into the state to allow
             // other threads to pick it up and drive it.
             self.scheduler.core.set(core);

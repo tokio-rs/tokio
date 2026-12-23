@@ -204,40 +204,15 @@ impl Driver {
 
     fn park_internal(&mut self, rt_handle: &driver::Handle, limit: Option<Duration>) {
         let handle = rt_handle.time();
-        let mut lock = handle.inner.lock();
-
-        assert!(!handle.is_shutdown());
-
-        let next_wake = lock.wheel.next_expiration_time();
-        lock.next_wake =
-            next_wake.map(|t| NonZeroU64::new(t).unwrap_or_else(|| NonZeroU64::new(1).unwrap()));
-
-        drop(lock);
-
-        match next_wake {
-            Some(when) => {
-                let now = rt_handle.clock().now();
-                // Keep the remaining duration precise. Mio rounds positive epoll/IOCP
-                // timeouts up to milliseconds and preserves nanoseconds for kqueue.
-                let mut duration = handle.time_source.duration_until_tick(when, now);
-
-                if duration > Duration::from_millis(0) {
-                    if let Some(limit) = limit {
-                        duration = std::cmp::min(limit, duration);
-                    }
-
-                    self.park_thread_timeout(rt_handle, duration);
-                } else {
-                    self.park.park_timeout(rt_handle, Duration::from_secs(0));
-                }
+        match handle.next_timeout(rt_handle.clock()) {
+            Some(Duration::ZERO) => self.park.park_timeout(rt_handle, Duration::ZERO),
+            Some(duration) => {
+                self.park_thread_timeout(rt_handle, limit.map_or(duration, |d| d.min(duration)));
             }
-            None => {
-                if let Some(duration) = limit {
-                    self.park_thread_timeout(rt_handle, duration);
-                } else {
-                    self.park.park(rt_handle);
-                }
-            }
+            None => match limit {
+                Some(duration) => self.park_thread_timeout(rt_handle, duration),
+                None => self.park.park(rt_handle),
+            },
         }
 
         // Process pending timers after waking up
@@ -281,6 +256,39 @@ impl Driver {
 }
 
 impl Handle {
+    /// Record the deadline the driver or host will wait for, so a nearer
+    /// timer registered on another thread wakes it even after a cancellation.
+    pub(crate) fn next_timeout(&self, clock: &Clock) -> Option<Duration> {
+        let mut lock = self.inner.lock();
+        assert!(!self.is_shutdown());
+        let next = lock.wheel.next_expiration_time();
+        lock.next_wake =
+            next.map(|t| NonZeroU64::new(t).unwrap_or_else(|| NonZeroU64::new(1).unwrap()));
+        drop(lock);
+
+        // Mio rounds positive epoll/IOCP timeouts up to milliseconds and
+        // preserves nanoseconds for kqueue.
+        Some(self.time_source().duration_until_tick(next?, clock.now()))
+    }
+
+    cfg_event_loop! {
+        /// Takes the wait for the next timer on a paused clock as a park
+        /// does, by advancing the clock to it, and fires what is then due.
+        #[cfg(feature = "test-util")]
+        pub(crate) fn auto_advance(&self, clock: &Clock) {
+            if clock.state() != ClockState::Paused {
+                return;
+            }
+            let Some(duration) = self.next_timeout(clock) else {
+                return;
+            };
+            // An error is a clock resumed since, which has a wait again.
+            if clock.advance(duration).is_ok() {
+                self.process(clock);
+            }
+        }
+    }
+
     pub(self) fn process(&self, clock: &Clock) {
         let now = self.time_source().now(clock);
 

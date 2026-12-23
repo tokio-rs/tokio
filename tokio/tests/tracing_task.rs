@@ -5,6 +5,8 @@
 #![warn(rust_2018_idioms)]
 #![cfg(all(tokio_unstable, feature = "tracing", target_has_atomic = "64"))]
 
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use tokio::task;
@@ -164,11 +166,12 @@ fn task_big_spawn_sizes_recorded() {
             big::<20_000>()
         };
 
-        fn boxed_size<T>(_: &T) -> usize {
-            size_of::<Box<T>>()
-        }
         let size = size_of_val(&future) as u64;
-        let boxed_size = boxed_size(&future);
+        let boxed_size = if cfg!(debug_assertions) {
+            size_of::<Pin<Box<dyn Future<Output = ()> + Send>>>()
+        } else {
+            size_of::<Pin<Box<()>>>()
+        };
 
         let task_span = expect::span()
             .named("runtime.spawn")

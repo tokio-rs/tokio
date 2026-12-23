@@ -220,6 +220,10 @@ impl Task {
         self.task.run();
     }
 
+    pub(super) fn id(&self) -> task::Id {
+        self.task.id()
+    }
+
     pub(super) fn shutdown_or_run_if_mandatory(self) {
         match self.mandatory {
             Mandatory::NonMandatory => self.task.shutdown(),
@@ -364,7 +368,7 @@ impl Spawner {
         let fn_size = size_of::<F>();
         let (join_handle, spawn_result) = if AutoBox::<F>::SHOULD_BOX {
             self.spawn_blocking_inner(
-                Box::new(func),
+                AutoBox::box_fn_once(func),
                 Mandatory::NonMandatory,
                 SpawnMeta::new_unnamed(fn_size),
                 rt,
@@ -403,7 +407,7 @@ impl Spawner {
             let fn_size = size_of::<F>();
             let (join_handle, spawn_result) = if AutoBox::<F>::SHOULD_BOX {
                 self.spawn_blocking_inner(
-                    Box::new(func),
+                    AutoBox::box_fn_once(func),
                     Mandatory::Mandatory,
                     SpawnMeta::new_unnamed(fn_size),
                     rt,
@@ -769,6 +773,13 @@ fn is_temporary_os_thread_error(error: &io::Error) -> bool {
     #[cfg(windows)]
     if error.raw_os_error() == Some(1450) {
         // Windows reports temporary resource exhaustion as ERROR_NO_SYSTEM_RESOURCES.
+        return true;
+    }
+
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(1455) {
+        // Windows reports a thread it cannot commit memory for, at the commit
+        // limit, as ERROR_COMMITMENT_LIMIT.
         return true;
     }
 

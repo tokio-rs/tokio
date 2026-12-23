@@ -12,12 +12,6 @@ impl Defer {
         }
     }
 
-    pub(crate) fn take(&self) -> Defer {
-        Defer {
-            deferred: RefCell::new(self.deferred.take()),
-        }
-    }
-
     pub(crate) fn defer(&self, waker: &Waker) {
         let mut deferred = self.deferred.borrow_mut();
 
@@ -37,7 +31,7 @@ impl Defer {
 
     pub(crate) fn wake(&self) {
         while let Some(waker) = self.deferred.borrow_mut().pop() {
-            waker.wake();
+            let _ = crate::runtime::task::catch_unwind(|| waker.wake());
         }
     }
 

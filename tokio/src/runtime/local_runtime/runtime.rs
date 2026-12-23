@@ -49,6 +49,15 @@ pub(crate) enum LocalRuntimeScheduler {
     CurrentThread(CurrentThread),
 }
 
+cfg_event_loop! {
+    impl LocalRuntime {
+        pub(crate) fn current_thread(&self) -> &CurrentThread {
+            let LocalRuntimeScheduler::CurrentThread(s) = &self.scheduler;
+            s
+        }
+    }
+}
+
 impl LocalRuntime {
     pub(crate) fn from_parts(
         scheduler: LocalRuntimeScheduler,
@@ -158,7 +167,8 @@ impl LocalRuntime {
         // safety: spawn_local can only be called from `LocalRuntime`, which this is
         unsafe {
             if AutoBox::<F>::SHOULD_BOX {
-                self.handle.spawn_local_named(Box::pin(future), meta)
+                self.handle
+                    .spawn_local_named(AutoBox::box_local(future), meta)
             } else {
                 self.handle.spawn_local_named(future, meta)
             }
@@ -225,7 +235,7 @@ impl LocalRuntime {
         let meta = SpawnMeta::new_unnamed(fut_size);
 
         if AutoBox::<F>::SHOULD_BOX {
-            self.block_on_inner(Box::pin(future), meta)
+            self.block_on_inner(AutoBox::box_borrowed(future), meta)
         } else {
             self.block_on_inner(future, meta)
         }
