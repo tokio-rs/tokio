@@ -507,8 +507,7 @@ impl<T> DelayQueue<T> {
     ///
     /// # Panics
     ///
-    /// This function panics if `when` is too far in the future.
-    /// It also panics if called from outside the context of a Tokio
+    /// This function panics if called from outside the context of a Tokio
     /// runtime or if timers are disabled.
     ///
     /// # Examples
@@ -623,8 +622,8 @@ impl<T> DelayQueue<T> {
     ///
     /// # Panics
     ///
-    /// This function panics if `timeout` is greater than the maximum
-    /// duration supported by the timer in the current `Runtime`.
+    /// This function panics if `timeout` is so large that the deadline cannot
+    /// be represented as an [`Instant`].
     /// It also panics if called from outside the context of a Tokio
     /// runtime or if timers are disabled.
     ///
@@ -657,39 +656,17 @@ impl<T> DelayQueue<T> {
         self.insert_at(value, Instant::now() + timeout)
     }
 
-    #[track_caller]
     fn insert_idx(&mut self, when: u64, key: Key) {
         use self::wheel::{InsertError, Stack};
 
         // Register the deadline with the timer wheel
-        let mut result = self.wheel.insert(when, key, &mut self.slab);
-
-        // The wheel only moves forward when its next deadline fires, so an
-        // empty wheel can lag the current time by more than it can span, and
-        // a short timeout then looks out of range. Bring the wheel, and the
-        // time the queue polls it at, up to now and retry.
-        if let Err((_, InsertError::Invalid)) = result {
-            if self.wheel.poll_at().is_none() {
-                let now = crate::time::ms(
-                    Instant::now().saturating_duration_since(self.start),
-                    crate::time::Round::Down,
-                );
-                if now > self.wheel.elapsed() {
-                    self.wheel.set_elapsed(now);
-                    self.wheel_now = now;
-                    result = self.wheel.insert(when, key, &mut self.slab);
-                }
-            }
-        }
-
-        match result {
+        match self.wheel.insert(when, key, &mut self.slab) {
             Ok(_) => {}
             Err((_, InsertError::Elapsed)) => {
                 self.slab[key].expired = true;
                 // The delay is already expired, store it in the expired queue
                 self.expired.push(key, &mut self.slab);
             }
-            Err((_, err)) => panic!("invalid deadline; err={err:?}"),
         }
     }
 
@@ -849,8 +826,7 @@ impl<T> DelayQueue<T> {
     ///
     /// # Panics
     ///
-    /// This function panics if `when` is too far in the future or if `key` is
-    /// not contained by the queue.
+    /// This function panics if `key` is not contained by the queue.
     ///
     /// # Examples
     ///
@@ -999,8 +975,9 @@ impl<T> DelayQueue<T> {
     ///
     /// # Panics
     ///
-    /// This function panics if `timeout` is greater than the maximum supported
-    /// duration or if `key` is not contained by the queue.
+    /// This function panics if `timeout` is so large that the deadline cannot
+    /// be represented as an [`Instant`] or if `key` is not contained by the
+    /// queue.
     ///
     /// # Examples
     ///

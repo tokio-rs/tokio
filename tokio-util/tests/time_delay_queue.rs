@@ -1042,6 +1042,96 @@ async fn remove_after_insert_into_idle_queue_older_than_wheel() {
     assert!(assert_ready!(poll!(queue)).is_none());
 }
 
+#[tokio::test(start_paused = true)]
+async fn insert_beyond_wheel_into_new_queue() {
+    // The deadline falls into the top-level slot that starts at the time the
+    // queue was created, one rotation (2^36 ms) later.
+    let mut queue = task::spawn(DelayQueue::new());
+    let key = queue.insert("foo", ms((1 << 36) + 1));
+    assert_eq!(queue.peek(), Some(key));
+
+    sleep(ms(1 << 36)).await;
+    assert_pending!(poll!(queue));
+
+    sleep(ms(1)).await;
+    assert!(queue.is_woken());
+    assert_eq!(assert_ready_some!(poll!(queue)).key(), key);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expire_in_order_and_on_time_beyond_wheel() {
+    let timeouts: [u64; 8] = [
+        (3 << 36) + (5 << 30) + 7,
+        5,
+        (1 << 36) + 5,
+        (5 << 30) + 7,
+        (1 << 37) + 5,
+        (1 << 36) - 1,
+        (1 << 36) + (5 << 30) + 7,
+        1 << 36,
+    ];
+    let start = Instant::now();
+    let mut queue = DelayQueue::new();
+
+    // Insert half of the entries with their timeout, and reset the others to it.
+    for (i, timeout) in timeouts.into_iter().enumerate() {
+        if i % 2 == 0 {
+            queue.insert(timeout, ms(timeout));
+        } else {
+            let key = queue.insert(timeout, ms(10));
+            queue.reset(&key, ms(timeout));
+        }
+    }
+
+    let mut sorted = timeouts;
+    sorted.sort_unstable();
+
+    for timeout in sorted {
+        let next = queue.peek();
+        let entry = queue.next().await.unwrap();
+
+        assert_eq!(*entry.get_ref(), timeout);
+        assert_eq!(start.elapsed(), ms(timeout));
+        assert_eq!(next, Some(entry.key()));
+    }
+    assert!(queue.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn remove_and_reset_after_a_rotation() {
+    // Entries that are still in the queue after the wheel has gone around once
+    // can be removed, and reset to a short timeout.
+    let mut queue = DelayQueue::new();
+    queue.insert("first", ms((1 << 36) + 1));
+    let removed = queue.insert("removed", ms((1 << 37) + 5));
+    let reset = queue.insert("reset", ms(u64::MAX));
+
+    assert_eq!(queue.next().await.unwrap().into_inner(), "first");
+
+    assert_eq!(queue.remove(&removed).into_inner(), "removed");
+    queue.reset(&reset, ms(5));
+
+    let start = Instant::now();
+    assert_eq!(queue.next().await.unwrap().into_inner(), "reset");
+    assert_eq!(start.elapsed(), ms(5));
+    assert!(queue.next().await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn peek_compares_top_level_slots() {
+    // Slot 1 of the top level comes before slot 2, but its only entry expires
+    // one rotation later.
+    let mut queue = DelayQueue::new();
+    let late = queue.insert("late", ms((1 << 36) + (1 << 30)));
+    let early = queue.insert("early", ms(2 << 30));
+
+    assert_eq!(queue.peek(), Some(early));
+    assert_eq!(queue.next().await.unwrap().key(), early);
+
+    assert_eq!(queue.peek(), Some(late));
+    assert_eq!(queue.next().await.unwrap().key(), late);
+}
+
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
