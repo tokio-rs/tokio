@@ -334,7 +334,8 @@ pub(super) fn create(
     let inject = InjectQueue::with_stall(
         config
             .metrics_stall_tracking
-            .then(|| StallTime::new(Instant::now())),
+            .then(StallTime::maybe_new)
+            .flatten(),
     );
     #[cfg(not(tokio_unstable))]
     let inject = InjectQueue::new();

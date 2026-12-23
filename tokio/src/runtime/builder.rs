@@ -1648,6 +1648,22 @@ impl Builder {
         /// every task schedule or poll. Has no effect on the current-thread
         /// scheduler.
         ///
+        /// # Examples
+        ///
+        /// ```
+        /// # #[cfg(not(target_family = "wasm"))]
+        /// # {
+        /// use tokio::runtime;
+        ///
+        /// let rt = runtime::Builder::new_multi_thread()
+        ///     .enable_metrics_stall_tracking()
+        ///     .build()
+        ///     .unwrap();
+        ///
+        /// assert!(rt.metrics().stall_tracking_enabled());
+        /// # }
+        /// ```
+        ///
         /// [`RuntimeMetrics::worker_total_stall_duration`]: crate::runtime::RuntimeMetrics::worker_total_stall_duration
         /// [`RuntimeMetrics::worker_total_park_duration`]: crate::runtime::RuntimeMetrics::worker_total_park_duration
         /// [`RuntimeMetrics::global_queue_total_stall_duration`]: crate::runtime::RuntimeMetrics::global_queue_total_stall_duration

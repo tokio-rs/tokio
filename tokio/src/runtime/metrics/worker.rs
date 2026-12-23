@@ -6,7 +6,6 @@ use std::thread::ThreadId;
 
 cfg_unstable_metrics! {
     use crate::runtime::metrics::{Histogram, WorkerStall};
-    use std::time::Instant;
 }
 
 /// Retrieve runtime worker metrics.
@@ -112,7 +111,8 @@ impl WorkerMetrics {
                 }
                 worker_metrics.stall = config
                     .metrics_stall_tracking
-                    .then(|| WorkerStall::new(Instant::now()));
+                    .then(WorkerStall::maybe_new)
+                    .flatten();
 
                 worker_metrics
             }

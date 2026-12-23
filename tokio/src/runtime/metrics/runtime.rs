@@ -404,6 +404,24 @@ impl RuntimeMetrics {
         /// [`enable_metrics_stall_tracking()`] when building a multi-threaded
         /// runtime.
         ///
+        /// # Examples
+        ///
+        /// ```
+        /// # #[cfg(not(target_family = "wasm"))]
+        /// # {
+        /// use tokio::runtime::{self, Handle};
+        ///
+        /// runtime::Builder::new_multi_thread()
+        ///     .enable_metrics_stall_tracking()
+        ///     .build()
+        ///     .unwrap()
+        ///     .block_on(async {
+        ///         let metrics = Handle::current().metrics();
+        ///         assert!(metrics.stall_tracking_enabled());
+        ///     });
+        /// # }
+        /// ```
+        ///
         /// [`enable_metrics_stall_tracking()`]: crate::runtime::Builder::enable_metrics_stall_tracking
         pub fn stall_tracking_enabled(&self) -> bool {
             self.handle.inner.worker_metrics(0).stall.is_some()
@@ -422,6 +440,25 @@ impl RuntimeMetrics {
         ///
         /// The method panics when `worker` represents an invalid worker, i.e. is
         /// greater than or equal to `num_workers()`.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// # #[cfg(not(target_family = "wasm"))]
+        /// # {
+        /// use tokio::runtime::{self, Handle};
+        ///
+        /// runtime::Builder::new_multi_thread()
+        ///     .enable_metrics_stall_tracking()
+        ///     .build()
+        ///     .unwrap()
+        ///     .block_on(async {
+        ///         let metrics = Handle::current().metrics();
+        ///         let stall = metrics.worker_total_stall_duration(0);
+        ///         println!("worker 0 stalled for {:?}", stall);
+        ///     });
+        /// # }
+        /// ```
         ///
         /// [`stall_tracking_enabled()`]: Self::stall_tracking_enabled
         pub fn worker_total_stall_duration(&self, worker: usize) -> Duration {
@@ -450,6 +487,25 @@ impl RuntimeMetrics {
         /// The method panics when `worker` represents an invalid worker, i.e. is
         /// greater than or equal to `num_workers()`.
         ///
+        /// # Examples
+        ///
+        /// ```
+        /// # #[cfg(not(target_family = "wasm"))]
+        /// # {
+        /// use tokio::runtime::{self, Handle};
+        ///
+        /// runtime::Builder::new_multi_thread()
+        ///     .enable_metrics_stall_tracking()
+        ///     .build()
+        ///     .unwrap()
+        ///     .block_on(async {
+        ///         let metrics = Handle::current().metrics();
+        ///         let parked = metrics.worker_total_park_duration(0);
+        ///         println!("worker 0 parked for {:?}", parked);
+        ///     });
+        /// # }
+        /// ```
+        ///
         /// [`worker_total_stall_duration()`]: Self::worker_total_stall_duration
         /// [`worker_total_busy_duration()`]: Self::worker_total_busy_duration
         /// [`stall_tracking_enabled()`]: Self::stall_tracking_enabled
@@ -467,6 +523,25 @@ impl RuntimeMetrics {
         ///
         /// Monotonically increasing. Returns zero unless
         /// [`stall_tracking_enabled()`] is `true`.
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// # #[cfg(not(target_family = "wasm"))]
+        /// # {
+        /// use tokio::runtime::{self, Handle};
+        ///
+        /// runtime::Builder::new_multi_thread()
+        ///     .enable_metrics_stall_tracking()
+        ///     .build()
+        ///     .unwrap()
+        ///     .block_on(async {
+        ///         let metrics = Handle::current().metrics();
+        ///         let stall = metrics.global_queue_total_stall_duration();
+        ///         println!("global queue stalled for {:?}", stall);
+        ///     });
+        /// # }
+        /// ```
         ///
         /// [`stall_tracking_enabled()`]: Self::stall_tracking_enabled
         pub fn global_queue_total_stall_duration(&self) -> Duration {

@@ -36,6 +36,19 @@ pub(crate) struct StallTime {
     reported: AtomicU64,
 }
 
+/// Returns `None` on `wasm32-unknown-unknown`, where `Instant::now()` panics.
+fn maybe_now() -> Option<Instant> {
+    if cfg!(all(
+        target_arch = "wasm32",
+        target_os = "unknown",
+        target_vendor = "unknown"
+    )) {
+        None
+    } else {
+        Some(Instant::now())
+    }
+}
+
 impl StallTime {
     pub(crate) fn new(base: Instant) -> StallTime {
         StallTime {
@@ -44,6 +57,10 @@ impl StallTime {
             total: AtomicU64::new(0),
             reported: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn maybe_new() -> Option<StallTime> {
+        maybe_now().map(StallTime::new)
     }
 
     fn now(&self) -> u64 {
@@ -155,6 +172,10 @@ impl WorkerStall {
             lifo_occupied: AtomicBool::new(false),
             deferred: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn maybe_new() -> Option<WorkerStall> {
+        maybe_now().map(WorkerStall::new)
     }
 
     /// Whether runnable tasks are held where stealers cannot reach them.
