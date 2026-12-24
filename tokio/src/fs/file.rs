@@ -279,6 +279,7 @@ impl File {
     ///
     /// ```no_run
     /// # async fn dox() -> std::io::Result<()> {
+    /// use tokio::fs::File;
     /// let file = File::open("foo.txt").await?;
     /// // Make the file owned by root
     /// file.chown(Some(0), Some(0)).await?;
