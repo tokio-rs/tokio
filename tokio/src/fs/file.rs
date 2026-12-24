@@ -269,6 +269,27 @@ impl File {
         OpenOptions::new()
     }
 
+    #[cfg(unix)]
+    /// Change the owner and group of the file.
+    ///
+    /// This is an async version of [`std::os::unix::fs::fchown`].
+    ///
+    /// # Examples
+    ///
+    ///
+    /// ```no_run
+    /// # async fn dox() -> std::io::Result<()> {
+    /// let file = File::open("foo.txt").await?;
+    /// // Make the file owned by root
+    /// file.chown(Some(0), Some(0)).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn chown(&self, uid: Option<u32>, gid: Option<u32>) -> io::Result<()> {
+        let fd = self.std.clone();
+        asyncify(move || std::os::unix::fs::fchown(fd, uid, gid)).await
+    }
+
     /// Converts a [`std::fs::File`] to a [`tokio::fs::File`](File).
     ///
     /// # Examples

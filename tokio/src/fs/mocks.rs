@@ -59,6 +59,11 @@ mock! {
     impl std::os::unix::io::FromRawFd for File {
         unsafe fn from_raw_fd(h: std::os::unix::io::RawFd) -> Self;
     }
+
+    #[cfg(unix)]
+    impl std::os::unix::io::AsFd for File {
+        fn as_fd(&self) -> std::os::unix::io::BorrowedFd<'_>;
+    }
 }
 
 impl Read for MockFile {
