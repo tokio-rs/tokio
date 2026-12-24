@@ -39,6 +39,10 @@ pub(crate) enum RegisterResult {
 pub(crate) struct UringContext {
     pub(crate) uring: Option<Arc<io_uring::IoUring>>,
     pub(crate) ops: slab::Slab<Lifecycle>,
+
+    /// The last submission failed and left entries in the submission queue, with
+    /// no wakeup pending to submit them again.
+    submit_failed: bool,
 }
 
 impl UringContext {
@@ -46,6 +50,7 @@ impl UringContext {
         Self {
             ops: Slab::new(),
             uring: None,
+            submit_failed: false,
         }
     }
 
@@ -85,6 +90,11 @@ impl UringContext {
                         unreachable!()
                     };
                     waker.wake_by_ref();
+                }
+                // A later submission went through before the op saw the failure, so
+                // give it the actual result. It was already woken.
+                Some(lifecycle @ Lifecycle::Failed(_)) => {
+                    *lifecycle = Lifecycle::Completed(cqe);
                 }
                 Some(Lifecycle::Cancelled(cancel_data)) => {
                     if let CancelData::Open(_) = cancel_data {
@@ -127,7 +137,10 @@ impl UringContext {
     fn handle_submit_result(&mut self, result: io::Result<usize>) -> io::Result<bool> {
         // Errors from io_uring_enter: https://man7.org/linux/man-pages/man2/io_uring_enter.2.html#ERRORS
         match result {
-            Ok(_) => Ok(self.sq().is_empty()),
+            Ok(_) => {
+                self.submit_failed = false;
+                Ok(self.sq().is_empty())
+            }
             // The completion queue is full, so make room for more completions.
             Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
                 self.dispatch_completions();
@@ -338,7 +351,8 @@ impl Handle {
         // Only the empty -> non-empty transition needs a wakeup. If the queue was
         // already non-empty, either a wakeup is pending, or the driver is inside
         // `submit()` and will recheck the queue in `turn_uring` once it relocks.
-        let first = ctx.sq().len() == 1;
+        // The exception is a failed submission, which leaves entries behind.
+        let needs_wakeup = ctx.sq().len() == 1 || ctx.submit_failed;
 
         // `entry` is now pushed to the submission queue without entering the kernel
         // so other workers submitting operations don't stall
@@ -346,7 +360,7 @@ impl Handle {
         // If the queue wasn't empty, the driver was already woken to submit
         drop(ctx);
 
-        if first {
+        if needs_wakeup {
             self.unpark();
         }
 
@@ -371,7 +385,20 @@ impl Handle {
                 // that other workers can't keep the driver busy, and make sure
                 // that the next turn doesn't block.
                 Ok(false) => self.unpark(),
-                Err(e) => self.handle_submit_error(e),
+                // The kernel is short on resources, which is temporary.
+                Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => self.unpark(),
+                // Retrying could spin forever, so report the error to the ops. Their
+                // slots are kept, as the kernel may still use their resources.
+                Err(e) => {
+                    let errno = e.raw_os_error().unwrap_or(libc::EIO);
+                    ctx.submit_failed = true;
+                    for (_, lifecycle) in ctx.ops.iter_mut() {
+                        if let Lifecycle::Waiting(waker) = lifecycle {
+                            waker.wake_by_ref();
+                            *lifecycle = Lifecycle::Failed(errno);
+                        }
+                    }
+                }
             }
         }
 
@@ -380,28 +407,14 @@ impl Handle {
         // There might be some cases where the CQ overflows, so we need to flush
         // the remaining buffered CQEs.
         while ctx.sq().cq_overflow() {
-            if let Err(e) = ctx.submit() {
-                self.handle_submit_error(e);
-                break;
+            match ctx.submit() {
+                Ok(()) => ctx.dispatch_completions(),
+                Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {
+                    self.unpark();
+                    break;
+                }
+                Err(e) => panic!("failed to flush io_uring completion queue overflow: {e:?}"),
             }
-
-            ctx.dispatch_completions();
-        }
-    }
-
-    /// Handles a submission error in the driver, where there is no operation to
-    /// return it to. The entries stay in the submission queue.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the error isn't temporary, as retrying would spin forever while
-    /// the queued operations never complete.
-    fn handle_submit_error(&self, error: io::Error) {
-        if error.raw_os_error() == Some(libc::EAGAIN) {
-            // The kernel is short on resources. Retry on the next turn.
-            self.unpark();
-        } else {
-            panic!("unexpected error when submitting to io_uring: {error:?}");
         }
     }
 
@@ -419,7 +432,7 @@ impl Handle {
 
         let cancel_data = data.expect("Data should be present").cancel();
         match mem::replace(lifecycle, Lifecycle::Cancelled(cancel_data)) {
-            previous @ (Lifecycle::Submitted | Lifecycle::Waiting(_)) => {
+            previous @ (Lifecycle::Submitted | Lifecycle::Waiting(_) | Lifecycle::Failed(_)) => {
                 drop(guard);
                 // A waker destructor may cancel another filesystem operation.
                 drop(previous);

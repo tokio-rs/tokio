@@ -1,11 +1,15 @@
 use super::super::{Driver, Handle};
 use super::RegisterResult;
-use crate::runtime::driver::op::Lifecycle;
+use crate::runtime::driver::op::{Lifecycle, Op};
 
+use futures::task::noop_waker;
+use futures_test::task::new_count_waker;
 use io_uring::{opcode, types, Probe};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::os::unix::net::UnixStream;
+use std::task::Waker;
+use std::time::{Duration, Instant};
 
 // Builds a driver whose io_uring context is stored and registered, or returns
 // `None` when io_uring is unavailable on the host.
@@ -130,46 +134,120 @@ fn register_failure_does_not_store_the_ring() {
     assert_eq!(handle.get_uring().lock().ring().as_raw_fd(), fd);
 }
 
-// `register_op` only queues the entry, and the driver submits it on its next turn.
-// If that submission fails for good, the driver panics instead of retrying forever.
-// The slot must be kept: dropping it would let the op free its buffer while the
-// queued entry still points at it.
+// Queues a no-op entry, which the driver submits on its next turn.
+fn register_nop(handle: &Handle, waker: Waker) -> usize {
+    let entry = opcode::Nop::new().build();
+    // SAFETY: the no-op entry does not reference any buffer.
+    match unsafe { handle.register_op(entry, waker) } {
+        RegisterResult::Submitted(index) => index,
+        RegisterResult::NotPushed(err) => panic!("entry was not queued: {err}"),
+    }
+}
+
+// If the driver fails to submit, the waiting ops must be woken with the error, but
+// their slots must be kept: the entries still point at their buffers.
 #[test]
 #[cfg_attr(miri, ignore)]
-fn turn_keeps_entry_on_submit_failure() {
-    let Some((_driver, handle)) = ready_handle() else {
+fn turn_fails_waiting_ops_on_submit_failure() {
+    let Some((mut driver, handle)) = ready_handle() else {
         return;
     };
+    let is_failed = |index| {
+        matches!(
+            handle.get_uring().lock().ops.get(index),
+            Some(Lifecycle::Failed(_))
+        )
+    };
+    let is_completed = |index| {
+        matches!(
+            handle.get_uring().lock().ops.get(index),
+            Some(Lifecycle::Completed(_))
+        )
+    };
+
+    // This op is in the kernel before the ring breaks. It fails too, but it still
+    // gets its result if it completes before the failure is seen.
+    let (reader, writer) = UnixStream::pair().unwrap();
+    let entry = opcode::PollAdd::new(types::Fd(reader.as_raw_fd()), libc::POLLIN as _).build();
+    // SAFETY: the entry does not reference any buffer, and `reader` outlives it.
+    let res = unsafe { handle.register_op(entry, noop_waker()) };
+    let RegisterResult::Submitted(in_flight) = res else {
+        panic!("expected the entry to be queued");
+    };
+    driver.turn(&handle, Some(Duration::ZERO));
 
     let broken = BrokenRing::new(&handle);
 
-    let entry = opcode::Nop::new().build();
-    // SAFETY: the no-op entry does not reference any buffer.
-    let res = unsafe { handle.register_op(entry, futures::task::noop_waker()) };
-    let RegisterResult::Submitted(index) = res else {
-        panic!("expected the entry to be queued");
-    };
+    let (waker, wakes) = new_count_waker();
+    let first = register_nop(&handle, waker);
+    driver.turn(&handle, Some(Duration::ZERO));
+    assert!(is_failed(first));
+    assert_eq!(wakes.get(), 1);
+    assert_eq!(handle.get_uring().lock().sq().len(), 1);
+    assert!(is_failed(in_flight));
 
-    // SAFETY: the ring is initialized.
-    let turn = AssertUnwindSafe(|| unsafe { handle.turn_uring() });
-    assert!(catch_unwind(turn).is_err(), "the error was ignored");
+    // The queue isn't empty, but a new op must still wake the driver.
+    let second = register_nop(&handle, noop_waker());
+    let start = Instant::now();
+    driver.turn(&handle, Some(Duration::from_secs(10)));
+    assert!(start.elapsed() < Duration::from_secs(5), "missing wakeup");
+    assert!(is_failed(second));
+    assert_eq!(wakes.get(), 1);
+
+    drop(broken);
+
+    // The ring works again, so the next turn submits everything that was left.
+    driver.turn(&handle, Some(Duration::ZERO));
+    assert!(handle.get_uring().lock().sq().is_empty());
+    assert!(is_completed(first));
+    assert!(is_completed(second));
+
+    // Let the poll complete, as dropping the driver waits for it.
+    drop(writer);
+    driver.turn(&handle, Some(Duration::ZERO));
+    assert!(is_completed(in_flight));
+}
+
+// The future of a failed op returns the error through `complete_after_cancel`,
+// while the driver keeps the buffer and the file until the entry completes.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn failed_op_completes_after_cancel() {
+    let rt = crate::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    let io = rt.handle().inner.driver().io();
+    if init_uring(io).is_none() {
+        return;
+    }
+
+    let broken = BrokenRing::new(io);
+    let (err, fd, buf) = rt.block_on(async {
+        let file = std::fs::File::open("/dev/zero").unwrap();
+        Op::read_at(file.into(), Vec::with_capacity(16), 16, 0).await
+    });
+    err.expect_err("submission against /dev/null");
+    // `complete_with_error` would have returned these.
+    assert!(fd.is_none());
+    assert!(buf.is_none());
 
     {
-        let mut ctx = handle.get_uring().lock();
-        assert_eq!(ctx.sq().len(), 1, "the entry must stay queued");
-        assert!(matches!(ctx.ops.get(index), Some(Lifecycle::Waiting(_))));
+        let ctx = io.get_uring().lock();
+        assert_eq!(ctx.ops.len(), 1);
+        let (_, lifecycle) = ctx.ops.iter().next().unwrap();
+        assert!(matches!(lifecycle, Lifecycle::Cancelled(_)));
     }
 
     drop(broken);
 
-    // The next turn submits the entry that was left in the queue.
-    //
-    // SAFETY: the ring is initialized.
-    unsafe { handle.turn_uring() };
-
-    let mut ctx = handle.get_uring().lock();
-    assert!(ctx.sq().is_empty());
-    assert!(matches!(ctx.ops.get(index), Some(Lifecycle::Completed(_))));
+    // Once the entry completes, the driver releases the resources.
+    let start = Instant::now();
+    while !io.get_uring().lock().ops.is_empty() {
+        assert!(start.elapsed() < Duration::from_secs(5), "op was leaked");
+        // SAFETY: the ring is initialized.
+        unsafe { io.turn_uring() };
+    }
 }
 
 // Temporary errors must be retried, and other ones must reach the caller.
@@ -181,20 +259,15 @@ fn submit_errors_are_classified() {
     };
     let error = io::Error::from_raw_os_error;
 
-    {
-        let mut ctx = handle.get_uring().lock();
-        assert!(ctx.handle_submit_result(Ok(0)).unwrap());
-        for retry in [libc::EBUSY, libc::EINTR] {
-            assert!(!ctx.handle_submit_result(Err(error(retry))).unwrap());
-        }
-        for fail in [libc::EAGAIN, libc::EBADF] {
-            let err = ctx.handle_submit_result(Err(error(fail))).unwrap_err();
-            assert_eq!(err.raw_os_error(), Some(fail));
-        }
+    let mut ctx = handle.get_uring().lock();
+    assert!(ctx.handle_submit_result(Ok(0)).unwrap());
+    for retry in [libc::EBUSY, libc::EINTR] {
+        assert!(!ctx.handle_submit_result(Err(error(retry))).unwrap());
     }
-
-    // Running out of resources is temporary, so the driver must not panic.
-    handle.handle_submit_error(error(libc::EAGAIN));
+    for fail in [libc::EAGAIN, libc::EBADF] {
+        let err = ctx.handle_submit_result(Err(error(fail))).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(fail));
+    }
 }
 
 // Turns the whole driver stack by hand on a paused clock, one tick at a time, and
@@ -206,8 +279,6 @@ fn submit_errors_are_classified() {
 fn op_state_is_kept_across_time_driver_turns() {
     use crate::runtime::{driver, TimerFlavor};
     use std::io::Write;
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
 
     const TICK: Duration = Duration::from_millis(1);
 
@@ -245,7 +316,7 @@ fn op_state_is_kept_across_time_driver_turns() {
     };
 
     let (reader, mut writer) = UnixStream::pair().unwrap();
-    let (waker, wakes) = futures_test::task::new_count_waker();
+    let (waker, wakes) = new_count_waker();
 
     let entry = opcode::PollAdd::new(types::Fd(reader.as_raw_fd()), libc::POLLIN as _).build();
     // SAFETY: the entry does not reference any buffer, and `reader` outlives it.

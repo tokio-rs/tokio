@@ -71,6 +71,10 @@ pub(crate) enum Lifecycle {
         #[allow(dead_code)] CancelData,
     ),
 
+    /// The driver failed to submit with this OS error. The entry is still in the
+    /// submission queue or in the kernel, so its resources must be kept alive.
+    Failed(i32),
+
     /// The operation has completed with a single cqe result
     Completed(cqueue::Entry),
 }
@@ -234,6 +238,25 @@ impl<T: Cancellable + Completable + Send> Future for Op<T> {
                             .take_data()
                             .expect("Data must be present on completion");
                         Poll::Ready(data.complete(cqe.into()))
+                    }
+
+                    // The kernel may still see the entry, so cancel to keep the
+                    // resources alive until completion instead of returning them.
+                    Lifecycle::Failed(errno) => {
+                        // `cancel_op` locks again, and the driver may see the
+                        // completion before that, so put the state back.
+                        *lifecycle = Lifecycle::Failed(errno);
+                        let idx = *idx;
+                        drop(ctx);
+
+                        let data = this
+                            .take_data()
+                            .expect("Data must be present on submission failure");
+                        this.state = State::Complete;
+                        this.handle.inner.driver().io().cancel_op(idx, Some(data));
+
+                        let error = io::Error::from_raw_os_error(errno);
+                        Poll::Ready(T::complete_after_cancel(error))
                     }
 
                     Lifecycle::Submitted => {
