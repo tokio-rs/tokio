@@ -79,3 +79,11 @@ async fn is_terminated_after_eof() {
     assert!(stream.is_terminated());
     assert!(stream.next().await.is_none());
 }
+
+#[test]
+#[should_panic(expected = "capacity must be greater than zero")]
+fn with_capacity_zero_panics() {
+    // A zero capacity used to make the stream report EOF on the first
+    // poll, silently dropping all of the reader's data.
+    let _stream = tokio_util::io::ReaderStream::with_capacity(&b"hello"[..], 0);
+}
