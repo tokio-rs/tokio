@@ -930,7 +930,12 @@ impl AsyncWrite for NamedPipeServer {
         // connected is not an error here.
         match self.io.disconnect() {
             Ok(()) => Poll::Ready(Ok(())),
-            Err(e) if e.raw_os_error() == Some(windows_sys::ERROR_NO_DATA) => Poll::Ready(Ok(())),
+            // Disconnecting a pipe that is not connected fails with
+            // ERROR_PIPE_NOT_CONNECTED; treat it as success so shutdown
+            // is idempotent.
+            Err(e) if e.raw_os_error() == Some(windows_sys::ERROR_PIPE_NOT_CONNECTED) => {
+                Poll::Ready(Ok(()))
+            }
             Err(e) => Poll::Ready(Err(e)),
         }
     }
