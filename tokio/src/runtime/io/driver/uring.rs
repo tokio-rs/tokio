@@ -9,7 +9,9 @@ use crate::{io::Interest, loom::sync::Mutex};
 
 use super::{Handle, TOKEN_WAKEUP};
 
+use io_uring::{CompletionQueue, SubmissionQueue};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Arc;
 use std::{io, mem, task::Waker};
 
 const DEFAULT_RING_SIZE: u32 = 256;
@@ -39,7 +41,7 @@ pub(crate) enum RegisterResult {
 }
 
 pub(crate) struct UringContext {
-    pub(crate) uring: Option<io_uring::IoUring>,
+    pub(crate) uring: Option<Arc<io_uring::IoUring>>,
     pub(crate) ops: slab::Slab<Lifecycle>,
 }
 
@@ -51,12 +53,19 @@ impl UringContext {
         }
     }
 
-    pub(crate) fn ring(&self) -> &io_uring::IoUring {
+    pub(crate) fn ring(&self) -> &Arc<io_uring::IoUring> {
         self.uring.as_ref().expect("io_uring not initialized")
     }
 
-    pub(crate) fn ring_mut(&mut self) -> &mut io_uring::IoUring {
-        self.uring.as_mut().expect("io_uring not initialized")
+    pub(crate) fn cq(&self) -> CompletionQueue<'_> {
+        unsafe { self.ring().completion_shared() }
+    }
+
+    // SAFETY: Called is responsible for this function's safety
+    // if sq_lock is called twice or any other submissionQueue
+    // is violation of the underlying function call
+    pub(crate) fn sq(&mut self) -> SubmissionQueue<'_> {
+        unsafe { self.ring().submission_shared() }
     }
 
     pub(crate) fn dispatch_completions(&mut self) {
@@ -66,7 +75,8 @@ impl UringContext {
             return;
         };
 
-        let cq = uring.completion();
+        // SAFETY: Only one CompletionQueue exists in this context
+        let cq = unsafe { uring.completion_shared() };
 
         for cqe in cq {
             let idx = cqe.user_data() as usize;
@@ -109,7 +119,11 @@ impl UringContext {
             // Errors from io_uring_enter: https://man7.org/linux/man-pages/man2/io_uring_enter.2.html#ERRORS
             match self.ring().submit() {
                 Ok(_) => {
-                    if self.ring_mut().submission().is_empty() {
+                    // SAFETY: obtain SubmissionQueue reference when no other such
+                    // references exists in the current context
+                    let sq = unsafe { self.ring().submission_shared() };
+
+                    if sq.is_empty() {
                         return Ok(());
                     }
                 }
@@ -141,7 +155,10 @@ impl Drop for UringContext {
         }
 
         // Make sure we flush the submission queue before dropping the driver.
-        if !self.ring_mut().submission().is_empty() {
+
+        // SAFETY: Obtaining a single submission queue reference and dropped after use.
+
+        if !self.sq().is_empty() {
             if let Err(error) = self.submit() {
                 // The kernel may still be using resources from previously submitted operations.
                 mem::forget(mem::take(&mut self.ops));
@@ -156,7 +173,7 @@ impl Drop for UringContext {
 
         while !ops.is_empty() {
             // Wait until at least one completion is available.
-            match self.ring_mut().submit_and_wait(1) {
+            match self.ring().submit_and_wait(1) {
                 Ok(_) => {}
                 // A failed wait can still leave completions available. Drain them below
                 // before retrying, retaining resources for operations that remain pending.
@@ -172,7 +189,9 @@ impl Drop for UringContext {
                 }
             }
 
-            for cqe in self.ring_mut().completion() {
+            let cq = self.cq();
+
+            for cqe in cq {
                 let idx = cqe.user_data() as usize;
 
                 if let Some(Lifecycle::Cancelled(CancelData::Open(_))) = ops.get_mut(idx) {
@@ -270,17 +289,24 @@ impl Handle {
         let mut source = SourceFd(&fd);
         self.registry
             .register(&mut source, TOKEN_WAKEUP, Interest::READABLE.to_mio())?;
-        guard.uring = Some(uring);
+        guard.uring = Some(Arc::new(uring));
         Ok(())
     }
 
     /// Register an operation with the io_uring.
     ///
-    /// If this is the first io_uring operation, it will also initialize the io_uring context.
+    /// The IoUring and probe should be initialized before calling this function.
+    ///
+    /// This function pushes the submission queue to the internal ring and drops the lock
+    /// on global Uring Context and unparks the waker. To ensure completions are seen
+    /// `turn_uring` function is called in driver turn so this function doesn't block
+    ///
     /// If io_uring isn't supported, this function returns an `ENOSYS` error, so the caller can
     /// perform custom handling, such as falling back to an alternative mechanism.
     ///
     /// # Safety
+    ///
+    /// Callers must ensure IoUring and probe are initialized
     ///
     /// Callers must ensure that parameters of the entry (such as buffer) are valid and will
     /// be valid for the entire duration of the operation, otherwise it may cause memory problems.
@@ -288,9 +314,8 @@ impl Handle {
         assert!(self.uring_probe.initialized());
 
         // Uring is initialized.
+        let mut ctx = self.get_uring().lock();
 
-        let mut guard = self.get_uring().lock();
-        let ctx = &mut *guard;
         let index = ctx.ops.insert(Lifecycle::Waiting(waker));
         let entry = entry.user_data(index as u64);
 
@@ -305,28 +330,59 @@ impl Handle {
         };
 
         // SAFETY: entry is valid for the entire duration of the operation
-        while unsafe { ctx.ring_mut().submission().push(&entry).is_err() } {
+        while unsafe { ctx.sq().push(&entry).is_err() } {
             // If the submission queue is full, flush it to the kernel and retry.
-            if let Err(e) = submit_before_push(ctx) {
+            if let Err(e) = submit_before_push(&mut ctx) {
                 return RegisterResult::NotPushed(e);
             }
         }
 
-        // Ensure that the completion queue is not full before submitting the entry.
-        while ctx.ring_mut().completion().is_full() {
-            ctx.dispatch_completions();
-        }
+        // Only the empty -> non-empty transition needs a wakeup. If the queue was
+        // already non-empty, either a wakeup is pending, or the driver is inside
+        // `submit()` and will recheck the queue in `turn_uring` once it relocks.
+        let first = ctx.sq().len() == 1;
 
-        // Note: For now, we submit the entry immediately without utilizing batching.
+        // `entry` is now pushed to the submission queue without entering the kernel
+        // so other workers submitting operations don't stall
         //
-        // `entry` is now pushed, so the kernel may already own the buffer it
-        // points at. Keep the slot on a submit error: dropping it would let the
-        // `Op` free the buffer while it is still in use.
-        if let Err(e) = ctx.submit() {
-            return RegisterResult::Pushed { index, error: e };
+        // If the queue wasn't empty, the driver was already woken to submit
+        drop(ctx);
+
+        if first {
+            self.unpark();
         }
 
         RegisterResult::Submitted(index)
+    }
+
+    // Lock the UringContext and submit
+    pub(super) unsafe fn turn_uring(&self) {
+        let mut ctx = self.get_uring().lock();
+
+        if !ctx.sq().is_empty() {
+            // Submit without the lock, as the kernel may run whole operations.
+            let ring = Arc::clone(ctx.ring());
+            drop(ctx);
+            let _ = ring.submit();
+            ctx = self.get_uring().lock();
+
+            // Entries were pushed meanwhile, or the submission failed. Leave
+            // them for the next turn, and make sure that it doesn't block.
+            if !ctx.sq().is_empty() {
+                self.unpark();
+            }
+        }
+
+        ctx.dispatch_completions();
+
+        // There might be some cases where the CQ overflows, so we need to flush
+        // the remaining buffered CQEs.
+        while ctx.sq().cq_overflow() {
+            ctx.submit()
+                .expect("failed to flush io_uring completion queue overflow");
+
+            ctx.dispatch_completions();
+        }
     }
 
     pub(crate) fn cancel_op<T: Cancellable>(&self, index: usize, data: Option<T>) {
