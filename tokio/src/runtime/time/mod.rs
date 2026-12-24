@@ -247,7 +247,16 @@ impl Driver {
                 }
                 // A paused clock never reaches the timer's deadline, so a
                 // real-time timeout would only wake the driver for nothing.
-                ClockState::PausedInhibited if limit.is_none() => self.park.park(rt_handle),
+                // An explicit park limit still has to be honored.
+                ClockState::PausedInhibited => match limit {
+                    Some(limit) => self.park.park_timeout(rt_handle, limit),
+                    // The WASI I/O driver cannot be woken from another thread,
+                    // so keep a bounded wait there.
+                    None if cfg!(target_os = "wasi") && self.park.is_enabled() => self
+                        .park
+                        .park_timeout(rt_handle, duration.max(Duration::from_millis(1))),
+                    None => self.park.park(rt_handle),
+                },
                 _ => self.park.park_timeout(rt_handle, duration),
             }
         }
