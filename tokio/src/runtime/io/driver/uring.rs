@@ -34,10 +34,6 @@ pub(crate) enum RegisterResult {
 
     /// Submit failed before reaching the kernel; the slot was removed.
     NotPushed(io::Error),
-
-    /// Submit failed after reaching the kernel; the slot is kept and the caller
-    /// must cancel it to keep its resources alive until completion.
-    Pushed { index: usize, error: io::Error },
 }
 
 pub(crate) struct UringContext {
