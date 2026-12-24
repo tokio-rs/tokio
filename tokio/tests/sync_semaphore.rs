@@ -355,6 +355,19 @@ fn no_panic_at_maxpermits() {
     s.add_permits(1);
 }
 
+#[cfg(not(target_family = "wasm"))] // wasm currently doesn't support unwinding
+#[test]
+fn add_permits_overflow_leaves_count_unchanged() {
+    let s = Semaphore::new(Semaphore::MAX_PERMITS - 1);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        s.add_permits(2);
+    }));
+    assert!(result.is_err());
+    assert_eq!(s.available_permits(), Semaphore::MAX_PERMITS - 1);
+    s.add_permits(1);
+    assert_eq!(s.available_permits(), Semaphore::MAX_PERMITS);
+}
+
 #[test]
 fn blocking_acquire() {
     let sem = Semaphore::new(1);
