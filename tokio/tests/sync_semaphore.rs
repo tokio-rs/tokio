@@ -356,6 +356,7 @@ fn no_panic_at_maxpermits() {
 }
 
 #[cfg(not(target_family = "wasm"))] // wasm currently doesn't support unwinding
+#[cfg(panic = "unwind")] // panic=abort builds cannot catch the panic
 #[test]
 fn add_permits_overflow_leaves_count_unchanged() {
     let s = Semaphore::new(Semaphore::MAX_PERMITS - 1);
