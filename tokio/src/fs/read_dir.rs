@@ -371,6 +371,7 @@ impl DirEntry {
 }
 
 #[cfg(test)]
+#[cfg(panic = "unwind")] // panic=abort builds cannot catch the panic
 mod tests {
     use super::*;
     use crate::fs::mocks::pool;
