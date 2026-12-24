@@ -21,6 +21,8 @@ env:
   rust_miri_nightly: nightly-2026-08-17
   rust_emscripten_nightly: nightly-2026-08-17
   emsdk_version: '7.0.0'
+  # An emscripten-releases build of Emscripten 3619a4ccc0ca.
+  emsdk_main_version: de77a304c2ec41611340552750bceac25b2fa00d
   rust_clippy: '1.95'
   # When updating this, also update:
   # - README.md
@@ -1354,25 +1356,13 @@ jobs:
 
       # TEMPORARY: a name lookup in an event loop's tick links
       # `emscripten_dns_lookup_promise` (emscripten-core/emscripten#27881),
-      # which is not yet released. Its branch is overlaid on the tip-of-tree
-      # emsdk, whose LLVM it needs.
-      - name: Install Emscripten tip-of-tree
+      # which is not yet released, so the event loop tests run on a pinned
+      # build of Emscripten's main branch.
+      - name: Install Emscripten main
         uses: emscripten-core/setup-emsdk@v16
         with:
-          version: tot
-
-      # The emsdk config (LLVM_ROOT, BINARYEN_ROOT) stays in force; only the
-      # frontend is swapped.
-      - name: Overlay the Emscripten DNS lookup branch
-        run: |
-          git init -q em-dns
-          git -C em-dns fetch -q --depth 1 https://github.com/emscripten-core/emscripten.git a1dd8e35af73deef3763d8a038316b7e74eb2e38
-          git -C em-dns checkout -q FETCH_HEAD
-          python3 em-dns/bootstrap.py
-          rm -rf "$EMSDK/upstream/emscripten"
-          ln -s "$(pwd)/em-dns" "$EMSDK/upstream/emscripten"
-          echo "EM_CONFIG=$EMSDK/.emscripten" >> "$GITHUB_ENV"
-          EM_CONFIG="$EMSDK/.emscripten" emcc --version
+          version: ${{ env.emsdk_main_version }}
+          emsdk-version: main
 
       - name: Test the tokio event loop for emscripten (JSPI)
         run: cargo test -p tokio --target wasm32-unknown-emscripten --features "rt,time,sync,macros,net" --test rt_emscripten_event_loop
