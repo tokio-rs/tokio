@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{ClientOptions, PipeMode, ServerOptions};
 use tokio::time;
-use windows_sys::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_BUSY};
+use windows_sys::Win32::Foundation::{ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED};
 
 #[tokio::test]
 async fn test_named_pipe_client_drop() -> io::Result<()> {
@@ -478,6 +478,82 @@ async fn test_named_pipe_write_buf_vectored() -> io::Result<()> {
     assert_eq!(server.write_buf(&mut chunks).await?, 11);
     client.read_exact(&mut buf).await?;
     assert_eq!(&buf, b"hello world");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_named_pipe_client_shutdown_gives_server_eof() -> io::Result<()> {
+    const PIPE_NAME: &str = r"\\.\pipe\test-named-pipe-client-shutdown-eof";
+
+    let mut server = ServerOptions::new().create(PIPE_NAME)?;
+
+    let server = tokio::spawn(async move {
+        server.connect().await?;
+        let mut buf = Vec::new();
+        time::timeout(Duration::from_secs(5), server.read_to_end(&mut buf))
+            .await
+            .expect("server did not see EOF after client shutdown")?;
+        Ok::<_, io::Error>(buf)
+    });
+
+    let mut client = ClientOptions::new().open(PIPE_NAME)?;
+    client.write_all(b"ping").await?;
+    client.shutdown().await?;
+
+    // Writes after shutdown fail instead of silently succeeding.
+    assert_eq!(
+        client.write_all(b"more").await.unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+
+    assert_eq!(server.await??, b"ping");
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_named_pipe_server_shutdown_terminates_client() -> io::Result<()> {
+    const PIPE_NAME: &str = r"\\.\pipe\test-named-pipe-server-shutdown-eof";
+
+    let mut server = ServerOptions::new().create(PIPE_NAME)?;
+    let mut client = ClientOptions::new().open(PIPE_NAME)?;
+    server.connect().await?;
+    server.write_all(b"pong").await?;
+    server.shutdown().await?;
+    // Disconnecting twice is not an error.
+    server.shutdown().await?;
+
+    // The client drains buffered data, then reads terminate with an
+    // error instead of hanging: Windows reports a disconnected pipe
+    // read as ERROR_NO_DATA or ERROR_PIPE_NOT_CONNECTED, not as EOF
+    // (unlike closing the client handle, which does produce EOF on
+    // the server).
+    let mut buf = Vec::new();
+    let err = time::timeout(Duration::from_secs(5), client.read_to_end(&mut buf))
+        .await
+        .expect("client hung after server shutdown")
+        .unwrap_err();
+    assert!(
+        matches!(
+            err.raw_os_error(),
+            Some(code) if code == ERROR_NO_DATA as i32
+                || code == ERROR_PIPE_NOT_CONNECTED as i32
+        ),
+        "unexpected error: {err:?}"
+    );
+    assert_eq!(buf, b"pong");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_named_pipe_server_shutdown_before_connect() -> io::Result<()> {
+    const PIPE_NAME: &str = r"\\.\pipe\test-named-pipe-server-shutdown-unconnected";
+
+    let mut server = ServerOptions::new().create(PIPE_NAME)?;
+    // Shutting down a pipe that is not connected yet is a no-op.
+    server.shutdown().await?;
+    server.shutdown().await?;
 
     Ok(())
 }
