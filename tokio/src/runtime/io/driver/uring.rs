@@ -306,7 +306,7 @@ impl Handle {
 
     /// Register an operation with the io_uring.
     ///
-    /// The IoUring and probe should be initialized before calling this function.
+    /// The Io-Uring and probe should be initialized before calling this function.
     ///
     /// This function pushes the submission queue to the internal ring and drops the lock
     /// on global Uring Context and unparks the waker. To ensure completions are seen
