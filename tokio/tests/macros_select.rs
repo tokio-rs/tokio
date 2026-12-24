@@ -1180,3 +1180,16 @@ async fn caller_names_const_branches() {
 
     assert_eq!(res, 100);
 }
+
+#[maybe_tokio_test]
+async fn caller_names_type_pin() {
+    #[derive(Debug, PartialEq)]
+    struct Pin(u32);
+
+    let res = tokio::select! {
+        Pin(x) = async { Pin(100) }, if Pin(1) == Pin(1) => Pin(x),
+        else => Pin(0),
+    };
+
+    assert_eq!(res, Pin(100));
+}
