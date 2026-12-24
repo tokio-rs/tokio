@@ -110,30 +110,32 @@ impl UringContext {
         // `cq`'s drop gets called here, updating the latest head pointer
     }
 
+    /// Submits all queued entries, retrying until the submission queue is empty.
     pub(crate) fn submit(&mut self) -> io::Result<()> {
         loop {
-            // Errors from io_uring_enter: https://man7.org/linux/man-pages/man2/io_uring_enter.2.html#ERRORS
-            match self.ring().submit() {
-                Ok(_) => {
-                    // SAFETY: obtain SubmissionQueue reference when no other such
-                    // references exists in the current context
-                    let sq = unsafe { self.ring().submission_shared() };
-
-                    if sq.is_empty() {
-                        return Ok(());
-                    }
-                }
-
-                // If the submission queue is full, we dispatch completions and try again.
-                Err(ref e) if e.raw_os_error() == Some(libc::EBUSY) => {
-                    self.dispatch_completions();
-                }
-                Err(ref e) if e.raw_os_error() == Some(libc::EINTR) => {}
-                // For other errors, we currently return the error as is.
-                Err(e) => {
-                    return Err(e);
-                }
+            let result = self.ring().submit();
+            if self.handle_submit_result(result)? {
+                return Ok(());
             }
+        }
+    }
+
+    /// Handles the result of entering the kernel to submit entries.
+    ///
+    /// Returns `Ok(true)` once the submission queue is empty, and `Ok(false)` if
+    /// the caller has to submit again.
+    fn handle_submit_result(&mut self, result: io::Result<usize>) -> io::Result<bool> {
+        // Errors from io_uring_enter: https://man7.org/linux/man-pages/man2/io_uring_enter.2.html#ERRORS
+        match result {
+            Ok(_) => Ok(self.sq().is_empty()),
+            // The completion queue is full, so make room for more completions.
+            Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                self.dispatch_completions();
+                Ok(false)
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EINTR) => Ok(false),
+            // For other errors, we currently return the error as is.
+            Err(e) => Err(e),
         }
     }
 
@@ -359,13 +361,17 @@ impl Handle {
             // Submit without the lock, as the kernel may run whole operations.
             let ring = Arc::clone(ctx.ring());
             drop(ctx);
-            let _ = ring.submit();
+            let result = ring.submit();
             ctx = self.get_uring().lock();
 
-            // Entries were pushed meanwhile, or the submission failed. Leave
-            // them for the next turn, and make sure that it doesn't block.
-            if !ctx.sq().is_empty() {
-                self.unpark();
+            match ctx.handle_submit_result(result) {
+                Ok(true) => {}
+                // Entries were pushed meanwhile, or the submission has to be
+                // retried. Do that on the next turn instead of looping here, so
+                // that other workers can't keep the driver busy, and make sure
+                // that the next turn doesn't block.
+                Ok(false) => self.unpark(),
+                Err(e) => self.handle_submit_error(e),
             }
         }
 
@@ -374,10 +380,28 @@ impl Handle {
         // There might be some cases where the CQ overflows, so we need to flush
         // the remaining buffered CQEs.
         while ctx.sq().cq_overflow() {
-            ctx.submit()
-                .expect("failed to flush io_uring completion queue overflow");
+            if let Err(e) = ctx.submit() {
+                self.handle_submit_error(e);
+                break;
+            }
 
             ctx.dispatch_completions();
+        }
+    }
+
+    /// Handles a submission error in the driver, where there is no operation to
+    /// return it to. The entries stay in the submission queue.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the error isn't temporary, as retrying would spin forever while
+    /// the queued operations never complete.
+    fn handle_submit_error(&self, error: io::Error) {
+        if error.raw_os_error() == Some(libc::EAGAIN) {
+            // The kernel is short on resources. Retry on the next turn.
+            self.unpark();
+        } else {
+            panic!("unexpected error when submitting to io_uring: {error:?}");
         }
     }
 

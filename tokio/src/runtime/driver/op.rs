@@ -195,20 +195,6 @@ impl<T: Cancellable + Completable + Send> Future for Op<T> {
 
                         return Poll::Ready(data.complete_with_error(err));
                     }
-
-                    // The kernel may have seen the entry, so cancel to keep the
-                    // resources alive until completion instead of returning them.
-                    RegisterResult::Pushed { index, error } => {
-                        let data = this
-                            .take_data()
-                            .expect("Data must be present on Initialization");
-
-                        this.handle.inner.driver().io().cancel_op(index, Some(data));
-
-                        this.state = State::Complete;
-
-                        return Poll::Ready(T::complete_after_cancel(error));
-                    }
                 };
 
                 Poll::Pending
