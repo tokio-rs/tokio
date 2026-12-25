@@ -31,6 +31,9 @@ pub(crate) struct Spawner {
 pub(crate) struct SpawnerMetrics {
     num_threads: MetricAtomicUsize,
     num_idle_threads: MetricAtomicUsize,
+    /// See `ThreadManagementState::scheduler_worker_finished`. Not included in
+    /// `num_idle_threads`.
+    num_spare_threads: MetricAtomicUsize,
     queue_depth: MetricAtomicUsize,
 }
 
@@ -41,6 +44,10 @@ impl SpawnerMetrics {
 
     pub(super) fn num_idle_threads(&self) -> usize {
         self.num_idle_threads.load(Ordering::Relaxed)
+    }
+
+    fn num_spare_threads(&self) -> usize {
+        self.num_spare_threads.load(Ordering::Relaxed)
     }
 
     cfg_unstable_metrics! {
@@ -63,6 +70,14 @@ impl SpawnerMetrics {
 
     pub(super) fn dec_num_idle_threads(&self) -> usize {
         self.num_idle_threads.decrement()
+    }
+
+    pub(super) fn inc_num_spare_threads(&self) {
+        self.num_spare_threads.increment();
+    }
+
+    pub(super) fn dec_num_spare_threads(&self) -> usize {
+        self.num_spare_threads.decrement()
     }
 
     pub(super) fn inc_queue_depth(&self) {
@@ -89,9 +104,6 @@ struct Inner {
 
     /// Call before a thread stops.
     before_stop: Option<Callback>,
-
-    // Maximum number of threads.
-    thread_cap: usize,
 
     // Number of runtime scheduler workers counted in `num_threads`.
     scheduler_threads: usize,
@@ -133,6 +145,18 @@ pub(super) type ShutdownHandles = (
 
 /// Thread-management state used by every `InnerImpl` variant.
 pub(super) struct ThreadManagementState {
+    /// Maximum number of threads that are not taken by a scheduler worker.
+    pub(super) max_blocking_threads: usize,
+    /// Number of scheduler workers that are queued or running on a thread of
+    /// the pool. This includes a worker whose thread is in `block_in_place`,
+    /// so it goes over the configured number of workers while the replacement
+    /// is running. Not maintained once the pool is shutting down.
+    pub(super) scheduler_workers: usize,
+    /// Pending wakeups of spare threads.
+    pub(super) num_notify_spare: u32,
+    /// Spare threads wait on this one, so that a wakeup for a blocking task
+    /// never goes to them.
+    pub(super) spare_condvar: Arc<Condvar>,
     pub(super) shutdown: bool,
     pub(super) shutdown_tx: Option<shutdown::Sender>,
     /// Prior to shutdown, we clean up `JoinHandles` by having each timed-out
@@ -150,15 +174,44 @@ pub(super) struct ThreadManagementState {
 }
 
 impl ThreadManagementState {
+    /// Number of threads that run, or are available to run, blocking tasks.
+    fn num_threads_for_blocking(&self, metrics: &SpawnerMetrics) -> usize {
+        metrics
+            .num_threads()
+            .saturating_sub(self.scheduler_workers)
+            .saturating_sub(metrics.num_spare_threads())
+    }
+
+    /// Bookkeeping for a thread that is done running a scheduler worker.
+    /// Returns `true` if the pool has `max_blocking_threads` threads without
+    /// this one. The thread is then a spare: it must not run blocking tasks,
+    /// and has to wait on `spare_condvar` until `claim_spare` picks it.
+    pub(super) fn scheduler_worker_finished(&mut self, metrics: &SpawnerMetrics) -> bool {
+        self.scheduler_workers -= 1;
+        !self.shutdown && self.num_threads_for_blocking(metrics) > self.max_blocking_threads
+    }
+
+    /// Turn a spare thread, if there is one, back into a regular thread.
+    fn claim_spare(&mut self, metrics: &SpawnerMetrics) -> bool {
+        if metrics.num_spare_threads() == 0 {
+            return false;
+        }
+        metrics.dec_num_spare_threads();
+        self.num_notify_spare += 1;
+        self.spare_condvar.notify_one();
+        true
+    }
+
     /// Flag the pool as shutting down and hand back the worker `JoinHandle`s
     /// to join. Returns `None` if shutdown has already begun. The caller is
-    /// responsible for waking all waiting workers.
+    /// responsible for waking all waiting workers, except for the spare ones.
     pub(super) fn begin_shutdown(&mut self) -> Option<ShutdownHandles> {
         if self.shutdown {
             return None;
         }
         self.shutdown = true;
         self.shutdown_tx = None;
+        self.spare_condvar.notify_all();
 
         let last_exited_thread = std::mem::take(&mut self.last_exiting_thread);
         let workers = std::mem::take(&mut self.worker_threads);
@@ -184,10 +237,16 @@ pub(crate) struct Task {
 }
 
 #[derive(PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum Mandatory {
     #[cfg_attr(any(not(feature = "fs"), target_os = "emscripten"), allow(dead_code))]
     Mandatory,
     NonMandatory,
+    /// Runs a worker of the multi-thread scheduler. Not mandatory either, but
+    /// it goes ahead of the blocking tasks and `max_blocking_threads` does not
+    /// apply to it: the blocking tasks may be waiting for this worker.
+    #[cfg_attr(not(feature = "rt-multi-thread"), allow(dead_code))]
+    SchedulerWorker,
 }
 
 pub(crate) enum SpawnError {
@@ -224,9 +283,13 @@ impl Task {
         self.task.id()
     }
 
+    pub(super) fn is_scheduler_worker(&self) -> bool {
+        self.mandatory == Mandatory::SchedulerWorker
+    }
+
     pub(super) fn shutdown_or_run_if_mandatory(self) {
         match self.mandatory {
-            Mandatory::NonMandatory => self.task.shutdown(),
+            Mandatory::NonMandatory | Mandatory::SchedulerWorker => self.task.shutdown(),
             Mandatory::Mandatory => self.task.run(),
         }
     }
@@ -273,13 +336,17 @@ cfg_io_blocking! {
 impl BlockingPool {
     pub(crate) fn new(
         builder: &Builder,
-        thread_cap: usize,
+        max_blocking_threads: usize,
         scheduler_threads: usize,
     ) -> BlockingPool {
         let (shutdown_tx, shutdown_rx) = shutdown::channel();
         let keep_alive = builder.keep_alive.unwrap_or(KEEP_ALIVE);
 
         let thread_mgmt_state = ThreadManagementState {
+            max_blocking_threads,
+            scheduler_workers: 0,
+            num_notify_spare: 0,
+            spare_condvar: Arc::new(Condvar::new()),
             shutdown: false,
             shutdown_tx: Some(shutdown_tx),
             last_exiting_thread: None,
@@ -301,7 +368,6 @@ impl BlockingPool {
                     stack_size: builder.thread_stack_size,
                     after_start: builder.after_start.clone(),
                     before_stop: builder.before_stop.clone(),
-                    thread_cap,
                     scheduler_threads,
                     keep_alive,
                     metrics: SpawnerMetrics::default(),
@@ -429,6 +495,30 @@ impl Spawner {
         }
     }
 
+    cfg_rt_multi_thread! {
+        /// Runs a worker of the multi-thread scheduler on a thread of the pool.
+        /// If no thread is idle this starts a new one, even if the pool is at
+        /// `max_blocking_threads`.
+        #[track_caller]
+        pub(crate) fn spawn_scheduler_worker<F>(
+            &self,
+            rt: &Handle,
+            func: F,
+        ) -> Result<(), SpawnError>
+        where
+            F: FnOnce() + Send + 'static,
+        {
+            let fn_size = size_of::<F>();
+            let (_, result) = self.spawn_blocking_inner(
+                func,
+                Mandatory::SchedulerWorker,
+                SpawnMeta::new_unnamed(fn_size),
+                rt,
+            );
+            result
+        }
+    }
+
     #[track_caller]
     pub(crate) fn spawn_blocking_inner<F, R>(
         &self,
@@ -472,6 +562,8 @@ impl Spawner {
     }
 
     fn spawn_task(&self, task: Task, rt: &Handle) -> Result<(), SpawnError> {
+        let is_scheduler_worker = task.is_scheduler_worker();
+
         // The `on_no_idle` closure runs under the same lock as the queue
         // push, exactly like the pre-refactor code that called
         // `self.spawn_thread` directly while holding `Mutex<ThreadManagementState>`.
@@ -480,8 +572,15 @@ impl Spawner {
             .spawn_task(task, &self.inner.metrics, |thread_mgmt_state| {
                 // No threads are able to process the task.
 
-                if self.inner.metrics.num_threads() == self.inner.thread_cap {
+                if !is_scheduler_worker
+                    && thread_mgmt_state.num_threads_for_blocking(&self.inner.metrics)
+                        >= thread_mgmt_state.max_blocking_threads
+                {
                     // At max number of threads
+                    return Ok(());
+                }
+
+                if thread_mgmt_state.claim_spare(&self.inner.metrics) {
                     return Ok(());
                 }
 
@@ -543,7 +642,7 @@ impl Spawner {
 cfg_unstable_metrics! {
     impl Spawner {
         pub(crate) fn num_idle_threads(&self) -> usize {
-            self.inner.metrics.num_idle_threads()
+            self.inner.metrics.num_idle_threads() + self.inner.metrics.num_spare_threads()
         }
 
         pub(crate) fn queue_depth(&self) -> usize {
@@ -650,7 +749,12 @@ impl LockedImpl {
             self.condvar.notify_one();
         }
 
-        locked.queue.push_back(task);
+        if task.is_scheduler_worker() {
+            locked.thread_mgmt_state.scheduler_workers += 1;
+            locked.queue.push_front(task);
+        } else {
+            locked.queue.push_back(task);
+        }
         metrics.inc_queue_depth();
 
         Ok(())
@@ -665,38 +769,62 @@ impl LockedImpl {
     ) -> Option<thread::JoinHandle<()>> {
         let mut locked = self.mutex.lock();
         let mut join_on_thread = None;
-        // is this thread currently counted in `num_idle_threads`?
+        // is this thread currently counted in `num_idle_threads`, or in
+        // `num_spare_threads` if it is a spare?
         let mut is_counted_idle;
+        let mut is_spare;
+        let spare_condvar = locked.thread_mgmt_state.spare_condvar.clone();
 
         'main: loop {
+            is_spare = false;
+
             // BUSY
             while let Some(task) = locked.queue.pop_front() {
                 metrics.dec_queue_depth();
                 drop(locked);
+                let is_scheduler_worker = task.is_scheduler_worker();
                 task.run();
 
                 locked = self.mutex.lock();
+
+                if is_scheduler_worker
+                    && locked.thread_mgmt_state.scheduler_worker_finished(metrics)
+                {
+                    is_spare = true;
+                    break;
+                }
             }
 
             // IDLE
-            metrics.inc_num_idle_threads();
-            // mark this thread as currently counted in `num_idle_threads`.
+            let condvar = if is_spare {
+                metrics.inc_num_spare_threads();
+                &*spare_condvar
+            } else {
+                metrics.inc_num_idle_threads();
+                &self.condvar
+            };
+            // mark this thread as currently counted as idle.
             is_counted_idle = true;
 
             while !locked.thread_mgmt_state.shutdown {
-                let lock_result = self.condvar.wait_timeout(locked, keep_alive).unwrap();
+                let lock_result = condvar.wait_timeout(locked, keep_alive).unwrap();
 
                 locked = lock_result.0;
                 let timeout_result = lock_result.1;
 
-                if locked.num_notify != 0 {
+                let num_notify = if is_spare {
+                    &mut locked.thread_mgmt_state.num_notify_spare
+                } else {
+                    &mut locked.num_notify
+                };
+                if *num_notify != 0 {
                     // We have received a legitimate wakeup,
                     // acknowledge it by decrementing the counter
                     // and transition to the BUSY state.
-                    locked.num_notify -= 1;
+                    *num_notify -= 1;
                     // since this is a legitimate wakeup,
                     // the `Spawner::spawn_task` has already
-                    // decremented `num_idle_threads`.
+                    // decremented the number of idle threads.
                     is_counted_idle = false;
                     break;
                 }
@@ -731,15 +859,19 @@ impl LockedImpl {
         // Thread exit
         metrics.dec_num_threads();
 
-        // Is this thread currently counted in `num_idle_threads`?
+        // Is this thread currently counted as idle?
         if is_counted_idle {
-            // `num_idle_threads` should now be tracked exactly,
-            // panic with a descriptive message if it is not the
-            // case.
-            let prev_idle = metrics.dec_num_idle_threads();
+            // The number of idle threads should now be tracked
+            // exactly, panic with a descriptive message if it is
+            // not the case.
+            let prev_idle = if is_spare {
+                metrics.dec_num_spare_threads()
+            } else {
+                metrics.dec_num_idle_threads()
+            };
             assert_ne!(
                 prev_idle, 0,
-                "`num_idle_threads` underflowed on thread exit"
+                "number of idle threads underflowed on thread exit"
             );
         }
 

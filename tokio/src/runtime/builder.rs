@@ -622,6 +622,15 @@ impl Builder {
     /// of the busy threads pick it up. Note that since the queue does not apply any backpressure,
     /// it could potentially grow unbounded.
     ///
+    /// # Interaction with `block_in_place`
+    ///
+    /// A thread inside [`block_in_place`] is a worker thread and does not count towards this limit.
+    /// Its worker is moved to an idle thread, or to a new thread if there is none, even if the limit
+    /// has been reached. The total number of threads can therefore exceed the sum of
+    /// `max_blocking_threads` and [`worker_threads`]. Threads over the limit do not run blocking
+    /// tasks. They are reused for later calls to `block_in_place`, and exit when they have been idle
+    /// for [`thread_keep_alive`].
+    ///
     /// # Panics
     ///
     /// This will panic if `val` is not larger than `0`.
@@ -632,6 +641,7 @@ impl Builder {
     /// current `max_blocking_threads` does not include async worker threads in the count.
     ///
     /// [`spawn_blocking`]: fn@crate::task::spawn_blocking
+    /// [`block_in_place`]: fn@crate::task::block_in_place
     /// [`fs`]: mod@crate::fs
     /// [`ToSocketAddrs`]: trait@crate::net::ToSocketAddrs
     /// [`Stdout`]: struct@crate::io::Stdout
@@ -2355,7 +2365,7 @@ cfg_rt_multi_thread! {
 
             // Create the blocking pool
             let blocking_pool =
-                blocking::create_blocking_pool(self, self.max_blocking_threads + worker_threads, worker_threads);
+                blocking::create_blocking_pool(self, self.max_blocking_threads, worker_threads);
             let blocking_spawner = blocking_pool.spawner().clone();
 
             // Generate a rng seed for this runtime.
