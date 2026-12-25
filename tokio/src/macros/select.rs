@@ -654,10 +654,6 @@ doc! {macro_rules! select {
             pub(super) const BRANCHES: u32 = $crate::count!( $($count)* );
         }
 
-        // `tokio::macros::support` is a public, but doc(hidden) module
-        // including a re-export of all types needed by this macro.
-        use $crate::macros::support::Pin;
-
         let mut disabled: __tokio_select_util::Mask = Default::default();
 
         // First, invoke all the pre-conditions. For any that return true,
