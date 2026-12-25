@@ -56,6 +56,7 @@
 //! the inject queue indefinitely. This would be a ref-count cycle and a memory
 //! leak.
 
+use crate::loom::sync::atomic::AtomicBool;
 use crate::loom::sync::{Arc, Mutex};
 use crate::runtime;
 use crate::runtime::scheduler::multi_thread::{
@@ -71,11 +72,11 @@ use crate::task::coop;
 use crate::util::atomic_cell::AtomicCell;
 use crate::util::cacheline::CachePadded;
 use crate::util::rand::{FastRand, RngSeedGenerator};
-use crate::util::trace::SpawnMeta;
 
 use std::cell::RefCell;
 use std::io;
 use std::ops::ControlFlow;
+use std::sync::atomic::Ordering::{AcqRel, Release};
 use std::task::Waker;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -89,9 +90,6 @@ cfg_taskdump! {
 cfg_not_taskdump! {
     mod taskdump_mock;
 }
-
-#[cfg(all(tokio_unstable, feature = "time"))]
-use crate::loom::sync::atomic::AtomicBool;
 
 #[cfg(all(tokio_unstable, feature = "time"))]
 use crate::runtime::time_alt;
@@ -110,6 +108,11 @@ pub(super) struct Worker {
 
     /// Used to hand-off a worker's core to another thread.
     core: AtomicCell<Core>,
+
+    /// Set while a `block_in_place` hand-off of this worker is waiting for a
+    /// thread. That thread runs whatever core it finds, so until it starts
+    /// another hand-off isn't needed.
+    handoff_pending: AtomicBool,
 }
 
 /// Core data
@@ -357,6 +360,7 @@ pub(super) fn create(
             handle: handle.clone(),
             index,
             core: AtomicCell::new(Some(core)),
+            handoff_pending: AtomicBool::new(false),
         }));
     }
 
@@ -499,13 +503,30 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
         // First, move the core back into the worker's shared core slot.
         cx.worker.core.set(core);
 
+        // If the thread for an earlier hand-off hasn't started yet, it will find
+        // this core. This pairs with the swap in `run`.
+        if cx.worker.handoff_pending.swap(true, AcqRel) {
+            return Ok(());
+        }
+
         // Next, clone the worker handle and send it to a new thread for
         // processing.
         //
         // Once the blocking task is done executing, we will attempt to
         // steal the core back.
+        //
+        // This must not wait for a thread of the blocking pool to become free:
+        // they may all be blocked on something that needs this worker.
         let worker = cx.worker.clone();
-        runtime::spawn_blocking(move || run(worker));
+        let rt = runtime::Handle::current();
+        let result = rt
+            .inner
+            .blocking_spawner()
+            .spawn_scheduler_worker(&rt, move || run(worker));
+        if let Err(blocking::SpawnError::NoThreads(e)) = result {
+            cx.worker.handoff_pending.store(false, Release);
+            panic!("OS can't spawn worker thread: {e}");
+        }
         Ok(())
     })?;
     Ok((had_entered, take_core))
@@ -517,13 +538,10 @@ impl Launch {
 
         for worker in &self.0 {
             let worker_to_run = worker.clone();
-            let fn_size = size_of_val(&worker_to_run);
-            let (_, result) = rt.inner.blocking_spawner().spawn_blocking_inner(
-                move || run(worker_to_run),
-                blocking::Mandatory::NonMandatory,
-                SpawnMeta::new_unnamed(fn_size),
-                &rt,
-            );
+            let result = rt
+                .inner
+                .blocking_spawner()
+                .spawn_scheduler_worker(&rt, move || run(worker_to_run));
 
             if let Err(error) = result {
                 for worker in self.0 {
@@ -558,6 +576,9 @@ fn run(worker: Arc<Worker>) {
     // debug assertions are enabled, we just abort the process.
     #[cfg(debug_assertions)]
     let _abort_on_panic = AbortOnPanic;
+
+    // This must come before taking the core, see `maybe_move_runtime`.
+    worker.handoff_pending.swap(false, AcqRel);
 
     // Acquire a core. If this fails, then another thread is running this
     // worker and there is nothing further to do.

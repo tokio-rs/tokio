@@ -94,6 +94,60 @@ fn num_idle_blocking_threads_is_zero_after_shutdown() {
     );
 }
 
+/// A thread that replaces a worker in `block_in_place` is counted, even if the pool was already at `max_blocking_threads`.
+#[test]
+fn num_blocking_threads_block_in_place_full_pool() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let metrics = rt.metrics();
+    let wait_for = |threads: usize, idle: usize| {
+        let current = || {
+            (
+                metrics.num_blocking_threads(),
+                metrics.num_idle_blocking_threads(),
+            )
+        };
+        for _ in 0..1000 {
+            if current() == (threads, idle) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!((threads, idle), current());
+    };
+
+    let (blocking_tx, blocking_rx) = std::sync::mpsc::channel::<()>();
+    let blocking = rt.spawn_blocking(move || {
+        let _ = blocking_rx.recv();
+    });
+    wait_for(1, 0);
+
+    // The extra thread stays around for the second call.
+    for _ in 0..2 {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let task = rt.spawn(async move {
+            tokio::task::block_in_place(|| {
+                let _ = rx.recv();
+            });
+        });
+        wait_for(2, 0);
+
+        drop(tx);
+        rt.block_on(task).unwrap();
+        wait_for(2, 1);
+    }
+
+    drop(blocking_tx);
+    rt.block_on(blocking).unwrap();
+    drop(rt);
+    assert_eq!(0, metrics.num_blocking_threads());
+    assert_eq!(0, metrics.num_idle_blocking_threads());
+}
+
 #[test]
 fn blocking_queue_depth() {
     let rt = tokio::runtime::Builder::new_current_thread()

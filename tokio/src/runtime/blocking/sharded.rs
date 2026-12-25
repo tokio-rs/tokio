@@ -14,7 +14,7 @@
 //! and workers contend mostly on `1/NUM_SHARDS` of a shard lock each.
 
 use crate::loom::sync::atomic::{AtomicBool, AtomicUsize};
-use crate::loom::sync::{Condvar, Mutex};
+use crate::loom::sync::{Condvar, Mutex, MutexGuard};
 use crate::loom::thread;
 use crate::util::rand::{FastRand, RngSeed};
 
@@ -33,6 +33,10 @@ use crate::runtime::task;
 const NUM_SHARDS: usize = 16;
 #[cfg(loom)]
 const NUM_SHARDS: usize = 2;
+
+/// Index of an extra shard that only holds scheduler workers. It is always
+/// popped first, so that a worker never waits behind blocking tasks.
+const SCHEDULER_SHARD: usize = NUM_SHARDS;
 
 // Bound each worker's preference for one shard while retaining some locality.
 const TASKS_PER_SHARD: usize = 8;
@@ -100,7 +104,7 @@ struct Shard {
 }
 
 pub(super) struct ShardedImpl {
-    shards: [Mutex<Shard>; NUM_SHARDS],
+    shards: [Mutex<Shard>; NUM_SHARDS + 1],
     /// One bit per shard, set when that shard's queue is non-empty. Only
     /// updated while holding that shard's lock, so it is exact at every
     /// lock release; unlocked loads may be stale (see `pop`).
@@ -163,14 +167,13 @@ impl ShardedImpl {
         self.push_index.fetch_add(1, Ordering::Relaxed) % NUM_SHARDS
     }
 
-    /// Push a task onto one of the shards and return that shard's index, or
-    /// hand the task back if the chosen shard has been sealed for shutdown.
+    /// Push a task onto shard `index`, or hand the task back if that shard has
+    /// been sealed for shutdown.
     ///
     /// The queue-depth metric is incremented under the shard lock so that
     /// the pop that consumes this task (whose decrement is ordered after
     /// this lock's release) can never transiently wrap the counter.
-    fn push(&self, task: Task, metrics: &SpawnerMetrics) -> Result<usize, Task> {
-        let index = self.push_shard_index();
+    fn push(&self, index: usize, task: Task, metrics: &SpawnerMetrics) -> Result<(), Task> {
         let mut shard = self.shards[index].lock();
         if shard.sealed {
             return Err(task);
@@ -180,7 +183,7 @@ impl ShardedImpl {
         if shard.queue.len() == 1 {
             self.non_empty_mask.fetch_or(1 << index, Ordering::Relaxed);
         }
-        Ok(index)
+        Ok(())
     }
 
     /// Take back a task that `push` put in shard `index`, unless a worker
@@ -205,6 +208,12 @@ impl ShardedImpl {
             return None;
         }
 
+        if mask & (1 << SCHEDULER_SHARD) != 0 {
+            if let Some(task) = self.pop_shard(SCHEDULER_SHARD) {
+                return Some(task);
+            }
+        }
+
         for _ in 0..NUM_SHARDS {
             let index = cursor.current_shard();
             if mask & (1 << index) == 0 {
@@ -212,13 +221,8 @@ impl ShardedImpl {
                 continue;
             }
 
-            let mut shard = self.shards[index].lock();
-            match shard.queue.pop_front() {
+            match self.pop_shard(index) {
                 Some(task) => {
-                    if shard.queue.is_empty() {
-                        self.non_empty_mask
-                            .fetch_and(!(1 << index), Ordering::Relaxed);
-                    }
                     cursor.record_pop();
                     return Some(task);
                 }
@@ -229,14 +233,25 @@ impl ShardedImpl {
         None
     }
 
+    fn pop_shard(&self, index: usize) -> Option<Task> {
+        let mut shard = self.shards[index].lock();
+        let task = shard.queue.pop_front()?;
+        if shard.queue.is_empty() {
+            self.non_empty_mask
+                .fetch_and(!(1 << index), Ordering::Relaxed);
+        }
+        Some(task)
+    }
+
     /// Drain every shard, sealing each so that later pushes are rejected,
     /// and run-or-cancel the collected tasks. Called by workers during
     /// shutdown (and by `begin_shutdown` when there are no workers left to
     /// do it). Sealing is idempotent, so concurrent callers are fine.
     fn drain_and_seal(&self, metrics: &SpawnerMetrics, preferred_shard: usize) {
-        let start = preferred_shard % NUM_SHARDS;
-        for i in 0..NUM_SHARDS {
-            let index = (start + i) % NUM_SHARDS;
+        let num_shards = self.shards.len();
+        let start = preferred_shard % num_shards;
+        for i in 0..num_shards {
+            let index = (start + i) % num_shards;
             let tasks = {
                 let mut shard = self.shards[index].lock();
                 shard.sealed = true;
@@ -271,20 +286,33 @@ impl ShardedImpl {
         }
 
         let id = task.id();
+        let is_scheduler_worker = task.is_scheduler_worker();
 
-        // Push before taking `coord`, so spawners don't serialize on a
-        // pool-wide lock held across the queue operation.
-        let index = match self.push(task, metrics) {
-            Ok(index) => index,
-            Err(task) => {
-                // The shard was already drained and sealed for shutdown: reject
-                // the task, exactly as if the shutdown check above had caught it.
-                task.shutdown();
-                return Err(SpawnError::ShuttingDown);
-            }
+        // Push blocking tasks before taking `coord`, so spawners don't
+        // serialize on a pool-wide lock held across the queue operation.
+        // Scheduler workers are rare, and must be counted before the thread
+        // that runs them can finish, so take it first for those.
+        let mut coord = None;
+        let index = if is_scheduler_worker {
+            coord = Some(self.coord.lock());
+            SCHEDULER_SHARD
+        } else {
+            self.push_shard_index()
         };
 
-        let mut coord = self.coord.lock();
+        if let Err(task) = self.push(index, task, metrics) {
+            drop(coord);
+
+            // The shard was already drained and sealed for shutdown: reject
+            // the task, exactly as if the shutdown check above had caught it.
+            task.shutdown();
+            return Err(SpawnError::ShuttingDown);
+        }
+
+        let mut coord = coord.unwrap_or_else(|| self.coord.lock());
+        if is_scheduler_worker {
+            coord.thread_mgmt_state.scheduler_workers += 1;
+        }
 
         if coord.thread_mgmt_state.shutdown {
             // Shutdown raced with our push, but the push beat the seal, so
@@ -296,13 +324,17 @@ impl ShardedImpl {
 
         if metrics.num_idle_threads() == 0 {
             if let Err(e) = on_no_idle(&mut coord.thread_mgmt_state) {
-                drop(coord);
-
                 // The task is already queued, so take it back before reporting
                 // the failure; otherwise a later worker would run a task whose
                 // spawn failed. If a busy worker has already popped it, the
                 // task will run, so the spawn did succeed.
-                return match self.remove(index, id, metrics) {
+                let removed = self.remove(index, id, metrics);
+                if is_scheduler_worker && removed.is_some() {
+                    coord.thread_mgmt_state.scheduler_workers -= 1;
+                }
+                drop(coord);
+
+                return match removed {
                     Some(task) => {
                         task.shutdown();
                         Err(e)
@@ -324,6 +356,27 @@ impl ShardedImpl {
         Ok(())
     }
 
+    /// Run a task. Returns the `coord` guard if the task was a scheduler
+    /// worker and this thread is a spare now that it is done with it.
+    fn run_task(
+        &self,
+        task: Task,
+        metrics: &SpawnerMetrics,
+    ) -> Option<MutexGuard<'_, ShardedCoord>> {
+        let is_scheduler_worker = task.is_scheduler_worker();
+        task.run();
+
+        if !is_scheduler_worker {
+            return None;
+        }
+
+        let mut coord = self.coord.lock();
+        coord
+            .thread_mgmt_state
+            .scheduler_worker_finished(metrics)
+            .then_some(coord)
+    }
+
     /// Run a worker thread's main loop.
     pub(super) fn run_worker(
         &self,
@@ -334,16 +387,22 @@ impl ShardedImpl {
         let mut join_on_thread = None;
         let mut coord;
         let mut cursor = PopCursor::new(worker_thread_id);
+        let mut is_spare;
 
         'main: loop {
             // BUSY: run tasks without holding `coord`, so that spawners and
             // other workers are not blocked on this worker.
+            let mut spare_guard = None;
             while let Some(task) = self.pop(&mut cursor) {
                 metrics.dec_queue_depth();
-                task.run();
+                spare_guard = self.run_task(task, metrics);
+                if spare_guard.is_some() {
+                    break;
+                }
             }
 
-            coord = self.coord.lock();
+            is_spare = spare_guard.is_some();
+            coord = spare_guard.unwrap_or_else(|| self.coord.lock());
 
             // Re-check the shards under `coord` before going idle: a task
             // may have been pushed after the scan above, its spawner seeing
@@ -353,26 +412,48 @@ impl ShardedImpl {
             // mask bit) before its `coord` critical section, so the task is
             // visible here; one that decides later sees this worker counted
             // idle and claims it.
-            if let Some(task) = self.pop(&mut cursor) {
-                metrics.dec_queue_depth();
-                drop(coord);
-                task.run();
-                continue 'main;
+            //
+            // A spare leaves the tasks to the other threads.
+            if !is_spare {
+                if let Some(task) = self.pop(&mut cursor) {
+                    metrics.dec_queue_depth();
+                    drop(coord);
+                    match self.run_task(task, metrics) {
+                        Some(guard) => {
+                            coord = guard;
+                            is_spare = true;
+                        }
+                        None => continue 'main,
+                    }
+                }
             }
 
             // IDLE
-            metrics.inc_num_idle_threads();
+            let spare_condvar;
+            let condvar = if is_spare {
+                metrics.inc_num_spare_threads();
+                spare_condvar = coord.thread_mgmt_state.spare_condvar.clone();
+                &*spare_condvar
+            } else {
+                metrics.inc_num_idle_threads();
+                &self.condvar
+            };
 
             while !coord.thread_mgmt_state.shutdown {
-                let lock_result = self.condvar.wait_timeout(coord, keep_alive).unwrap();
+                let lock_result = condvar.wait_timeout(coord, keep_alive).unwrap();
 
                 coord = lock_result.0;
                 let timeout_result = lock_result.1;
 
-                if coord.num_notify != 0 {
+                let num_notify = if is_spare {
+                    &mut coord.thread_mgmt_state.num_notify_spare
+                } else {
+                    &mut coord.num_notify
+                };
+                if *num_notify != 0 {
                     // A legitimate wakeup; the spawner already decremented
-                    // `num_idle_threads` on this worker's behalf.
-                    coord.num_notify -= 1;
+                    // the number of idle threads on this worker's behalf.
+                    *num_notify -= 1;
                     drop(coord);
                     continue 'main;
                 }
@@ -402,14 +483,17 @@ impl ShardedImpl {
         // Thread exit
         metrics.dec_num_threads();
 
-        // Unlike `LockedImpl`, this worker is always counted in
-        // `num_idle_threads` here: both loop exits (timeout and shutdown)
-        // are reached after the IDLE transition without a spawner having
-        // claimed this worker.
-        let prev_idle = metrics.dec_num_idle_threads();
+        // Unlike `LockedImpl`, this worker is always counted as idle here:
+        // both loop exits (timeout and shutdown) are reached after the IDLE
+        // transition without a spawner having claimed this worker.
+        let prev_idle = if is_spare {
+            metrics.dec_num_spare_threads()
+        } else {
+            metrics.dec_num_idle_threads()
+        };
         assert_ne!(
             prev_idle, 0,
-            "`num_idle_threads` underflowed on thread exit"
+            "number of idle threads underflowed on thread exit"
         );
 
         if coord.thread_mgmt_state.shutdown && metrics.num_threads() == 0 {
@@ -454,7 +538,7 @@ mod tests {
     use crate::runtime::{task, Builder, Handle};
     use crate::util::trace::{blocking_task, SpawnMeta};
     use std::collections::HashMap;
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Arc};
     #[cfg(not(target_family = "wasm"))]
     const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -566,6 +650,10 @@ mod tests {
     // Control shard placement so fairness does not depend on the RNG or timing.
     fn drain_order(handle: &Handle, shards: &[usize], tasks: usize) -> Vec<(usize, usize)> {
         let queue = ShardedImpl::new(ThreadManagementState {
+            max_blocking_threads: 1,
+            scheduler_workers: 0,
+            num_notify_spare: 0,
+            spare_condvar: Arc::new(Condvar::new()),
             shutdown: false,
             shutdown_tx: None,
             last_exiting_thread: None,
@@ -663,6 +751,10 @@ mod tests {
     fn failed_spawn_does_not_leave_task_queued() {
         let rt = Builder::new_current_thread().build().unwrap();
         let queue = ShardedImpl::new(ThreadManagementState {
+            max_blocking_threads: 1,
+            scheduler_workers: 0,
+            num_notify_spare: 0,
+            spare_condvar: Arc::new(Condvar::new()),
             shutdown: false,
             shutdown_tx: None,
             last_exiting_thread: None,
