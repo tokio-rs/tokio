@@ -4,6 +4,7 @@ use loom::future::block_on;
 use loom::sync::Arc;
 use loom::thread;
 use std::future::poll_fn;
+use std::task::Poll;
 use tokio_test::assert_ok;
 
 #[test]
@@ -274,4 +275,28 @@ fn len_during_close_block_cap() {
 #[test]
 fn len_during_close_block_cap_plus_1() {
     len_during_close_helper(BLOCK_CAP + 1);
+}
+
+#[test]
+fn try_recv_does_not_consume_block_on_wakeup() {
+    loom::model(|| {
+        let (tx, mut rx) = mpsc::channel(16);
+        let th = thread::spawn(move || {
+            tx.try_send(()).unwrap();
+        });
+
+        let mut polled = false;
+        crate::future::block_on(poll_fn(|cx| {
+            if !polled {
+                polled = true;
+                cx.waker().wake_by_ref();
+                let _ = rx.try_recv();
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        }));
+
+        th.join().unwrap();
+    });
 }
