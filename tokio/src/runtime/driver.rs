@@ -181,6 +181,7 @@ cfg_io_driver! {
     }
 
     impl IoStack {
+        #[cfg(all(feature = "time", feature = "test-util"))]
         pub(crate) fn is_enabled(&self) -> bool {
             matches!(self, IoStack::Enabled(_))
         }
@@ -267,6 +268,7 @@ cfg_not_io_driver! {
         }
 
         /// This is not a "real" driver, so it is not considered enabled.
+        #[cfg(all(feature = "time", feature = "test-util"))]
         pub(crate) fn is_enabled(&self) -> bool {
             false
         }
