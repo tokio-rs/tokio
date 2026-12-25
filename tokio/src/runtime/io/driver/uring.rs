@@ -15,7 +15,7 @@ use std::{io, mem, task::Waker};
 /// Number of submission queue entries the ring is created with.
 ///
 /// The ring's mappings are page aligned, so the memory it costs is a step
-/// function of this value rather than a linear one. Measured on x86_64 with
+/// function of this value rather than a linear one. Measured on `x86_64` with
 /// 4 KiB pages, by summing the `anon_inode:[io_uring]` extents in
 /// `/proc/self/maps`:
 ///
