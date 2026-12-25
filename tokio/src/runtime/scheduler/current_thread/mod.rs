@@ -15,6 +15,7 @@ use crate::util::{waker_ref, RngSeedGenerator, Wake, WakerRef};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use std::task::Poll::{Pending, Ready};
 use std::task::Waker;
@@ -897,12 +898,32 @@ impl CoreGuard<'_> {
         // Remove `core` from `context` to pass into the closure.
         let core = context.core.borrow_mut().take().expect("core missing");
 
-        // Call the closure and place `core` back
-        let (core, ret) = context::set_scheduler(&self.context, || f(core, context));
+        // Call the closure and place `core` back.
+        let ret = context::set_scheduler(&self.context, || {
+            let res = panic::catch_unwind(AssertUnwindSafe(|| f(core, context)));
 
-        *context.core.borrow_mut() = Some(core);
+            let ret = match res {
+                Ok((core, ret)) => {
+                    *context.core.borrow_mut() = Some(core);
+                    Ok(ret)
+                }
+                Err(panic) => Err(panic),
+            };
 
-        ret
+            // Deliver any deferred wakes before leaving the scheduler context,
+            // including when `f` panicked (e.g., from a poll hook). Catching
+            // `f`'s panic ensures we are not actively unwinding during `wake`.
+            context.defer.wake();
+
+            ret
+        });
+
+        drop(self);
+
+        match ret {
+            Ok(ret) => ret,
+            Err(panic) => panic::resume_unwind(panic),
+        }
     }
 }
 

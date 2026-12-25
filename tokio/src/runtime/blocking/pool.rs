@@ -498,7 +498,24 @@ cfg_unstable_metrics! {
 // Tells whether the error when spawning a thread is temporary.
 #[inline]
 fn is_temporary_os_thread_error(error: &io::Error) -> bool {
-    matches!(error.kind(), io::ErrorKind::WouldBlock)
+    if matches!(error.kind(), io::ErrorKind::WouldBlock) {
+        return true;
+    }
+
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(1450) {
+        // Windows reports temporary resource exhaustion as ERROR_NO_SYSTEM_RESOURCES.
+        return true;
+    }
+
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(1455) {
+        // Windows reports a thread it cannot commit memory for, at the commit
+        // limit, as ERROR_COMMITMENT_LIMIT.
+        return true;
+    }
+
+    false
 }
 
 impl Inner {
