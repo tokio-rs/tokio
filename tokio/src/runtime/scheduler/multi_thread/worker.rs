@@ -109,9 +109,9 @@ pub(super) struct Worker {
     /// Used to hand-off a worker's core to another thread.
     core: AtomicCell<Core>,
 
-    /// Set while a `block_in_place` handoff of this worker is waiting for a
+    /// Set while a `block_in_place` hand-off of this worker is waiting for a
     /// thread. That thread runs whatever core it finds, so until it starts
-    /// another handoff isn't needed.
+    /// another hand-off isn't needed.
     handoff_pending: AtomicBool,
 }
 
