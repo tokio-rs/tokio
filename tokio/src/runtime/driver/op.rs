@@ -177,12 +177,29 @@ impl<T: Cancellable + Completable + Send> Future for Op<T> {
                 let entry = entry_opt.take().expect("Entry must be present");
                 let waker = cx.waker().clone();
 
-                let driver = this.handle.inner.driver().io();
-                // SAFETY: entry is valid for the entire duration of the operation
-                let result = unsafe { driver.register_op(entry, waker) };
+                // Record the slot right after the SQE is pushed and before any
+                // waker that runs after the push. A panic there unwinds before
+                // the match below, and `Drop` only cancels a `Polled` op.
+                let result = {
+                    let Op {
+                        handle,
+                        state,
+                        data: _,
+                    } = &mut *this;
+                    let driver = handle.inner.driver().io();
+                    // SAFETY: entry is valid for the entire duration of the operation
+                    unsafe {
+                        driver.register_op(entry, waker, |idx| {
+                            *state = State::Polled(idx);
+                        })
+                    }
+                };
 
                 match result {
-                    RegisterResult::Submitted(idx) => this.state = State::Polled(idx),
+                    RegisterResult::Submitted(idx) => {
+                        debug_assert!(matches!(this.state, State::Polled(got) if got == idx));
+                        this.state = State::Polled(idx);
+                    }
 
                     // The kernel never saw the entry, so the resources go back to
                     // the caller with the error.

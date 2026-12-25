@@ -138,7 +138,7 @@ fn register_op_keeps_entry_on_submit_failure() {
 
     let entry = opcode::Nop::new().build();
     // SAFETY: the no-op entry does not reference any buffer.
-    let res = unsafe { handle.register_op(entry, futures::task::noop_waker()) };
+    let res = unsafe { handle.register_op(entry, futures::task::noop_waker(), |_| {}) };
 
     // The entry was pushed before the submit failed, so the slot is kept and its
     // index handed back for the caller to cancel.
@@ -151,4 +151,108 @@ fn register_op_keeps_entry_on_submit_failure() {
     ));
 
     drop(broken);
+}
+
+// A full completion queue is drained while the next op is registered. If one of
+// those completion wakers panics, the new op has already queued its SQE. Drop
+// must cancel that slot; otherwise the op frees buffers the kernel may still
+// read. See #8777.
+#[cfg(panic = "unwind")]
+#[test]
+#[cfg_attr(miri, ignore)]
+fn dropped_op_cancels_when_register_waker_panics() {
+    use std::future::Future;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::task::{Context, Wake, Waker};
+
+    use crate::runtime::driver::op::Op;
+    use crate::runtime::Builder;
+
+    struct PanicWaker;
+
+    impl Wake for PanicWaker {
+        fn wake(self: Arc<Self>) {
+            panic!("completion waker panic");
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            panic!("completion waker panic");
+        }
+    }
+
+    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+
+    rt.block_on(async {
+        let handle = crate::runtime::Handle::current();
+        let io = handle.inner.driver().io();
+        let supported = match io.check_and_init(opcode::Nop::CODE).await {
+            Ok(supported) => supported,
+            Err(err) if unsupported_uring(&err) => return,
+            Err(err) => panic!("io_uring init failed: {err}"),
+        };
+        if !supported {
+            return;
+        }
+
+        let panic_waker = Waker::from(Arc::new(PanicWaker));
+        let noop = Waker::noop();
+        let mut submitted = 0usize;
+        loop {
+            let full = {
+                let mut guard = io.get_uring().lock();
+                let full = guard.ring_mut().completion().is_full();
+                full
+            };
+            if full {
+                break;
+            }
+            let waker = if submitted == 0 {
+                panic_waker.clone()
+            } else {
+                noop.clone()
+            };
+            let entry = opcode::Nop::new().build();
+            // SAFETY: a nop does not reference a buffer.
+            let res = unsafe { io.register_op(entry, waker, |_| {}) };
+            assert!(
+                matches!(res, RegisterResult::Submitted(_)),
+                "filling the completion queue failed after {submitted} nops"
+            );
+            submitted += 1;
+            assert!(submitted < 100_000, "completion queue never filled");
+        }
+
+        let indices_before: Vec<usize> = io
+            .get_uring()
+            .lock()
+            .ops
+            .iter()
+            .map(|(idx, _)| idx)
+            .collect();
+
+        let from =
+            std::env::temp_dir().join(format!("tokio-uring-panic-from-{}", std::process::id()));
+        let to = std::env::temp_dir().join(format!("tokio-uring-panic-to-{}", std::process::id()));
+        let mut op = Op::rename(&from, &to).expect("rename op");
+        let poll_result = catch_unwind(AssertUnwindSafe(|| {
+            let mut cx = Context::from_waker(noop);
+            let _ = Pin::new(&mut op).poll(&mut cx);
+        }));
+        assert!(
+            poll_result.is_err(),
+            "expected a completion waker to panic while registering"
+        );
+        drop(op);
+
+        let guard = io.get_uring().lock();
+        let cancelled = guard.ops.iter().any(|(idx, lifecycle)| {
+            !indices_before.contains(&idx) && matches!(lifecycle, Lifecycle::Cancelled(_))
+        });
+        assert!(
+            cancelled,
+            "op dropped without cancelling the queued submission"
+        );
+    });
 }
