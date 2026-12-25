@@ -281,7 +281,7 @@ impl Driver {
                 // also but this can be reduced using `IOSQE_ASYNC` flag
                 // and `SQPOLL` but both have trade-offs with cpu usage and added
                 // overhead
-                turn_uring(guard);
+                unsafe { turn_uring(guard) };
             }
         }
 
@@ -472,7 +472,7 @@ pub(super) unsafe fn dispatch_event(token: mio::Token, ready: Ready) {
     feature = "fs",
     target_os = "linux",
 ))]
-pub(crate) fn turn_uring(mut guard: crate::loom::sync::MutexGuard<'_, UringContext>) {
+pub(crate) unsafe fn turn_uring(mut guard: crate::loom::sync::MutexGuard<'_, UringContext>) {
     let ctx = &mut *guard;
     // before we dispatch completions, do we need to enter the kernel to submit
     // operations?
