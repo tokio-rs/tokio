@@ -99,7 +99,7 @@ use std::task::{Context, Poll, Waker};
     repr(align(64))
 )]
 pub(crate) struct ScheduledIo {
-    pub(super) linked_list_pointers: UnsafeCell<linked_list::Pointers<Self>>,
+    pub(super) linked_list_pointers: linked_list::Pointers<Self>,
 
     /// Packs the resource's readiness and I/O driver latest tick.
     readiness: AtomicUsize,
@@ -176,7 +176,7 @@ const SHUTDOWN: bit::Pack = TICK.then(1);
 impl Default for ScheduledIo {
     fn default() -> ScheduledIo {
         ScheduledIo {
-            linked_list_pointers: UnsafeCell::new(linked_list::Pointers::new()),
+            linked_list_pointers: linked_list::Pointers::new(),
             readiness: AtomicUsize::new(0),
             waiters: Mutex::new(Waiters::default()),
         }
