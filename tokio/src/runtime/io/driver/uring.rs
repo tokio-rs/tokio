@@ -12,7 +12,29 @@ use super::{Handle, TOKEN_WAKEUP};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::{io, mem, task::Waker};
 
-const DEFAULT_RING_SIZE: u32 = 256;
+/// Number of submission queue entries the ring is created with.
+///
+/// The ring's mappings are page aligned, so the memory it costs is a step
+/// function of this value rather than a linear one. Measured on `x86_64` with
+/// 4 KiB pages, by summing the `anon_inode:[io_uring]` extents in
+/// `/proc/self/maps`:
+///
+/// | entries | mapped |
+/// |---------|--------|
+/// | <= 64   | 8 KiB  |
+/// | 128     | 16 KiB |
+/// | 256     | 28 KiB |
+///
+/// 64 is therefore the deepest queue that still fits in the smallest possible
+/// mapping: dropping to 32 or 16 gives up queue depth and saves nothing.
+///
+/// Going shallower does not cost submission syscalls, because `register_op`
+/// submits every entry as soon as it is pushed instead of batching, so the
+/// number of `io_uring_enter` calls tracks the number of operations and not
+/// the depth of the queue. A queue that does fill up is not an error either:
+/// the push loop flushes to the kernel and retries, and completions are
+/// drained before the queue can overflow.
+const DEFAULT_RING_SIZE: u32 = 64;
 
 fn register_probe(uring: &IoUring, probe: &mut Probe) -> io::Result<()> {
     match uring.submitter().register_probe(probe) {
