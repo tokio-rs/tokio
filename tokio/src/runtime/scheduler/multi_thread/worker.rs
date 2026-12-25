@@ -505,7 +505,25 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
         // Once the blocking task is done executing, we will attempt to
         // steal the core back.
         let worker = cx.worker.clone();
-        runtime::spawn_blocking(move || run(worker));
+        let fn_size = size_of_val(&worker);
+        let rt = runtime::Handle::current();
+        let (_, result) = rt.inner.blocking_spawner().spawn_blocking_inner(
+            move || run(worker),
+            blocking::Mandatory::NonMandatory,
+            SpawnMeta::new_unnamed(fn_size),
+            &rt,
+        );
+        if let Err(blocking::SpawnError::NoThreads(e)) = result {
+            // No thread will run `run(worker)`, so take the core back before
+            // panicking. Otherwise the scheduler worker that called
+            // `block_in_place` loses its core and can never run another task.
+            let core = cx.worker.core.take();
+            let mut cx_core = cx.core.borrow_mut();
+            assert!(cx_core.is_none());
+            *cx_core = core;
+            drop(cx_core);
+            panic!("OS can't spawn worker thread: {e}");
+        }
         Ok(())
     })?;
     Ok((had_entered, take_core))
