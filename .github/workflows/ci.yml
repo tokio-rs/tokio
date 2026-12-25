@@ -1205,13 +1205,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install Rust ${{ env.rust_nightly }}
+      - name: Install Rust nightly-2026-08-17
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ env.rust_nightly }}
+          toolchain: nightly-2026-08-17
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz
+        run: cargo install --locked cargo-fuzz
       - name: Check /tokio/
         run: cargo fuzz check --all-features
         working-directory: tokio
