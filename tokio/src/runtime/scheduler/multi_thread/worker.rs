@@ -503,7 +503,7 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
         // First, move the core back into the worker's shared core slot.
         cx.worker.core.set(core);
 
-        // If the thread for an earlier handoff hasn't started yet, it will find
+        // If the thread for an earlier hand-off hasn't started yet, it will find
         // this core. This pairs with the swap in `run`.
         if cx.worker.handoff_pending.swap(true, AcqRel) {
             return Ok(());
