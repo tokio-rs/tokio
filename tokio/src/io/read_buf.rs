@@ -85,6 +85,30 @@ impl<'a> ReadBuf<'a> {
         unsafe { ReadBuf::uninit(&mut self.unfilled_mut()[..max]) }
     }
 
+    // Keep the limited borrow and the update of both parent cursors together.
+    #[cfg(feature = "io-util")]
+    pub(super) fn poll_read_limited(
+        &mut self,
+        limit: usize,
+        read: impl FnOnce(&mut ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>>,
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::task::{ready, Poll};
+
+        let mut view = self.take(limit);
+        let start = view.buf.as_ptr();
+        ready!(read(&mut view))?;
+        // A reader may replace the entire ReadBuf. Only accept progress on our slice.
+        assert_eq!(view.buf.as_ptr(), start);
+
+        let filled = view.filled;
+        let initialized = view.initialized;
+        // SAFETY: The view starts at our filled cursor and the reader initialized
+        // this prefix, which may extend beyond the bytes it actually filled.
+        unsafe { self.assume_init(initialized) };
+        self.advance(filled);
+        Poll::Ready(Ok(filled))
+    }
+
     /// Returns a shared reference to the initialized portion of the buffer.
     ///
     /// This includes the filled portion.
