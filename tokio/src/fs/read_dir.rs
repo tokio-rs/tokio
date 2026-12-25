@@ -67,6 +67,7 @@ pub struct ReadDir(State);
 enum State {
     Idle(Option<(VecDeque<io::Result<DirEntry>>, std::fs::ReadDir, bool)>),
     Pending(JoinHandle<(VecDeque<io::Result<DirEntry>>, std::fs::ReadDir, bool)>),
+    Done,
 }
 
 impl ReadDir {
@@ -118,8 +119,21 @@ impl ReadDir {
                     }));
                 }
                 State::Pending(ref mut rx) => {
-                    self.0 = State::Idle(Some(ready!(Pin::new(rx).poll(cx))?));
+                    let result = ready!(Pin::new(rx).poll(cx));
+
+                    if result.is_err() {
+                        // The blocking task failed (e.g. it panicked). The
+                        // handle's output has been consumed, so it must not
+                        // be polled again; move to the terminal state before
+                        // returning the error.
+                        self.0 = State::Done;
+                    }
+
+                    // On `Ok`, store the value and continue the loop. On
+                    // `Err`, `?` returns the error converted to `io::Error`.
+                    self.0 = State::Idle(Some(result?));
                 }
+                State::Done => return Poll::Ready(Ok(None)),
             }
         }
     }
@@ -353,5 +367,35 @@ impl DirEntry {
     #[cfg(unix)]
     pub(super) fn as_inner(&self) -> &std::fs::DirEntry {
         &self.std
+    }
+}
+
+#[cfg(test)]
+#[cfg(panic = "unwind")] // panic=abort builds cannot catch the panic
+mod tests {
+    use super::*;
+    use crate::fs::mocks::pool;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn poll_after_join_error_is_terminal() {
+        type Chunk = (VecDeque<io::Result<DirEntry>>, std::fs::ReadDir, bool);
+        let mut rd = ReadDir(State::Pending(spawn_blocking(|| -> Chunk {
+            panic!("blocking task failed");
+        })));
+
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(matches!(rd.poll_next_entry(&mut cx), Poll::Pending));
+        assert_eq!(pool::len(), 1);
+
+        // The blocking task panics, dropping the sender without a value.
+        let res = catch_unwind(AssertUnwindSafe(pool::run_one));
+        assert!(res.is_err());
+
+        assert!(matches!(rd.poll_next_entry(&mut cx), Poll::Ready(Err(_))));
+        // A consumed handle must not be polled again; the state is
+        // terminal, so further polls report end of stream.
+        assert!(matches!(rd.poll_next_entry(&mut cx), Poll::Ready(Ok(None))));
+        assert!(matches!(rd.poll_next_entry(&mut cx), Poll::Ready(Ok(None))));
     }
 }
