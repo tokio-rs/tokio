@@ -276,6 +276,11 @@ impl Driver {
 
                 // The turn submits pending io-uring operations
                 // and consumes completions operations that are complete
+                //
+                // the turn function might block because it submits the operation
+                // also but this can be reduced using `IOSQE_ASYNC` flag
+                // and `SQPOLL` but both have trade-offs with cpu usage and added
+                // overhead
                 turn_uring(guard);
             }
         }
@@ -449,6 +454,11 @@ pub(super) unsafe fn dispatch_event(token: mio::Token, ready: Ready) {
 
 // Called by the scheduler to consume/look for completion status for
 // submitted operations.
+//
+// The turn function might block because it submits the operation
+// also but this can be reduced using `IOSQE_ASYNC` flag
+// and `SQPOLL` but both have trade-offs with cpu usage and added
+// overhead
 //
 //
 // # Safety
