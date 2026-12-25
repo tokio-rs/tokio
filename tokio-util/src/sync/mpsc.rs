@@ -131,6 +131,11 @@ impl<T: Send> PollSender<T> {
     /// `Poll::Pending`, the current task is registered to be notified (via
     /// `cx.waker().wake_by_ref()`) when `poll_reserve` should be called again.
     ///
+    /// Once this method returns `Poll::Ready(Ok(()))`, the slot is reserved and the following call
+    /// to [`send_item`] will succeed, even if the channel is closed in the meantime.
+    ///
+    /// [`send_item`]: Self::send_item
+    ///
     /// # Errors
     ///
     /// If the channel is closed, an error will be returned.  This is a permanent state.
@@ -168,17 +173,20 @@ impl<T: Send> PollSender<T> {
 
     /// Sends an item to the channel.
     ///
-    /// Before calling `send_item`, `poll_reserve` must be called with a successful return
-    /// value of `Poll::Ready(Ok(()))`.
+    /// Before calling `send_item`, `poll_reserve` must return `Poll::Ready`.
+    ///
+    /// If `poll_reserve` returned `Poll::Ready(Ok(()))`, then a slot has been reserved and this
+    /// method always succeeds. The value is sent even if the channel was closed after the slot was
+    /// reserved, in which case the next call to `poll_reserve` reports that the channel is closed.
     ///
     /// # Errors
     ///
-    /// If the channel is closed, an error will be returned.  This is a permanent state.
+    /// If `poll_reserve` returned `Poll::Ready(Err(_))` because the channel is closed, this method
+    /// returns an error containing the value.  This is a permanent state.
     ///
     /// # Panics
     ///
-    /// If `poll_reserve` was not successfully called prior to calling `send_item`, then this method
-    /// will panic.
+    /// If `poll_reserve` has not returned `Poll::Ready`, then this method will panic.
     #[track_caller]
     pub fn send_item(&mut self, value: T) -> Result<(), PollSendError<T>> {
         let (result, next_state) = match self.take_state() {
