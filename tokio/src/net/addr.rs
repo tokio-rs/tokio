@@ -169,7 +169,6 @@ cfg_net! {
         type Future = sealed::MaybeReady;
 
         fn to_socket_addrs(&self, _: sealed::Internal) -> Self::Future {
-            use crate::blocking::spawn_blocking;
             use sealed::MaybeReady;
 
             // First check if the input parses as a socket address
@@ -179,12 +178,7 @@ cfg_net! {
                 return MaybeReady(sealed::State::Ready(Some(addr)));
             }
 
-            // Run DNS lookup on the blocking pool
-            let s = self.to_owned();
-
-            MaybeReady(sealed::State::Blocking(spawn_blocking(move || {
-                std::net::ToSocketAddrs::to_socket_addrs(&s)
-            })))
+            sealed::resolve_str(self)
         }
     }
 
@@ -197,7 +191,6 @@ cfg_net! {
         type Future = sealed::MaybeReady;
 
         fn to_socket_addrs(&self, _: sealed::Internal) -> Self::Future {
-            use crate::blocking::spawn_blocking;
             use sealed::MaybeReady;
 
             let (host, port) = *self;
@@ -217,11 +210,7 @@ cfg_net! {
                 return MaybeReady(sealed::State::Ready(Some(addr)));
             }
 
-            let host = host.to_owned();
-
-            MaybeReady(sealed::State::Blocking(spawn_blocking(move || {
-                std::net::ToSocketAddrs::to_socket_addrs(&(&host[..], port))
-            })))
+            sealed::resolve_host(host, port)
         }
     }
 
@@ -273,7 +262,9 @@ pub(crate) mod sealed {
     pub struct Internal;
 
     cfg_net! {
-        use crate::blocking::JoinHandle;
+        use crate::blocking::{spawn_blocking, JoinHandle};
+        #[cfg(all(tokio_unstable, feature = "rt", target_os = "emscripten", not(target_feature = "atomics")))]
+        use crate::net::emscripten_dns::Lookup;
 
         use std::option;
         use std::pin::Pin;
@@ -288,6 +279,39 @@ pub(crate) mod sealed {
         pub(super) enum State {
             Ready(Option<SocketAddr>),
             Blocking(JoinHandle<io::Result<vec::IntoIter<SocketAddr>>>),
+            #[cfg(all(tokio_unstable, feature = "rt", target_os = "emscripten", not(target_feature = "atomics")))]
+            Host(Lookup),
+        }
+
+        // A name is looked up on the blocking pool, except on Emscripten
+        // without threads under `tokio_unstable`, where the host resolves it
+        // (`net::emscripten_dns`).
+
+        /// Resolves a `host:port` string that is not a socket address.
+        pub(super) fn resolve_str(s: &str) -> MaybeReady {
+            // A port that does not parse is `std`'s error.
+            #[cfg(all(tokio_unstable, feature = "rt", target_os = "emscripten", not(target_feature = "atomics")))]
+            if let Some((host, Ok(port))) = s.rsplit_once(':').map(|(h, p)| (h, p.parse())) {
+                if let Some(lookup) = Lookup::start(host, port) {
+                    return MaybeReady(State::Host(lookup));
+                }
+            }
+            let s = s.to_owned();
+            MaybeReady(State::Blocking(spawn_blocking(move || {
+                std::net::ToSocketAddrs::to_socket_addrs(&s)
+            })))
+        }
+
+        /// Resolves a host that is not an IP address.
+        pub(super) fn resolve_host(host: &str, port: u16) -> MaybeReady {
+            #[cfg(all(tokio_unstable, feature = "rt", target_os = "emscripten", not(target_feature = "atomics")))]
+            if let Some(lookup) = Lookup::start(host, port) {
+                return MaybeReady(State::Host(lookup));
+            }
+            let host = host.to_owned();
+            MaybeReady(State::Blocking(spawn_blocking(move || {
+                std::net::ToSocketAddrs::to_socket_addrs(&(&host[..], port))
+            })))
         }
 
         #[doc(hidden)]
@@ -308,6 +332,12 @@ pub(crate) mod sealed {
                     }
                     State::Blocking(ref mut rx) => {
                         let res = ready!(Pin::new(rx).poll(cx))?.map(OneOrMore::More);
+
+                        Poll::Ready(res)
+                    }
+                    #[cfg(all(tokio_unstable, feature = "rt", target_os = "emscripten", not(target_feature = "atomics")))]
+                    State::Host(ref mut lookup) => {
+                        let res = ready!(Pin::new(lookup).poll(cx)).map(OneOrMore::More);
 
                         Poll::Ready(res)
                     }

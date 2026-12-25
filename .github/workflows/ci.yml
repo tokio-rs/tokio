@@ -21,6 +21,8 @@ env:
   rust_miri_nightly: nightly-2026-08-17
   rust_emscripten_nightly: nightly-2026-08-17
   emsdk_version: '7.0.0'
+  # An emscripten-releases build of Emscripten 3619a4ccc0ca.
+  emsdk_main_version: de77a304c2ec41611340552750bceac25b2fa00d
   rust_clippy: '1.95'
   # When updating this, also update:
   # - README.md
@@ -1338,20 +1340,6 @@ jobs:
           CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER: node
           RUSTFLAGS: "-Dwarnings -Clink-args=-sALLOW_MEMORY_GROWTH=1 -Clink-args=-sEXIT_RUNTIME=1 -Clink-args=-sSTACK_SIZE=1048576"
 
-      - name: Test the tokio event loop for emscripten (JSPI)
-        run: cargo test -p tokio --target wasm32-unknown-emscripten --features "rt,time,sync,macros,net" --test rt_emscripten_event_loop
-        working-directory: tokio
-        env:
-          CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER: node
-          RUSTFLAGS: "-Dwarnings --cfg tokio_unstable -Clink-args=-sALLOW_MEMORY_GROWTH=1 -Clink-args=-sEXIT_RUNTIME=1 -Clink-args=-sJSPI -Clink-args=-sSTACK_SIZE=1048576 -Clink-args=-sMODULARIZE=instance -Clink-args=-sAUTO_INIT -Clink-args=-Wno-experimental -Clink-args=-sNODERAWSOCKETS -Clink-args=-sNODERAWFS"
-
-      - name: Test the tokio event loop for emscripten (non-JSPI)
-        run: cargo test -p tokio --target wasm32-unknown-emscripten --features "rt,time,sync,macros" --test rt_emscripten_event_loop
-        working-directory: tokio
-        env:
-          CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER: node
-          RUSTFLAGS: "-Dwarnings --cfg tokio_unstable -Clink-args=-sALLOW_MEMORY_GROWTH=1 -Clink-args=-sEXIT_RUNTIME=1 -Clink-args=-sSTACK_SIZE=1048576"
-
       - name: Install Rust ${{ env.rust_emscripten_nightly }}
         uses: dtolnay/rust-toolchain@nightly
         with:
@@ -1365,6 +1353,30 @@ jobs:
         env:
           CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER: node
           RUSTFLAGS: "-Dwarnings -Ctarget-feature=+atomics,+bulk-memory,+mutable-globals -Clink-args=-pthread -Clink-args=-sPTHREAD_POOL_SIZE=8 -Clink-args=-sPROXY_TO_PTHREAD -Clink-args=-sINITIAL_MEMORY=134217728 -Clink-args=-sEXIT_RUNTIME=1 -Clink-args=-sSTACK_SIZE=1048576 -Clink-args=-sNODERAWSOCKETS -Clink-args=-sNODERAWFS"
+
+      # TEMPORARY: a name lookup in an event loop's tick links
+      # `emscripten_dns_lookup_promise` (emscripten-core/emscripten#27881),
+      # which is not yet released, so the event loop tests run on a pinned
+      # build of Emscripten's main branch.
+      - name: Install Emscripten main
+        uses: emscripten-core/setup-emsdk@v16
+        with:
+          version: ${{ env.emsdk_main_version }}
+          emsdk-version: main
+
+      - name: Test the tokio event loop for emscripten (JSPI)
+        run: cargo test -p tokio --target wasm32-unknown-emscripten --features "rt,time,sync,macros,net" --test rt_emscripten_event_loop
+        working-directory: tokio
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER: node
+          RUSTFLAGS: "-Dwarnings --cfg tokio_unstable -Clink-args=-sALLOW_MEMORY_GROWTH=1 -Clink-args=-sEXIT_RUNTIME=1 -Clink-args=-sJSPI -Clink-args=-sSTACK_SIZE=1048576 -Clink-args=-sMODULARIZE=instance -Clink-args=-sAUTO_INIT -Clink-args=-Wno-experimental -Clink-args=-sNODERAWSOCKETS -Clink-args=-sNODERAWFS"
+
+      - name: Test the tokio event loop for emscripten (non-JSPI)
+        run: cargo test -p tokio --target wasm32-unknown-emscripten --features "rt,time,sync,macros,net" --test rt_emscripten_event_loop
+        working-directory: tokio
+        env:
+          CARGO_TARGET_WASM32_UNKNOWN_EMSCRIPTEN_RUNNER: node
+          RUSTFLAGS: "-Dwarnings --cfg tokio_unstable -Clink-args=-sALLOW_MEMORY_GROWTH=1 -Clink-args=-sEXIT_RUNTIME=1 -Clink-args=-sSTACK_SIZE=1048576"
 
   check-external-types:
     name: check-external-types (${{ matrix.os }})
