@@ -491,6 +491,15 @@ impl File {
     ///
     /// Use `File::try_into_std` to attempt conversion immediately.
     ///
+    /// If a read was cancelled after it started, for example by `select!` or
+    /// `timeout`, the data it already read is held in a buffer inside this
+    /// `File` and is discarded by this method, so the cursor of the returned
+    /// file is past that data. To keep it, call [`stream_position`] before
+    /// converting, which moves the cursor back to just after the last byte
+    /// that was returned.
+    ///
+    /// [`stream_position`]: fn@crate::io::AsyncSeekExt::stream_position
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -508,6 +517,9 @@ impl File {
     }
 
     /// Tries to immediately destructure `File` into a [`std::fs::File`].
+    ///
+    /// Data read ahead by a cancelled read is discarded, as described in
+    /// [`File::into_std`].
     ///
     /// # Errors
     ///
