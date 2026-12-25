@@ -185,6 +185,42 @@ pin_project! {
 }
 
 impl<T> Timeout<T> {
+    /// Changes the deadline of this timeout without restarting the inner future.
+    ///
+    /// Use [`Pin::as_mut`] to reset a pinned timeout and then continue polling it.
+    /// If the original duration overflowed [`Instant`], the new timer is
+    /// registered the next time the timeout is polled.
+    ///
+    /// # Panics
+    ///
+    /// If the original duration overflowed [`Instant`], this method panics
+    /// unless called from a Tokio runtime with time enabled.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::future::pending;
+    /// use tokio::time::{timeout, Duration, Instant};
+    ///
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() {
+    /// let timeout = timeout(Duration::from_millis(10), pending::<()>());
+    /// tokio::pin!(timeout);
+    ///
+    /// timeout.as_mut().reset(Instant::now() + Duration::from_millis(20));
+    /// assert!(timeout.await.is_err());
+    /// # }
+    /// ```
+    #[track_caller]
+    pub fn reset(self: Pin<&mut Self>, deadline: Instant) {
+        let mut delay = self.project().delay;
+        if let Some(delay) = delay.as_mut().as_pin_mut() {
+            delay.reset(deadline);
+        } else {
+            delay.set(Some(Sleep::new_timeout(deadline, trace::caller_location())));
+        }
+    }
+
     /// Gets a reference to the underlying value in this timeout.
     pub fn get_ref(&self) -> &T {
         &self.value
@@ -247,5 +283,37 @@ fn poll_delay(
         coop::with_unconstrained(delay_poll)
     } else {
         delay_poll()
+    }
+}
+
+#[cfg(all(test, feature = "test-util", not(loom)))]
+mod tests {
+    use super::*;
+    use std::future::pending;
+    use std::task::Waker;
+
+    #[test]
+    fn reset_installs_missing_delay() {
+        let rt = crate::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let mut timeout = std::pin::pin!(Timeout {
+                value: pending::<()>(),
+                delay: None,
+            });
+            let mut cx = task::Context::from_waker(Waker::noop());
+            assert!(timeout.as_mut().poll(&mut cx).is_pending());
+
+            let deadline = Instant::now() + Duration::from_millis(10);
+            timeout.as_mut().reset(deadline);
+            assert!(timeout.as_mut().poll(&mut cx).is_pending());
+
+            crate::time::advance(Duration::from_millis(11)).await;
+            assert!(matches!(timeout.poll(&mut cx), Poll::Ready(Err(_))));
+        });
     }
 }
