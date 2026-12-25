@@ -1203,3 +1203,68 @@ fn drop_guard_block_in_place_sleep_on_shutdown() {
         );
     }
 }
+
+#[cfg(not(miri))]
+#[test]
+fn block_in_place_after_blocking_pool_shutdown_wakes_io() {
+    use std::sync::Condvar;
+    use std::time::Duration;
+
+    let rt = runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = rt.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+    let started = Arc::new((Mutex::new(false), Condvar::new()));
+    let proceed = Arc::new((Mutex::new(false), Condvar::new()));
+    let (res_tx, res_rx) = mpsc::channel();
+
+    let started2 = started.clone();
+    let proceed2 = proceed.clone();
+    rt.spawn(async move {
+        {
+            let (lock, cv) = &*started2;
+            *lock.lock().unwrap() = true;
+            cv.notify_one();
+        }
+        {
+            let (lock, cv) = &*proceed2;
+            let mut go = lock.lock().unwrap();
+            while !*go {
+                go = cv.wait(go).unwrap();
+            }
+        }
+        // Runs after `shutdown_background()` has closed the blocking pool, so
+        // `block_in_place` cannot spawn a replacement worker.
+        let res = tokio::task::block_in_place(|| {
+            runtime::Handle::current().block_on(async move { listener.accept().await.map(|_| ()) })
+        });
+        let _ = res_tx.send(res);
+    });
+
+    {
+        let (lock, cv) = &*started;
+        let mut ready = lock.lock().unwrap();
+        while !*ready {
+            ready = cv.wait(ready).unwrap();
+        }
+    }
+
+    rt.shutdown_background();
+
+    {
+        let (lock, cv) = &*proceed;
+        *lock.lock().unwrap() = true;
+        cv.notify_one();
+    }
+
+    let err = res_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("block_in_place after blocking pool shutdown hung on I/O")
+        .unwrap_err();
+    assert!(
+        runtime::is_rt_shutdown_err(&err),
+        "unexpected error: {err:?}"
+    );
+}

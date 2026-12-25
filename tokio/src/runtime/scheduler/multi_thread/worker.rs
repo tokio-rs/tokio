@@ -146,6 +146,9 @@ struct Core {
     /// True if the scheduler is being shutdown
     is_shutdown: bool,
 
+    /// True once this core has decremented `Shared::remaining_workers`.
+    driver_released: bool,
+
     /// True if the scheduler is being traced
     is_traced: bool,
 
@@ -312,6 +315,7 @@ pub(super) fn create(
             time_context: time_alt::LocalContext::new(),
             is_searching: false,
             is_shutdown: false,
+            driver_released: false,
             is_traced: false,
             enable_eager_driver_handoff: config.enable_eager_driver_handoff,
             had_driver: park::HadDriver::No,
@@ -514,7 +518,30 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
         // Once the blocking task is done executing, we will attempt to
         // steal the core back.
         let worker = cx.worker.clone();
-        runtime::spawn_blocking(move || run(worker));
+        let handle = runtime::Handle::current();
+        let fn_size = size_of_val(&worker);
+        let (_, result) = handle.inner.blocking_spawner().spawn_blocking_inner(
+            move || run(worker),
+            blocking::Mandatory::NonMandatory,
+            SpawnMeta::new_unnamed(fn_size),
+            &handle,
+        );
+        match result {
+            Ok(()) => {}
+            Err(blocking::SpawnError::ShuttingDown) => {
+                // No replacement thread will run this core. Mark it shut down
+                // and release its driver slot before blocking in `f`, or
+                // `remaining_workers` will never reach zero and driver shutdown
+                // will never run.
+                let mut core = cx.worker.core.take().expect("core missing");
+                core.is_shutdown = true;
+                core.release_driver(&cx.worker.handle);
+                cx.worker.core.set(core);
+            }
+            Err(blocking::SpawnError::NoThreads(e)) => {
+                panic!("OS can't spawn worker thread: {e}");
+            }
+        }
         Ok(())
     })?;
     Ok((had_entered, take_core))
@@ -670,23 +697,7 @@ impl Context {
             }
         }
 
-        // Once all workers have exited the scheduling loop, no worker will
-        // poll the resource drivers again. Shut them down before entering
-        // `pre_shutdown` so task destructors waiting on driver futures via
-        // `block_in_place` + `Handle::current().block_on` do not hang.
-        if self
-            .worker
-            .handle
-            .shared
-            .remaining_workers
-            .fetch_sub(1, Ordering::AcqRel)
-            == 1
-        {
-            core.park
-                .as_mut()
-                .expect("park missing")
-                .shutdown(&self.worker.handle.driver);
-        }
+        core.release_driver(&self.worker.handle);
 
         core.pre_shutdown(&self.worker);
         // Signal shutdown
@@ -1314,6 +1325,28 @@ impl Core {
         if !self.is_traced {
             // Check if the worker should be tracing.
             self.is_traced = worker.handle.shared.trace_status.trace_requested();
+        }
+    }
+
+    /// Marks this core as having exited the scheduling loop and shuts down the
+    /// resource drivers once every worker has done so, so task destructors
+    /// waiting on driver futures in `pre_shutdown` cannot hang.
+    fn release_driver(&mut self, handle: &Handle) {
+        if self.driver_released {
+            return;
+        }
+        self.driver_released = true;
+
+        if handle
+            .shared
+            .remaining_workers
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.park
+                .as_mut()
+                .expect("park missing")
+                .shutdown(&handle.driver);
         }
     }
 
