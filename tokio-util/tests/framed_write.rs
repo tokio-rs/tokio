@@ -210,3 +210,56 @@ impl AsyncWrite for Mock {
         unimplemented!()
     }
 }
+
+// A writer whose shutdown is `Pending` once (backpressure while writing a
+// trailer) and which must never be flushed. `poll_close` drains the buffer
+// and polls the shutdown to completion without flushing.
+struct FlushAfterShutdownWriter {
+    shutdown_polls: usize,
+    written: Vec<u8>,
+}
+
+impl AsyncWrite for FlushAfterShutdownWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.written.extend_from_slice(buf);
+        Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        panic!("flush should not be called")
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.shutdown_polls += 1;
+        if self.shutdown_polls == 1 {
+            cx.waker().wake_by_ref();
+            Pending
+        } else {
+            Ready(Ok(()))
+        }
+    }
+}
+
+#[test]
+fn close_resumes_shutdown_without_flushing_again() {
+    let mut task = task::spawn(());
+    let writer = FlushAfterShutdownWriter {
+        shutdown_polls: 0,
+        written: Vec::new(),
+    };
+    let mut framed = FramedWrite::new(writer, U32Encoder);
+
+    task.enter(|cx, _| {
+        // Buffer a frame first: its bytes must be written out before the
+        // inner writer is shut down.
+        pin!(framed).start_send(0x0102_0304).unwrap();
+        assert!(pin!(framed).poll_close(cx).is_pending());
+        assert!(assert_ready!(pin!(framed).poll_close(cx)).is_ok());
+        assert_eq!(2, framed.get_ref().shutdown_polls);
+        assert_eq!(&[1, 2, 3, 4], &framed.get_ref().written[..]);
+    });
+}
