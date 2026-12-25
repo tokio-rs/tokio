@@ -1132,11 +1132,13 @@ impl<T> Sender<T> {
     /// get a [`Permit`] and then call [`Permit::send`]. This function is similar to
     /// [`try_reserve_many`] except it waits for the slots to become available.
     ///
-    /// If the channel is closed, the function returns a [`SendError`].
+    /// If the channel is closed, or if `n` is greater than [`max_capacity`], the function
+    /// returns a [`SendError`].
     ///
     /// Dropping [`PermitIterator`] without consuming it entirely releases the remaining
     /// permits back to the channel.
     ///
+    /// [`max_capacity`]: Sender::max_capacity
     /// [`PermitIterator`]: PermitIterator
     /// [`Permit`]: Permit
     /// [`send`]: Permit::send
@@ -1174,6 +1176,9 @@ impl<T> Sender<T> {
     /// // The value sent on the permit is received
     /// assert_eq!(rx.recv().await.unwrap(), 456);
     /// assert_eq!(rx.recv().await.unwrap(), 457);
+    ///
+    /// // Trying to reserve more than the channel capacity will return an error
+    /// assert!(tx.reserve_many(3).await.is_err());
     /// # }
     /// ```
     pub async fn reserve_many(&self, n: usize) -> Result<PermitIterator<'_, T>, SendError<()>> {
