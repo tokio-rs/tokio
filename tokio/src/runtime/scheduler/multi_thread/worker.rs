@@ -15,7 +15,11 @@
 //!     Core::maintenance by checking whether the inject queue is closed.
 //!     The `Core::is_shutdown` flag is set to true.
 //!
-//!  3. The worker thread calls `pre_shutdown` in parallel. Here, the worker
+//!  3. Each worker thread exits the scheduling loop. Once all workers have
+//!     exited, the last one shuts down the resource drivers so task
+//!     destructors waiting on driver futures cannot hang.
+//!
+//!  4. The worker thread calls `pre_shutdown` in parallel. Here, the worker
 //!     will keep removing tasks from `OwnedTasks` until it is empty. No new
 //!     tasks can be pushed to the `OwnedTasks` during or after this step as it
 //!     was closed in step 1.
@@ -56,6 +60,7 @@
 //! the inject queue indefinitely. This would be a ref-count cycle and a memory
 //! leak.
 
+use crate::loom::sync::atomic::{AtomicUsize, Ordering};
 use crate::loom::sync::{Arc, Mutex};
 use crate::runtime;
 use crate::runtime::scheduler::multi_thread::{
@@ -196,6 +201,9 @@ pub(crate) struct Shared {
     #[allow(clippy::vec_box)] // we're moving an already-boxed value
     shutdown_cores: Mutex<Vec<Box<Core>>>,
 
+    /// Number of workers that have not yet exited the scheduling loop.
+    remaining_workers: AtomicUsize,
+
     /// The number of cores that have observed the trace signal.
     pub(super) trace_status: TraceStatus,
 
@@ -335,6 +343,7 @@ pub(super) fn create(
                 inject_timers: Vec::new(),
             }),
             shutdown_cores: Mutex::new(vec![]),
+            remaining_workers: AtomicUsize::new(size),
             trace_status: TraceStatus::new(remotes_len),
             config,
             scheduler_metrics: SchedulerMetrics::new(),
@@ -659,6 +668,24 @@ impl Context {
                     );
                 }
             }
+        }
+
+        // Once all workers have exited the scheduling loop, no worker will
+        // poll the resource drivers again. Shut them down before entering
+        // `pre_shutdown` so task destructors waiting on driver futures via
+        // `block_in_place` + `Handle::current().block_on` do not hang.
+        if self
+            .worker
+            .handle
+            .shared
+            .remaining_workers
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            core.park
+                .as_mut()
+                .expect("park missing")
+                .shutdown(&self.worker.handle.driver);
         }
 
         core.pre_shutdown(&self.worker);
