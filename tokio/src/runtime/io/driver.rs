@@ -271,20 +271,12 @@ impl Driver {
             target_os = "linux",
         ))]
         {
-            let mut guard = handle.get_uring().lock();
-            let ctx = &mut *guard;
-            ctx.dispatch_completions();
+            if handle.uring_probe.get().is_some_and(Option::is_some) {
+                let guard = handle.get_uring().lock();
 
-            // There might be some cases where the CQ overflows, so we need to flush
-            // the remaining buffered CQEs.
-            while ctx
-                .uring
-                .as_mut()
-                .is_some_and(|uring| uring.submission().cq_overflow())
-            {
-                ctx.submit()
-                    .expect("failed to flush io_uring completion queue overflow");
-                ctx.dispatch_completions();
+                // The turn submits pending io-uring operations
+                // and consumes completions operations that are complete
+                turn_uring(guard);
             }
         }
 
@@ -453,6 +445,61 @@ pub(super) unsafe fn dispatch_event(token: mio::Token, ready: Ready) {
 
     io.set_readiness(Tick::Set, |curr| curr | ready);
     io.wake(ready);
+}
+
+// Called by the scheduler to consume/look for completion status for
+// submitted operations.
+//
+//
+// # Safety
+//
+// A lock on the `UringContext` needs to be held before calling this
+// method as its submits and consumes completions together.
+#[cfg(all(
+    tokio_unstable,
+    feature = "io-uring",
+    feature = "rt",
+    feature = "fs",
+    target_os = "linux",
+))]
+pub(crate) fn turn_uring(mut guard: crate::loom::sync::MutexGuard<'_, UringContext>) {
+    let ctx = &mut *guard;
+    // before we dispatch completions, do we need to enter the kernel to submit
+    // operations?
+    let mut needs_flush = false;
+
+    {
+        let sq = ctx.ring_mut().submission();
+
+        if !sq.is_empty() {
+            // if submission q has entries, we need to flush them
+            // some operations can complete immediately
+            needs_flush = true;
+        }
+    }
+
+    // PANIC: submiting in a loop with retries should not error when user has submitted
+    // operations in the slab
+    if needs_flush {
+        ctx.submit()
+            .expect("failed to flush io_uring completion queue overflow");
+    }
+
+    ctx.dispatch_completions();
+
+    // There might be some cases where the CQ overflows, so we need to flush
+    // the remaining buffered CQEs.
+    while ctx
+        .uring
+        .as_mut()
+        .is_some_and(|uring| uring.submission().cq_overflow())
+    {
+        // PANIC: we risk losing cqe if there's a cq overflow
+        ctx.submit()
+            .expect("failed to flush io_uring completion queue overflow");
+
+        ctx.dispatch_completions();
+    }
 }
 
 impl fmt::Debug for Handle {
