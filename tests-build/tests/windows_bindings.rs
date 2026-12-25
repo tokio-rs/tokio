@@ -16,6 +16,7 @@ fn generate_windows_bindings() {
             "CreateNamedPipeW",
             "DUPLICATE_SAME_ACCESS",
             "DuplicateHandle",
+            "ERROR_PIPE_NOT_CONNECTED",
             "FILE_FLAG_FIRST_PIPE_INSTANCE",
             "FILE_FLAG_OVERLAPPED",
             "GENERIC_READ",
