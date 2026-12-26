@@ -8,7 +8,7 @@
     not(all(target_os = "wasi", target_env = "p1")),
 ))]
 
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::try_join;
 use tokio_test::task;
@@ -16,8 +16,8 @@ use tokio_test::{assert_ok, assert_pending, assert_ready_ok};
 
 use futures::task::noop_waker_ref;
 use std::future::{poll_fn, Future};
-use std::io::{self, IoSlice};
-use std::pin::{pin, Pin};
+use std::io;
+use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -443,6 +443,10 @@ async fn write_closed() {
 #[tokio::test]
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn short_vectored_write_clears_readiness() {
+    use std::io::IoSlice;
+    use std::pin::Pin;
+    use tokio::io::AsyncWrite;
+
     let (mut client, _server) = create_pair().await;
     client.writable().await.unwrap();
 
