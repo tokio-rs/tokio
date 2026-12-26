@@ -291,7 +291,16 @@ impl RawTask {
         unsafe { (vtable.drop_abort_handle)(self.ptr) }
     }
 
-    pub(super) fn shutdown(self) {
+    /// Forcibly shuts down the task.
+    ///
+    /// # Safety
+    ///
+    /// - The caller must own a valid reference count to the task, as this
+    ///   method consumes one reference count.
+    /// - If the task's future is not `Send`, this must only be called from the
+    ///   thread that owns the task, because `shutdown` may drop the future
+    ///   synchronously on the calling thread.
+    pub(super) unsafe fn shutdown(self) {
         let vtable = self.header().vtable;
         unsafe { (vtable.shutdown)(self.ptr) }
     }
