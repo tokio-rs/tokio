@@ -8,7 +8,7 @@
     not(all(target_os = "wasi", target_env = "p1")),
 ))]
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::try_join;
 use tokio_test::task;
@@ -16,8 +16,8 @@ use tokio_test::{assert_ok, assert_pending, assert_ready_ok};
 
 use futures::task::noop_waker_ref;
 use std::future::{poll_fn, Future};
-use std::io;
-use std::pin::pin;
+use std::io::{self, IoSlice};
+use std::pin::{pin, Pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -437,6 +437,27 @@ async fn write_closed() {
     let ready_event = assert_ok!(ready_fut.await);
 
     assert!(!ready_event.is_write_closed());
+}
+
+// Only epoll and kqueue report a new event once there is room again.
+#[tokio::test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn short_vectored_write_clears_readiness() {
+    let (mut client, _server) = create_pair().await;
+    client.writable().await.unwrap();
+
+    let buf = vec![0; 1 << 20];
+    let bufs = [IoSlice::new(&buf), IoSlice::new(&buf)];
+    let mut cx = Context::from_waker(noop_waker_ref());
+
+    // Not yielding keeps the I/O driver from setting the readiness again.
+    loop {
+        let n = assert_ready_ok!(Pin::new(&mut client).poll_write_vectored(&mut cx, &bufs));
+        if n < 2 * buf.len() {
+            break;
+        }
+    }
+    assert_pending!(client.poll_write_ready(&mut cx));
 }
 
 /// Polls `fut` with a waker whose `Drop` polls readiness on `stream`, then

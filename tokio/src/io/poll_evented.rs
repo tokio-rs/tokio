@@ -264,10 +264,20 @@ feature! {
         {
             use std::io::Write;
 
+            self.poll_write_inner(cx, buf.len(), || self.io.as_ref().unwrap().write(buf))
+        }
+
+        /// `len` must not exceed the number of bytes that `write` attempts to write.
+        fn poll_write_inner(
+            &self,
+            cx: &mut Context<'_>,
+            len: usize,
+            mut write: impl FnMut() -> io::Result<usize>,
+        ) -> Poll<io::Result<usize>> {
             loop {
                 let evt = ready!(self.registration.poll_write_ready(cx))?;
 
-                match self.io.as_ref().unwrap().write(buf) {
+                match write() {
                     Ok(n) => {
                         // if we write only part of our buffer, this is sufficient on unix to show
                         // that the socket buffer is full.  Unfortunately this assumption
@@ -293,7 +303,7 @@ feature! {
                                 target_os = "visionos",
                                 target_os = "watchos",
                             )
-                        )) && short_io_clears_readiness(n, buf.len())
+                        )) && short_io_clears_readiness(n, len)
                         {
                             self.registration.clear_readiness(evt);
                         }
@@ -318,7 +328,10 @@ feature! {
             &'a E: io::Write + 'a,
         {
             use std::io::Write;
-            self.registration.poll_write_io(cx, || self.io.as_ref().unwrap().write_vectored(bufs))
+
+            // A single call may write only the first `IOV_MAX` buffers, which is at least 16.
+            let len = bufs.iter().take(16).map(|buf| buf.len()).sum();
+            self.poll_write_inner(cx, len, || self.io.as_ref().unwrap().write_vectored(bufs))
         }
     }
 
