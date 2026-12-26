@@ -1139,6 +1139,7 @@ async fn drop_consumed_value_outside_lock() {
 }
 
 #[test]
+#[cfg(panic = "unwind")]
 #[cfg(not(target_family = "wasm"))] // wasm currently doesn't support unwinding
 fn panic_in_evicted_value_drop_still_notifies() {
     use std::panic::{self, AssertUnwindSafe};
