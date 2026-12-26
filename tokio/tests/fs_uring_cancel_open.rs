@@ -15,15 +15,19 @@ use std::task::Poll;
 use tempfile::NamedTempFile;
 use tokio_test::assert_pending;
 
-use crate::support::io_uring::{assert_fds_are_not_leaking, io_uring_supported};
+use crate::support::io_uring::{assert_fds_are_not_leaking, io_uring_supported, uring_rt};
 
 mod support {
     pub(crate) mod io_uring;
 }
 
 // see: https://github.com/tokio-rs/tokio/issues/7979
-#[tokio::test]
-async fn file_descriptors_are_closed_when_cancelling_open_op() {
+#[test]
+fn file_descriptors_are_closed_when_cancelling_open_op() {
+    uring_rt().block_on(file_descriptors_are_closed_when_cancelling_open_op_body());
+}
+
+async fn file_descriptors_are_closed_when_cancelling_open_op_body() {
     if !io_uring_supported() {
         return;
     }

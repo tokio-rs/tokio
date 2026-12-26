@@ -21,7 +21,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinSet;
 use tokio_test::assert_pending;
 
-use crate::support::io_uring::uring_fs_op_in_use;
+use crate::support::io_uring::{uring_fs_op_in_use, uring_rt, EnableIoUringIfSupported};
 
 mod support {
     pub(crate) mod io_uring;
@@ -32,13 +32,20 @@ fn multi_rt(n: usize) -> Box<dyn Fn() -> Runtime> {
         Builder::new_multi_thread()
             .worker_threads(n)
             .enable_all()
+            .enable_io_uring_if_supported()
             .build()
             .unwrap()
     })
 }
 
 fn current_rt() -> Box<dyn Fn() -> Runtime> {
-    Box::new(|| Builder::new_current_thread().enable_all().build().unwrap())
+    Box::new(|| {
+        Builder::new_current_thread()
+            .enable_all()
+            .enable_io_uring_if_supported()
+            .build()
+            .unwrap()
+    })
 }
 
 fn rt_combinations() -> Vec<Box<dyn Fn() -> Runtime>> {
@@ -125,8 +132,12 @@ fn read_many_files() {
     }
 }
 
-#[tokio::test]
-async fn read_small_large_files() {
+#[test]
+fn read_small_large_files() {
+    uring_rt().block_on(read_small_large_files_body());
+}
+
+async fn read_small_large_files_body() {
     let (_tmp, path) = create_large_temp_file();
 
     let bytes = read(path).await.unwrap();
@@ -140,8 +151,12 @@ async fn read_small_large_files() {
     assert_eq!(bytes, create_buf(20));
 }
 
-#[tokio::test]
-async fn cancel_op_future() {
+#[test]
+fn cancel_op_future() {
+    uring_rt().block_on(cancel_op_future_body());
+}
+
+async fn cancel_op_future_body() {
     if !uring_fs_op_in_use(io_uring::opcode::Read::CODE) {
         return;
     }

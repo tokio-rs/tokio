@@ -14,14 +14,79 @@ use std::{io, mem, task::Waker};
 
 const DEFAULT_RING_SIZE: u32 = 256;
 
-fn register_probe(uring: &IoUring, probe: &mut Probe) -> io::Result<()> {
-    match uring.submitter().register_probe(probe) {
-        Ok(_) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-            // The kernel does not support IORING_REGISTER_PROBE.
-            Err(io::Error::from_raw_os_error(libc::ENOSYS))
+/// The io_uring setup step that failed.
+#[derive(Debug, Clone, Copy)]
+enum SetupStep {
+    CreateRing,
+    ProbeOpcodes,
+    RegisterRing,
+}
+
+/// An io_uring setup error, with the step that failed and a hint about the
+/// likely cause.
+struct UringSetupError {
+    step: SetupStep,
+    source: io::Error,
+}
+
+impl UringSetupError {
+    /// Wraps `source` into an `io::Error` that keeps its `ErrorKind`.
+    fn into_io_error(step: SetupStep, source: io::Error) -> io::Error {
+        io::Error::new(source.kind(), UringSetupError { step, source })
+    }
+
+    fn hint(&self) -> Option<&'static str> {
+        match (self.step, self.source.raw_os_error()?) {
+            (SetupStep::CreateRing, libc::EPERM) => Some(
+                "io_uring may be disabled by the `kernel.io_uring_disabled` sysctl \
+                 or blocked by a seccomp filter (for example, Docker's default profile)",
+            ),
+            (SetupStep::CreateRing, libc::ENOSYS) => {
+                Some("the kernel doesn't support io_uring (requires Linux 5.6+)")
+            }
+            (SetupStep::CreateRing, libc::ENOMEM) => {
+                Some("the ring may exceed RLIMIT_MEMLOCK (on kernels before 5.12)")
+            }
+            (SetupStep::CreateRing, libc::EMFILE | libc::ENFILE) => {
+                Some("the file descriptor limit has been reached")
+            }
+            (SetupStep::ProbeOpcodes, libc::EINVAL) => {
+                Some("the kernel is too old to probe io_uring opcodes (requires Linux 5.6+)")
+            }
+            _ => None,
         }
-        Err(e) => Err(e),
+    }
+}
+
+impl std::fmt::Display for UringSetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let step = match self.step {
+            SetupStep::CreateRing => "creating the ring",
+            SetupStep::ProbeOpcodes => "probing supported opcodes",
+            SetupStep::RegisterRing => "registering the ring with the I/O driver",
+        };
+        write!(f, "failed to set up io_uring ({step}): {}", self.source)?;
+        if let Some(hint) = self.hint() {
+            write!(f, "; {hint}")?;
+        }
+        f.write_str(
+            ". Fix the cause, or build the runtime without `enable_io_uring()` to use the \
+             blocking thread pool for file system operations instead",
+        )
+    }
+}
+
+// `Debug` shows the same message as `Display`, so `unwrap()` and `?` in
+// `main` print the hint as well.
+impl std::fmt::Debug for UringSetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for UringSetupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
     }
 }
 
@@ -40,7 +105,7 @@ pub(crate) enum RegisterResult {
 
 pub(crate) struct UringContext {
     pub(crate) uring: Option<io_uring::IoUring>,
-    pub(crate) ops: slab::Slab<Lifecycle>,
+    pub(crate) ops: Slab<Lifecycle>,
 }
 
 impl UringContext {
@@ -49,6 +114,46 @@ impl UringContext {
             ops: Slab::new(),
             uring: None,
         }
+    }
+
+    /// Sets up io_uring for an IO driver, returning the context and the
+    /// opcodes supported by the kernel.
+    ///
+    /// Any setup error is returned.
+    pub(crate) fn setup(registry: &mio::Registry) -> io::Result<(Self, Probe)> {
+        let mut context = Self::new();
+        let mut probe = Probe::new();
+        context.try_init(registry, &mut probe)?;
+
+        // `try_init` succeeded: the ring is stored in `context` and registered
+        // with mio, and `probe` is filled.
+        Ok((context, probe))
+    }
+
+    /// Creates the ring, fills `probe` with the opcodes supported by the
+    /// kernel, and registers the ring's file descriptor with mio so
+    /// completions wake the driver.
+    ///
+    /// The ring is stored only after the registration succeeds, so a failure
+    /// drops the ring and leaves nothing half set up.
+    fn try_init(&mut self, registry: &mio::Registry, probe: &mut Probe) -> io::Result<()> {
+        let uring = IoUring::new(DEFAULT_RING_SIZE)
+            .map_err(|e| UringSetupError::into_io_error(SetupStep::CreateRing, e))?;
+        uring
+            .submitter()
+            .register_probe(probe)
+            .map_err(|e| UringSetupError::into_io_error(SetupStep::ProbeOpcodes, e))?;
+
+        let fd = uring.as_raw_fd();
+        registry
+            .register(
+                &mut SourceFd(&fd),
+                TOKEN_WAKEUP,
+                Interest::READABLE.to_mio(),
+            )
+            .map_err(|e| UringSetupError::into_io_error(SetupStep::RegisterRing, e))?;
+        self.uring = Some(uring);
+        Ok(())
     }
 
     pub(crate) fn ring(&self) -> &io_uring::IoUring {
@@ -190,102 +295,46 @@ impl Drop for UringContext {
     }
 }
 
+/// Returns `true` if the current runtime has io_uring set up and `opcode` is
+/// supported by the kernel.
+///
+/// Returns `false` if there is no current runtime, the runtime has no IO
+/// driver, the runtime was built without `enable_io_uring`, or the kernel
+/// doesn't support `opcode`. In that case the caller should fall back to the
+/// blocking implementation.
+pub(crate) fn uring_supports(opcode: u8) -> bool {
+    crate::runtime::Handle::try_current().is_ok_and(|handle| {
+        handle
+            .inner
+            .driver()
+            .io
+            .as_ref()
+            .is_some_and(|io| io.is_uring_ready(opcode))
+    })
+}
+
 impl Handle {
     pub(crate) fn get_uring(&self) -> &Mutex<UringContext> {
         &self.uring_context
     }
 
-    /// Returns `true` if io_uring has already been initialized and the given
-    /// opcode is supported. Returns `false` if io_uring hasn't been
-    /// initialized yet or is unsupported. Unlike `check_and_init`, this
-    /// doesn't attempt initialization.
-    #[cfg_attr(test, allow(dead_code))]
+    /// Returns `true` if io_uring is set up and the given opcode is supported.
     pub(crate) fn is_uring_ready(&self, opcode: u8) -> bool {
         self.uring_probe
-            .get()
-            .and_then(|opt| opt.as_ref())
-            .is_some_and(|probe| probe.is_supported(opcode))
-    }
-
-    /// Returns `true` if the io_uring probe has already been attempted
-    /// (regardless of whether io_uring is supported). Returns `false` if
-    /// no probe has been attempted yet.
-    #[cfg_attr(test, allow(dead_code))]
-    pub(crate) fn is_uring_probed(&self) -> bool {
-        self.uring_probe.get().is_some()
-    }
-
-    /// Check if the io_uring context is initialized. If not, it will try to initialize it.
-    /// Then, check if the provided opcode is supported.
-    ///
-    /// If both the context initialization succeeds and the opcode is supported,
-    /// this returns `Ok(true)`.
-    /// If either io_uring is unsupported or the opcode is unsupported,
-    /// this returns `Ok(false)`.
-    /// An error is returned if an io_uring syscall returns an unexpected error value.
-    ///
-    /// TODO: This would like to be a synchronous function,
-    /// but we require `OnceLock::get_or_try_init`.
-    /// <https://github.com/rust-lang/rust/issues/109737>
-    pub(crate) async fn check_and_init(&self, opcode: u8) -> io::Result<bool> {
-        let probe = self
-            .uring_probe
-            .get_or_try_init(|| async {
-                let mut probe = Probe::new();
-                match self.try_init(&mut probe) {
-                    Ok(()) => Ok(Some(probe)),
-                    // If the system doesn't support io_uring, we set the probe to `None`.
-                    Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => Ok(None),
-                    // If we get EPERM, io-uring syscalls may be blocked (for example, by seccomp).
-                    // In this case, we try to fall back to spawn_blocking for this and future operations.
-                    // See also: https://github.com/tokio-rs/tokio/issues/7691
-                    Err(e) if e.raw_os_error() == Some(libc::EPERM) => Ok(None),
-                    // For other system errors, we just return it.
-                    Err(e) => Err(e),
-                }
-            })
-            .await?;
-
-        Ok(probe
             .as_ref()
-            .is_some_and(|probe| probe.is_supported(opcode)))
-    }
-
-    /// Initialize the io_uring context if it hasn't been initialized yet.
-    ///
-    /// The ring is stored only after the reactor accepts its fd. A failure
-    /// there drops the ring, so the following attempt can create another one.
-    /// An existing ring stays stored, and this call fills `probe` from it.
-    fn try_init(&self, probe: &mut Probe) -> io::Result<()> {
-        let mut guard = self.get_uring().lock();
-        if let Some(uring) = guard.uring.as_ref() {
-            // The stored ring is already registered. Fill this probe from it.
-            return register_probe(uring, probe);
-        }
-
-        let uring = IoUring::new(DEFAULT_RING_SIZE)?;
-        register_probe(&uring, probe)?;
-
-        let fd = uring.as_raw_fd();
-        let mut source = SourceFd(&fd);
-        self.registry
-            .register(&mut source, TOKEN_WAKEUP, Interest::READABLE.to_mio())?;
-        guard.uring = Some(uring);
-        Ok(())
+            .is_some_and(|probe| probe.is_supported(opcode))
     }
 
     /// Register an operation with the io_uring.
     ///
-    /// If this is the first io_uring operation, it will also initialize the io_uring context.
-    /// If io_uring isn't supported, this function returns an `ENOSYS` error, so the caller can
-    /// perform custom handling, such as falling back to an alternative mechanism.
+    /// Callers must check `uring_supports` for the entry's opcode first.
     ///
     /// # Safety
     ///
     /// Callers must ensure that parameters of the entry (such as buffer) are valid and will
     /// be valid for the entire duration of the operation, otherwise it may cause memory problems.
     pub(crate) unsafe fn register_op(&self, entry: Entry, waker: Waker) -> RegisterResult {
-        assert!(self.uring_probe.initialized());
+        assert!(self.uring_probe.is_some());
 
         // Uring is initialized.
 
