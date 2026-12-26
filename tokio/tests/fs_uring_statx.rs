@@ -255,14 +255,12 @@ fn stat_path_name_too_long() {
 
 async fn stat_path_name_too_long_body() {
     let dir = tempdir().unwrap();
-    // if we stat a file whose name is above PATH_MAX (Linux is 4096 bytes, Windows 260 chars or 32767 chars if extended
-    // path is permitted), we should receive an std::io::ErrorKind::InvalidFilename error
+    // if we stat a file whose name is above PATH_MAX (Linux is 4096 bytes, Windows 260 chars or 32767 chars
+    // if extended path is permitted), we should receive the `ENAMETOOLONG` (`io::ErrorKind::InvalidFilename`
+    // since Rust 1.87, above our MSRV, so we check the raw error code instead)
     let long_nonexistent_path = dir.path().join(vec!["a"; (PATH_MAX + 1) as usize].join(""));
-    let name_too_long_result = try_exists(long_nonexistent_path).await;
-    assert_eq!(
-        name_too_long_result.err().unwrap().kind(),
-        std::io::ErrorKind::InvalidFilename
-    );
+    let err = try_exists(long_nonexistent_path).await.unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG));
 }
 
 #[test]

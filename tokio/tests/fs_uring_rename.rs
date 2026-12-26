@@ -226,14 +226,12 @@ async fn rename_path_name_too_long_body() {
     let src = dir.path().join("src.txt");
     tokio::fs::write(&src, b"Hello File!").await.unwrap();
 
-    // if the destination name is above PATH_MAX (Linux is 4096 bytes), we should
-    // receive a `std::io::ErrorKind::InvalidFilename` error.
+    // if the destination name is above PATH_MAX (4096 bytes on Linux), the
+    // kernel returns `ENAMETOOLONG` (`io::ErrorKind::InvalidFilename` since
+    // Rust 1.87, above our MSRV, so we check the raw errno instead).
     let long_dst = dir.path().join(vec!["a"; (PATH_MAX + 1) as usize].join(""));
-    let result = rename(&src, &long_dst).await;
-    assert_eq!(
-        result.err().unwrap().kind(),
-        std::io::ErrorKind::InvalidFilename
-    );
+    let err = rename(&src, &long_dst).await.unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG));
 }
 
 #[test]

@@ -2126,7 +2126,6 @@ cfg_io_uring! {
         /// an error is returned describing the cause, such as
         /// io_uring being disabled by the kernel or blocked by a `seccomp` filter.
         ///
-        ///
         /// # Example
         ///
         /// ```
