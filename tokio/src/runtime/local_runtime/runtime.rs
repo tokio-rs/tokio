@@ -353,8 +353,8 @@ impl LocalRuntime {
     /// # }
     /// ```
     pub fn shutdown_timeout(mut self, duration: Duration) {
-        // Wakeup and shutdown all the worker threads
-        self.handle.inner.shutdown();
+        // Drop the async tasks first, as blocking tasks may be waiting on them.
+        self.shutdown_scheduler();
         self.blocking_pool.shutdown(Some(duration));
     }
 
@@ -395,10 +395,8 @@ impl LocalRuntime {
     pub fn metrics(&self) -> crate::runtime::RuntimeMetrics {
         self.handle.metrics()
     }
-}
 
-impl Drop for LocalRuntime {
-    fn drop(&mut self) {
+    fn shutdown_scheduler(&mut self) {
         if let LocalRuntimeScheduler::CurrentThread(current_thread) = &mut self.scheduler {
             // This ensures that tasks spawned on the current-thread
             // runtime are dropped inside the runtime's context.
@@ -407,6 +405,12 @@ impl Drop for LocalRuntime {
         } else {
             unreachable!("LocalRuntime only supports current-thread")
         }
+    }
+}
+
+impl Drop for LocalRuntime {
+    fn drop(&mut self) {
+        self.shutdown_scheduler();
     }
 }
 

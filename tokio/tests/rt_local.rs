@@ -162,6 +162,25 @@ fn test_spawn_local_in_multi_thread_runtime() {
     })
 }
 
+#[test]
+#[cfg_attr(target_family = "wasm", ignore)] // threads not supported
+fn shutdown_timeout_drops_tasks_before_waiting() {
+    let rt = rt();
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+
+    // Runs until the async task holding the sender is dropped.
+    rt.spawn_blocking(move || rx.blocking_recv());
+    rt.spawn_local(async move {
+        let _tx = tx;
+        std::future::pending::<()>().await;
+    });
+
+    let timeout = std::time::Duration::from_secs(5);
+    let now = std::time::Instant::now();
+    rt.shutdown_timeout(timeout);
+    assert!(now.elapsed() < timeout);
+}
+
 fn rt() -> tokio::runtime::LocalRuntime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
