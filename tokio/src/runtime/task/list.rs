@@ -139,7 +139,9 @@ impl<S: 'static> OwnedTasks<S> {
         // will shut down after the OwnedTasks has been closed.
         if self.closed.load(Ordering::Acquire) {
             drop(shard);
-            task.shutdown();
+            // SAFETY: Either the task is `Send` (from `bind`), or we are on
+            // the `LocalRuntime` owning thread (upheld by `bind_local`).
+            unsafe { task.shutdown() };
             return None;
         }
         shard.push(task);
@@ -174,7 +176,10 @@ impl<S: 'static> OwnedTasks<S> {
                 let task = self.list.pop_back(i);
                 match task {
                     Some(task) => {
-                        task.shutdown();
+                        // SAFETY: All tasks in `OwnedTasks` are either `Send`,
+                        // or owned by a `LocalRuntime` whose shutdown runs on
+                        // the owning thread.
+                        unsafe { task.shutdown() };
                     }
                     None => break,
                 }
@@ -278,7 +283,9 @@ impl<S: 'static> LocalOwnedTasks<S> {
 
         if self.is_closed() {
             drop(notified);
-            task.shutdown();
+            // SAFETY: The `LocalSet` caller of `bind` runs on the thread
+            // that owns the task.
+            unsafe { task.shutdown() };
             (join, None)
         } else {
             self.with_inner(|inner| {
@@ -297,7 +304,9 @@ impl<S: 'static> LocalOwnedTasks<S> {
         self.with_inner(|inner| inner.closed = true);
 
         while let Some(task) = self.with_inner(|inner| inner.list.pop_back()) {
-            task.shutdown();
+            // SAFETY: `LocalState::close_and_shutdown_all` is called from
+            // the thread that owns the `LocalSet` and its tasks.
+            unsafe { task.shutdown() };
         }
     }
 
