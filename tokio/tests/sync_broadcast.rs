@@ -999,3 +999,175 @@ fn receiver_len_after_lag_error_advances_cursor() {
     assert_eq!(assert_recv!(rx), 4);
     assert_eq!(rx.len(), 0);
 }
+
+#[test]
+fn drop_evicted_value_outside_lock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Evicting a value that owns a Receiver drops the Receiver outside the
+    // `tail` and slot locks instead of deadlocking.
+    #[derive(Clone, Debug)]
+    struct HoldsRx {
+        _rx: Option<Arc<broadcast::Receiver<HoldsRx>>>,
+    }
+
+    let (tx, _rx1) = broadcast::channel(1);
+    let rx2 = tx.subscribe();
+
+    assert_ok!(tx.send(HoldsRx {
+        _rx: Some(Arc::new(rx2)),
+    }));
+    assert_eq!(tx.receiver_count(), 2);
+
+    // Overwrites slot 0, evicting `Arc<Receiver>`.
+    assert_ok!(tx.send(HoldsRx { _rx: None }));
+    assert_eq!(tx.receiver_count(), 1);
+
+    // Evicting a value whose `Drop` re-entrantly calls `Sender` methods must
+    // also not deadlock.
+    #[derive(Debug)]
+    struct ReentrantOnDrop {
+        tx: Option<broadcast::Sender<ReentrantOnDrop>>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl Clone for ReentrantOnDrop {
+        fn clone(&self) -> Self {
+            Self {
+                tx: None,
+                dropped: self.dropped.clone(),
+            }
+        }
+    }
+
+    impl Drop for ReentrantOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.tx.take() {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+                let _ = tx.len();
+                let _ = tx.is_empty();
+                let _ = tx.receiver_count();
+                let _rx = tx.subscribe();
+                let _ = tx.send(ReentrantOnDrop {
+                    tx: None,
+                    dropped: self.dropped.clone(),
+                });
+            }
+        }
+    }
+
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (tx, _rx) = broadcast::channel(1);
+
+    assert_ok!(tx.send(ReentrantOnDrop {
+        tx: Some(tx.clone()),
+        dropped: dropped.clone(),
+    }));
+    // Overwrites slot 0, invoking `ReentrantOnDrop::drop` outside the locks.
+    assert_ok!(tx.send(ReentrantOnDrop {
+        tx: None,
+        dropped: dropped.clone(),
+    }));
+
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn drop_consumed_value_outside_lock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct SendOnDrop {
+        tx: Option<broadcast::Sender<SendOnDrop>>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    impl Clone for SendOnDrop {
+        fn clone(&self) -> Self {
+            // Only the copy stored in the channel slot triggers the callback.
+            Self {
+                tx: None,
+                dropped: self.dropped.clone(),
+            }
+        }
+    }
+
+    impl Drop for SendOnDrop {
+        fn drop(&mut self) {
+            if let Some(tx) = self.tx.take() {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+                let _ = tx.len();
+                let _ = tx.is_empty();
+                let _ = tx.send(SendOnDrop {
+                    tx: None,
+                    dropped: self.dropped.clone(),
+                });
+            }
+        }
+    }
+
+    // 1. Last receiver consuming via `try_recv`.
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let (tx, mut rx) = broadcast::channel(1);
+    assert_ok!(tx.send(SendOnDrop {
+        tx: Some(tx.clone()),
+        dropped: dropped.clone(),
+    }));
+    assert_ok!(rx.try_recv());
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    assert_ok!(rx.try_recv());
+
+    // 2. Last receiver consuming via `recv().await`.
+    assert_ok!(tx.send(SendOnDrop {
+        tx: Some(tx.clone()),
+        dropped: dropped.clone(),
+    }));
+    assert_ok!(rx.recv().await);
+    assert_eq!(dropped.load(Ordering::SeqCst), 2);
+    assert_ok!(rx.recv().await);
+
+    // 3. Last receiver draining unconsumed values in `Receiver::drop`.
+    let (tx, rx) = broadcast::channel(1);
+    let _rx2 = tx.subscribe();
+    assert_ok!(tx.send(SendOnDrop {
+        tx: Some(tx.clone()),
+        dropped: dropped.clone(),
+    }));
+    drop(_rx2);
+    drop(rx);
+    assert_eq!(dropped.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+#[cfg(not(target_family = "wasm"))] // wasm currently doesn't support unwinding
+fn panic_in_evicted_value_drop_still_notifies() {
+    use std::panic::{self, AssertUnwindSafe};
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    struct PanicOnDrop(bool);
+
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            if self.0 {
+                panic!("evicted value panicked on drop");
+            }
+        }
+    }
+
+    let (tx, _rx1) = broadcast::channel(1);
+    assert_ok!(tx.send(PanicOnDrop(true)));
+
+    let mut rx2 = tx.subscribe();
+    let mut recv_task = task::spawn(rx2.recv());
+    assert_pending!(recv_task.poll());
+
+    // Evicts `PanicOnDrop(true)` from slot 0. Even though dropping the evicted
+    // value panics, `rx2` must still have been woken and able to receive the
+    // newly sent value.
+    let res = panic::catch_unwind(AssertUnwindSafe(|| tx.send(PanicOnDrop(false))));
+    assert_err!(res);
+
+    assert!(recv_task.is_woken());
+    assert_eq!(assert_ready_ok!(recv_task.poll()), PanicOnDrop(false));
+}
