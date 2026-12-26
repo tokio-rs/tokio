@@ -46,7 +46,7 @@
 //!
 //! The first case can only happen if the `OwnedTasks::bind` call happens before
 //! or during step 1 of shutdown. In this case, the runtime will clean up the
-//! task in step 3 of shutdown.
+//! task in step 4 of shutdown.
 //!
 //! In the latter case, the task was not spawned and the task is immediately
 //! cancelled by the spawner.
@@ -529,14 +529,16 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
         match result {
             Ok(()) => {}
             Err(blocking::SpawnError::ShuttingDown) => {
-                // No replacement thread will run this core. Mark it shut down
-                // and release its driver slot before blocking in `f`, or
-                // `remaining_workers` will never reach zero and driver shutdown
-                // will never run.
-                let mut core = cx.worker.core.take().expect("core missing");
-                core.is_shutdown = true;
-                core.release_driver(&cx.worker.handle);
-                cx.worker.core.set(core);
+                // No replacement thread will be spawned for this core. If an
+                // earlier `block_in_place` thread has not already taken it,
+                // mark it shut down and release its driver slot before blocking
+                // in `f`, or `remaining_workers` will never reach zero and
+                // driver shutdown will never run.
+                if let Some(mut core) = cx.worker.core.take() {
+                    core.is_shutdown = true;
+                    core.release_driver(&cx.worker.handle);
+                    cx.worker.core.set(core);
+                }
             }
             Err(blocking::SpawnError::NoThreads(e)) => {
                 panic!("OS can't spawn worker thread: {e}");
