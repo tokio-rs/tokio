@@ -171,14 +171,10 @@ impl<T: Send> PollSender<T> {
     /// Before calling `send_item`, `poll_reserve` must be called with a successful return
     /// value of `Poll::Ready(Ok(()))`.
     ///
-    /// # Errors
-    ///
-    /// If the channel is closed, an error will be returned.  This is a permanent state.
-    ///
     /// # Panics
     ///
     /// If `poll_reserve` was not successfully called prior to calling `send_item`, then this method
-    /// will panic.
+    /// will panic. This includes calling `send_item` after the sender has been closed.
     #[track_caller]
     pub fn send_item(&mut self, value: T) -> Result<(), PollSendError<T>> {
         let (result, next_state) = match self.take_state() {
@@ -187,8 +183,8 @@ impl<T: Send> PollSender<T> {
             }
             // We have a permit to send our item, so go ahead, which gets us our sender back.
             State::ReadyToSend(permit) => (Ok(()), State::Idle(permit.send(value))),
-            // We're closed, either by choice or because the underlying sender was closed.
-            State::Closed => (Err(PollSendError(Some(value))), State::Closed),
+            // We're closed, so no slot was reserved for this send.
+            State::Closed => panic!("`send_item` called without first calling `poll_reserve`"),
         };
 
         // Handle deferred closing if `close` was called between `poll_reserve` and `send_item`.
