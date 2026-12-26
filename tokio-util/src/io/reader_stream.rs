@@ -83,6 +83,7 @@ impl<R: AsyncRead> ReaderStream<R> {
     ///
     /// [`AsyncRead`]: tokio::io::AsyncRead
     /// [`Stream`]: futures_core::Stream
+    #[track_caller]
     pub fn with_capacity(reader: R, capacity: usize) -> Self {
         assert_ne!(capacity, 0, "capacity must be greater than zero");
         ReaderStream {
