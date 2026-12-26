@@ -283,8 +283,8 @@ impl<S: 'static> LocalOwnedTasks<S> {
 
         if self.is_closed() {
             drop(notified);
-            // SAFETY: `LocalOwnedTasks` is `!Send` and `!Sync`, so we are on
-            // the thread that owns the task.
+            // SAFETY: The `LocalSet` caller of `bind` runs on the thread
+            // that owns the task.
             unsafe { task.shutdown() };
             (join, None)
         } else {
@@ -304,8 +304,8 @@ impl<S: 'static> LocalOwnedTasks<S> {
         self.with_inner(|inner| inner.closed = true);
 
         while let Some(task) = self.with_inner(|inner| inner.list.pop_back()) {
-            // SAFETY: `LocalOwnedTasks` is `!Send` and `!Sync`, so we are on
-            // the thread that owns the task.
+            // SAFETY: `LocalState::close_and_shutdown_all` is called from
+            // the thread that owns the `LocalSet` and its tasks.
             unsafe { task.shutdown() };
         }
     }
