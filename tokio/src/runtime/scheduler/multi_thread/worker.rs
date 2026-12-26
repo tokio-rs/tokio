@@ -15,7 +15,11 @@
 //!     Core::maintenance by checking whether the inject queue is closed.
 //!     The `Core::is_shutdown` flag is set to true.
 //!
-//!  3. The worker thread calls `pre_shutdown` in parallel. Here, the worker
+//!  3. Each worker thread exits the scheduling loop. Once all workers have
+//!     exited, the last one shuts down the resource drivers so task
+//!     destructors waiting on driver futures cannot hang.
+//!
+//!  4. The worker thread calls `pre_shutdown` in parallel. Here, the worker
 //!     will keep removing tasks from `OwnedTasks` until it is empty. No new
 //!     tasks can be pushed to the `OwnedTasks` during or after this step as it
 //!     was closed in step 1.
@@ -42,7 +46,7 @@
 //!
 //! The first case can only happen if the `OwnedTasks::bind` call happens before
 //! or during step 1 of shutdown. In this case, the runtime will clean up the
-//! task in step 3 of shutdown.
+//! task in step 4 of shutdown.
 //!
 //! In the latter case, the task was not spawned and the task is immediately
 //! cancelled by the spawner.
@@ -56,6 +60,7 @@
 //! the inject queue indefinitely. This would be a ref-count cycle and a memory
 //! leak.
 
+use crate::loom::sync::atomic::{AtomicUsize, Ordering};
 use crate::loom::sync::{Arc, Mutex};
 use crate::runtime;
 use crate::runtime::scheduler::multi_thread::{
@@ -141,6 +146,9 @@ struct Core {
     /// True if the scheduler is being shutdown
     is_shutdown: bool,
 
+    /// True once this core has decremented `Shared::remaining_workers`.
+    driver_released: bool,
+
     /// True if the scheduler is being traced
     is_traced: bool,
 
@@ -195,6 +203,9 @@ pub(crate) struct Shared {
     /// stolen by a thread that was spawned as part of `block_in_place`.
     #[allow(clippy::vec_box)] // we're moving an already-boxed value
     shutdown_cores: Mutex<Vec<Box<Core>>>,
+
+    /// Number of workers that have not yet exited the scheduling loop.
+    remaining_workers: AtomicUsize,
 
     /// The number of cores that have observed the trace signal.
     pub(super) trace_status: TraceStatus,
@@ -304,6 +315,7 @@ pub(super) fn create(
             time_context: time_alt::LocalContext::new(),
             is_searching: false,
             is_shutdown: false,
+            driver_released: false,
             is_traced: false,
             enable_eager_driver_handoff: config.enable_eager_driver_handoff,
             had_driver: park::HadDriver::No,
@@ -335,6 +347,7 @@ pub(super) fn create(
                 inject_timers: Vec::new(),
             }),
             shutdown_cores: Mutex::new(vec![]),
+            remaining_workers: AtomicUsize::new(size),
             trace_status: TraceStatus::new(remotes_len),
             config,
             scheduler_metrics: SchedulerMetrics::new(),
@@ -505,7 +518,32 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
         // Once the blocking task is done executing, we will attempt to
         // steal the core back.
         let worker = cx.worker.clone();
-        runtime::spawn_blocking(move || run(worker));
+        let handle = runtime::Handle::current();
+        let fn_size = size_of_val(&worker);
+        let (_, result) = handle.inner.blocking_spawner().spawn_blocking_inner(
+            move || run(worker),
+            blocking::Mandatory::NonMandatory,
+            SpawnMeta::new_unnamed(fn_size),
+            &handle,
+        );
+        match result {
+            Ok(()) => {}
+            Err(blocking::SpawnError::ShuttingDown) => {
+                // No replacement thread will be spawned for this core. If an
+                // earlier `block_in_place` thread has not already taken it,
+                // mark it shut down and release its driver slot before blocking
+                // in `f`, or `remaining_workers` will never reach zero and
+                // driver shutdown will never run.
+                if let Some(mut core) = cx.worker.core.take() {
+                    core.is_shutdown = true;
+                    core.release_driver(&cx.worker.handle);
+                    cx.worker.core.set(core);
+                }
+            }
+            Err(blocking::SpawnError::NoThreads(e)) => {
+                panic!("OS can't spawn worker thread: {e}");
+            }
+        }
         Ok(())
     })?;
     Ok((had_entered, take_core))
@@ -660,6 +698,8 @@ impl Context {
                 }
             }
         }
+
+        core.release_driver(&self.worker.handle);
 
         core.pre_shutdown(&self.worker);
         // Signal shutdown
@@ -1287,6 +1327,28 @@ impl Core {
         if !self.is_traced {
             // Check if the worker should be tracing.
             self.is_traced = worker.handle.shared.trace_status.trace_requested();
+        }
+    }
+
+    /// Marks this core as having exited the scheduling loop and shuts down the
+    /// resource drivers once every worker has done so, so task destructors
+    /// waiting on driver futures in `pre_shutdown` cannot hang.
+    fn release_driver(&mut self, handle: &Handle) {
+        if self.driver_released {
+            return;
+        }
+        self.driver_released = true;
+
+        if handle
+            .shared
+            .remaining_workers
+            .fetch_sub(1, Ordering::AcqRel)
+            == 1
+        {
+            self.park
+                .as_mut()
+                .expect("park missing")
+                .shutdown(&handle.driver);
         }
     }
 
