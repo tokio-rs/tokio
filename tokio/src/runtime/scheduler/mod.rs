@@ -194,15 +194,6 @@ cfg_rt! {
             }
         }
 
-        pub(crate) fn shutdown(&self) {
-            match *self {
-                Handle::CurrentThread(_) => {},
-
-                #[cfg(feature = "rt-multi-thread")]
-                Handle::MultiThread(ref h) => h.shutdown(),
-            }
-        }
-
         pub(crate) fn seed_generator(&self) -> &RngSeedGenerator {
             match_flavor!(self, Handle(h) => &h.seed_generator)
         }
