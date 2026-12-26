@@ -1306,7 +1306,7 @@ fn spawn_blocking_holds_a_paused_clock() {
         .handle()
         .spawn(async move { tokio::time::sleep(ms(20)).await });
     el.drain();
-    assert_eq!(el.next_sleep(), Some(ms(20)));
+    assert_eq!(el.next_sleep(), None);
     assert_eq!(el.tick(64), 0);
     assert!(!jh.is_finished());
 

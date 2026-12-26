@@ -356,11 +356,15 @@ impl<R: Scheduler> Core<R> {
         #[cfg(feature = "time")]
         {
             let timeout = driver.time.as_ref()?.next_timeout(&driver.clock)?;
-            // The next tick advances a paused clock to the timer, which
-            // leaves the host no wait to take.
             #[cfg(feature = "test-util")]
-            if driver.clock.state() == crate::time::ClockState::Paused {
-                return Some(Duration::ZERO);
+            match driver.clock.state() {
+                // The next tick advances a paused clock to the timer, which
+                // leaves the host no wait to take.
+                crate::time::ClockState::Paused => return Some(Duration::ZERO),
+                // Auto-advance is inhibited, so the timer cannot expire until
+                // the runtime wakes for another reason.
+                crate::time::ClockState::PausedInhibited => return None,
+                crate::time::ClockState::Running => {}
             }
             Some(timeout)
         }
