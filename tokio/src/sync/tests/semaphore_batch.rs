@@ -329,3 +329,50 @@ fn update_permits_many_times() {
     assert_eq!(s.forget_permits(3), 3);
     assert_eq!(s.available_permits(), 0);
 }
+
+#[test]
+fn release_fast_path_and_waiter_flag_transitions() {
+    let s = Semaphore::new(0);
+
+    // Queue a waiter so `HAS_WAITERS` is set, then verify `forget_permits` and
+    // `try_acquire` preserve it so the waiter is still woken by `release`.
+    let mut acquire = task::spawn(s.acquire(1));
+    assert_pending!(acquire.poll());
+    assert_eq!(s.forget_permits(1), 0);
+    assert_eq!(
+        s.try_acquire(1),
+        Err(crate::sync::TryAcquireError::NoPermits)
+    );
+
+    s.release(1);
+    assert!(acquire.is_woken());
+    assert_ready_ok!(acquire.poll());
+    assert_eq!(s.available_permits(), 0);
+
+    // Next release clears `HAS_WAITERS` and restores permits; subsequent
+    // releases take the lock-free fast path.
+    s.release(2);
+    assert_eq!(s.available_permits(), 2);
+    s.release(3);
+    assert_eq!(s.available_permits(), 5);
+
+    // Queue a waiter, cancel it without acquired permits, then verify a
+    // subsequent release still adds permits cleanly.
+    assert_ok!(s.try_acquire(5));
+    let mut cancelled = task::spawn(s.acquire(1));
+    assert_pending!(cancelled.poll());
+    drop(cancelled);
+
+    s.release(1);
+    assert_eq!(s.available_permits(), 1);
+    s.release(1);
+    assert_eq!(s.available_permits(), 2);
+
+    // Re-queue after fast-path releases and verify waiter still wakes.
+    assert_ok!(s.try_acquire(2));
+    let mut acquire2 = task::spawn(s.acquire(1));
+    assert_pending!(acquire2.poll());
+    s.release(1);
+    assert!(acquire2.is_woken());
+    assert_ready_ok!(acquire2.poll());
+}
