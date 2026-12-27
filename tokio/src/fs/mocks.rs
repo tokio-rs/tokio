@@ -155,9 +155,10 @@ impl<T> Future for JoinHandle<T> {
             Poll::Ready(Ok(v)) => Poll::Ready(Ok(v)),
             // Mirror the real JoinHandle: a dropped sender (e.g. a
             // panicking blocking task) surfaces as an error, not a panic.
-            Poll::Ready(Err(e)) => Poll::Ready(Err(io::Error::other(format!(
-                "mock JoinHandle error: {e:?}"
-            )))),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("mock JoinHandle error: {e:?}"),
+            ))),
             Poll::Pending => Poll::Pending,
         }
     }

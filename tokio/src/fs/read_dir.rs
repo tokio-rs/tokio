@@ -122,6 +122,7 @@ impl ReadDir {
                     Ok(data) => self.0 = State::Idle(Some(data)),
                     Err(err) => {
                         self.0 = State::Done;
+                        #[allow(clippy::useless_conversion)]
                         return Poll::Ready(Err(err.into()));
                     }
                 },
