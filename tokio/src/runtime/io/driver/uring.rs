@@ -78,7 +78,7 @@ impl UringContext {
                     else {
                         unreachable!()
                     };
-                    waker.wake_by_ref();
+                    let _ = crate::runtime::task::catch_unwind(|| waker.wake());
                 }
                 Some(Lifecycle::Cancelled(cancel_data)) => {
                     if let CancelData::Open(_) = cancel_data {
@@ -90,7 +90,8 @@ impl UringContext {
                         }
                     }
                     // Op future was cancelled, so we discard the result.
-                    ops.remove(idx);
+                    let lifecycle = ops.remove(idx);
+                    let _ = crate::runtime::task::catch_unwind(|| drop(lifecycle));
                 }
                 Some(other) => {
                     panic!("unexpected lifecycle for slot {idx}: {other:?}");
@@ -184,7 +185,8 @@ impl Drop for UringContext {
                     }
                 };
 
-                ops.remove(idx);
+                let lifecycle = ops.remove(idx);
+                let _ = crate::runtime::task::catch_unwind(|| drop(lifecycle));
             }
         }
     }
@@ -276,9 +278,7 @@ impl Handle {
 
     /// Register an operation with the io_uring.
     ///
-    /// If this is the first io_uring operation, it will also initialize the io_uring context.
-    /// If io_uring isn't supported, this function returns an `ENOSYS` error, so the caller can
-    /// perform custom handling, such as falling back to an alternative mechanism.
+    /// The io_uring context must already be initialized via `check_and_init`.
     ///
     /// # Safety
     ///
