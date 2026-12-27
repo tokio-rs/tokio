@@ -118,21 +118,13 @@ impl ReadDir {
                         (buf, std, remain)
                     }));
                 }
-                State::Pending(ref mut rx) => {
-                    let result = ready!(Pin::new(rx).poll(cx));
-
-                    if result.is_err() {
-                        // The blocking task failed (e.g. it panicked). The
-                        // handle's output has been consumed, so it must not
-                        // be polled again; move to the terminal state before
-                        // returning the error.
+                State::Pending(ref mut rx) => match ready!(Pin::new(rx).poll(cx)) {
+                    Ok(data) => self.0 = State::Idle(Some(data)),
+                    Err(err) => {
                         self.0 = State::Done;
+                        return Poll::Ready(Err(err.into()));
                     }
-
-                    // On `Ok`, store the value and continue the loop. On
-                    // `Err`, `?` returns the error converted to `io::Error`.
-                    self.0 = State::Idle(Some(result?));
-                }
+                },
                 State::Done => return Poll::Ready(Ok(None)),
             }
         }
