@@ -1,3 +1,27 @@
+# 1.53.5 (December 27th, 2026)
+
+### Fixed
+
+- fs: reset `ReadDir` state after `JoinError` ([#8956])
+- io: don't clear readiness after a short read on pipes ([#8593])
+- io: don't read again after EOF in `copy_buf` ([#8948])
+- io: flush in `Blocking::poll_shutdown` ([#8930])
+- io: keep readiness after capped reads ([#8931])
+- io: keep write readiness after large partial writes ([#8924])
+- io: reset `BufWriter` `seek_state` on flush or pre-seek error ([#8835])
+- rt: avoid sharing `CURRENT_PARKER` while in use ([#8961])
+- rt: handle transient windows thread spawn errors ([#8766])
+- rt: treat `ERROR_COMMITMENT_LIMIT` as temporary ([#8854])
+- rt: wake deferred tasks on unwind instead of storing them ([#8932])
+- sync: drop broadcast values outside mutexes ([#8979])
+- sync: restore permits when close races a re-poll ([#8935])
+
+### Fixed (unstable)
+
+- io-uring: catch panics in finished operations ([#8779])
+- metrics: avoid `LogHistogram` truncation underflow ([#8974])
+- rt: preserve deferred wakes when a current-thread poll hook panics ([#8926])
+
 # 1.53.4 (December 11th, 2026)
 
 ### Fixed
