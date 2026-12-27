@@ -6,7 +6,7 @@ use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 use tokio_test::{assert_err, assert_ok};
 
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
@@ -262,6 +262,115 @@ fn runtime_usable_after_waker_panics_in_driver() {
 
     drop(sleep);
     drop(rt);
+}
+
+#[test]
+#[cfg(all(tokio_unstable, panic = "unwind"))]
+fn yielded_task_resumes_after_poll_hook_panics() {
+    let first = AtomicBool::new(true);
+    let rt = runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .on_after_task_poll(move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                panic!("hook panicked");
+            }
+        })
+        .build()
+        .unwrap();
+    let task = rt.spawn(tokio::task::yield_now());
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(tokio::task::yield_now());
+    }));
+    assert!(res.is_err());
+
+    // An immediately ready future shouldn't discard the deferred wake.
+    rt.block_on(async {});
+
+    rt.block_on(async {
+        assert_ok!(assert_ok!(timeout(Duration::from_secs(1), task).await));
+    });
+}
+
+#[test]
+fn deferred_wake_is_delivered_before_block_on_returns() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
+
+    struct Count(AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let rt = rt();
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(count.clone());
+
+    // The future completes in the same poll that defers the wake.
+    rt.block_on(poll_fn(|_| {
+        let mut cx = Context::from_waker(&waker);
+        assert!(std::pin::pin!(tokio::task::yield_now())
+            .poll(&mut cx)
+            .is_pending());
+        Poll::Ready(())
+    }));
+
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn panicking_deferred_waker_does_not_abort_or_drop_other_wakes() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
+
+    struct Count(AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct PanicWaker;
+
+    impl Wake for PanicWaker {
+        fn wake(self: Arc<Self>) {
+            panic!("deferred waker panicked");
+        }
+    }
+
+    let rt = rt();
+    let before = Arc::new(Count(AtomicUsize::new(0)));
+    let after = Arc::new(Count(AtomicUsize::new(0)));
+    let before_waker = Waker::from(before.clone());
+    let panic_waker = Waker::from(Arc::new(PanicWaker));
+    let after_waker = Waker::from(after.clone());
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(poll_fn::<(), _>(|_| {
+            // Bracket the panicking waker so the other wake still runs
+            // regardless of iteration order.
+            for waker in [&before_waker, &panic_waker, &after_waker] {
+                let mut cx = Context::from_waker(waker);
+                assert!(std::pin::pin!(tokio::task::yield_now())
+                    .poll(&mut cx)
+                    .is_pending());
+            }
+            panic!("future panicked");
+        }));
+    }));
+
+    let err = res.expect_err("original panic should propagate");
+    assert_eq!(err.downcast_ref::<&str>(), Some(&"future panicked"));
+    assert_eq!(before.0.load(Ordering::SeqCst), 1);
+    assert_eq!(after.0.load(Ordering::SeqCst), 1);
+    rt.block_on(async {});
 }
 
 #[test]

@@ -457,7 +457,7 @@ generate_addr_of_methods! {
 }
 
 struct RecvGuard<'a, T> {
-    slot: MutexGuard<'a, Slot<T>>,
+    slot: Option<MutexGuard<'a, Slot<T>>>,
 }
 
 /// Receive a value future.
@@ -683,7 +683,7 @@ impl<T> Sender<T> {
         slot.rem.with_mut(|v| *v = rem);
 
         // Write the value
-        slot.val = Some(value);
+        let old_val = slot.val.replace(value);
 
         // Release the slot lock before notifying the receivers.
         drop(slot);
@@ -692,6 +692,10 @@ impl<T> Sender<T> {
         // released, otherwise the writer lock bit could be cleared while another
         // thread is in the critical section.
         self.shared.notify_rx(tail);
+
+        // Drop the evicted value after releasing all locks and notifying
+        // receivers.
+        drop(old_val);
 
         Ok(rem)
     }
@@ -1347,7 +1351,7 @@ impl<T> Receiver<T> {
                 if missed == 0 {
                     self.next = self.next.wrapping_add(1);
 
-                    return Ok(RecvGuard { slot });
+                    return Ok(RecvGuard { slot: Some(slot) });
                 }
 
                 self.next = next;
@@ -1358,7 +1362,7 @@ impl<T> Receiver<T> {
 
         self.next = self.next.wrapping_add(1);
 
-        Ok(RecvGuard { slot })
+        Ok(RecvGuard { slot: Some(slot) })
     }
 
     /// Returns the number of [`Sender`] handles.
@@ -1760,16 +1764,23 @@ impl<'a, T> RecvGuard<'a, T> {
     where
         T: Clone,
     {
-        self.slot.val.clone()
+        self.slot.as_ref().unwrap().val.clone()
     }
 }
 
 impl<'a, T> Drop for RecvGuard<'a, T> {
     fn drop(&mut self) {
+        let mut slot = self.slot.take().unwrap();
         // Decrement the remaining counter
-        if 1 == self.slot.rem.fetch_sub(1, SeqCst) {
-            self.slot.val = None;
-        }
+        let val = if 1 == slot.rem.fetch_sub(1, SeqCst) {
+            slot.val.take()
+        } else {
+            None
+        };
+        // Release the slot lock before dropping the value so that a custom
+        // `Drop` implementation cannot deadlock by accessing the channel.
+        drop(slot);
+        drop(val);
     }
 }
 
