@@ -420,10 +420,8 @@ impl Drop for CachedParkThread {
 
 impl UnparkThread {
     pub(crate) fn into_waker(self) -> Waker {
-        unsafe {
-            let raw = unparker_to_raw_waker(self.inner);
-            Waker::from_raw(raw)
-        }
+        let raw = unparker_to_raw_waker(self.inner);
+        unsafe { Waker::from_raw(raw) }
     }
 }
 
@@ -441,12 +439,10 @@ impl Inner {
     }
 }
 
-// TODO: Is this really an unsafe function?
-unsafe fn unparker_to_raw_waker(unparker: Arc<Inner>) -> RawWaker {
-    RawWaker::new(
-        Inner::into_raw(unparker),
-        &RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker),
-    )
+static RAW_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+
+fn unparker_to_raw_waker(unparker: Arc<Inner>) -> RawWaker {
+    RawWaker::new(Inner::into_raw(unparker), &RAW_WAKER_VTABLE)
 }
 
 /// # Safety
@@ -456,7 +452,7 @@ unsafe fn clone(raw: *const ()) -> RawWaker {
     unsafe {
         Arc::increment_strong_count(raw as *const Inner);
     }
-    unsafe { unparker_to_raw_waker(Inner::from_raw(raw)) }
+    RawWaker::new(raw, &RAW_WAKER_VTABLE)
 }
 
 /// # Safety
