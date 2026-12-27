@@ -30,9 +30,8 @@ const EMPTY: usize = 0;
 const PARKED: usize = 1;
 const NOTIFIED: usize = 2;
 
-#[cfg(not(all(target_os = "emscripten", not(target_feature = "atomics"))))]
 tokio_thread_local! {
-    static CURRENT_PARKER: ParkThread = ParkThread::new();
+    static CURRENT_PARKER: Cell<Option<ParkThread>> = Cell::new(Some(ParkThread::new()));
 }
 
 // Bit of a hack, but it is only for loom
@@ -317,6 +316,7 @@ impl UnparkThread {
 }
 
 use crate::loom::thread::AccessError;
+use std::cell::Cell;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -325,13 +325,16 @@ use std::task::{RawWaker, RawWakerVTable, Waker};
 /// Blocks the current thread using a condition variable.
 #[derive(Debug)]
 pub(crate) struct CachedParkThread {
-    // While a suspended stack is parked, host callbacks can still run tokio
-    // code on this thread, and a shared thread-local parker would hand this
-    // stack's notification token to that code. Each blocking call gets its
-    // own parker instead.
-    #[cfg(all(target_os = "emscripten", not(target_feature = "atomics")))]
-    park: ParkThread,
+    park: CachedParkThreadInner,
     _anchor: PhantomData<Rc<()>>,
+}
+
+#[derive(Debug)]
+enum CachedParkThreadInner {
+    Cached(ParkThread),
+    Dedicated(ParkThread),
+    AccessError,
+    Dropped,
 }
 
 impl CachedParkThread {
@@ -340,9 +343,13 @@ impl CachedParkThread {
     /// This type cannot be moved to other threads, so it should be created on
     /// the thread that the caller intends to park.
     pub(crate) fn new() -> CachedParkThread {
+        let park = match CURRENT_PARKER.try_with(Cell::take) {
+            Ok(Some(park)) => CachedParkThreadInner::Cached(park),
+            Ok(None) => CachedParkThreadInner::Dedicated(ParkThread::new()),
+            Err(_) => CachedParkThreadInner::AccessError,
+        };
         CachedParkThread {
-            #[cfg(all(target_os = "emscripten", not(target_feature = "atomics")))]
-            park: ParkThread::new(),
+            park,
             _anchor: PhantomData,
         }
     }
@@ -370,12 +377,14 @@ impl CachedParkThread {
     where
         F: FnOnce(&ParkThread) -> R,
     {
-        #[cfg(not(all(target_os = "emscripten", not(target_feature = "atomics"))))]
-        return CURRENT_PARKER.try_with(|inner| f(inner));
-
-        // See the comment on the `park` field.
-        #[cfg(all(target_os = "emscripten", not(target_feature = "atomics")))]
-        return Ok(f(&self.park));
+        match &self.park {
+            CachedParkThreadInner::Cached(park_thread)
+            | CachedParkThreadInner::Dedicated(park_thread) => Ok(f(park_thread)),
+            CachedParkThreadInner::AccessError => Err(CURRENT_PARKER.try_with(|_| ()).unwrap_err()),
+            CachedParkThreadInner::Dropped => {
+                unreachable!("CachedParkThread used after drop")
+            }
+        }
     }
 
     pub(crate) fn block_on<F: Future>(&mut self, f: F) -> Result<F::Output, AccessError> {
@@ -393,6 +402,18 @@ impl CachedParkThread {
             }
 
             self.park();
+        }
+    }
+}
+
+impl Drop for CachedParkThread {
+    fn drop(&mut self) {
+        if let CachedParkThreadInner::Cached(park) =
+            std::mem::replace(&mut self.park, CachedParkThreadInner::Dropped)
+        {
+            let _ = CURRENT_PARKER.try_with(|cell| {
+                cell.set(Some(park));
+            });
         }
     }
 }

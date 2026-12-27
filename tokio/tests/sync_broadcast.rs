@@ -999,3 +999,116 @@ fn receiver_len_after_lag_error_advances_cursor() {
     assert_eq!(assert_recv!(rx), 4);
     assert_eq!(rx.len(), 0);
 }
+
+struct OnDrop(Option<Box<dyn FnOnce()>>);
+
+impl OnDrop {
+    fn new(f: impl FnOnce() + 'static) -> Self {
+        Self(Some(Box::new(f)))
+    }
+
+    fn noop() -> Self {
+        Self(None)
+    }
+}
+
+impl std::fmt::Debug for OnDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OnDrop").finish()
+    }
+}
+
+impl Clone for OnDrop {
+    fn clone(&self) -> Self {
+        // Only the copy stored in the channel slot triggers the callback.
+        Self(None)
+    }
+}
+
+impl Drop for OnDrop {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+#[test]
+fn drop_evicted_value_outside_lock() {
+    // Evicting a value that owns a Receiver drops it outside the locks.
+    let (tx, _rx1) = broadcast::channel(1);
+    let rx2 = tx.subscribe();
+
+    assert_ok!(tx.send(OnDrop::new(move || drop(rx2))));
+    assert_eq!(tx.receiver_count(), 2);
+
+    assert_ok!(tx.send(OnDrop::noop()));
+    assert_eq!(tx.receiver_count(), 1);
+
+    // Evicting a value whose `Drop` re-entrantly calls `Sender::send`.
+    let (tx, mut rx) = broadcast::channel(1);
+    let tx2 = tx.clone();
+    assert_ok!(tx.send(OnDrop::new(move || {
+        assert_ok!(tx2.send(OnDrop::noop()));
+    })));
+    assert_ok!(tx.send(OnDrop::noop()));
+    assert_eq!(
+        rx.try_recv().unwrap_err(),
+        broadcast::error::TryRecvError::Lagged(2)
+    );
+    assert_ok!(rx.try_recv());
+}
+
+#[tokio::test]
+async fn drop_consumed_value_outside_lock() {
+    let (tx, mut rx) = broadcast::channel(1);
+
+    // 1. Last receiver consuming via `try_recv`.
+    let tx2 = tx.clone();
+    assert_ok!(tx.send(OnDrop::new(move || {
+        assert_ok!(tx2.send(OnDrop::noop()));
+    })));
+    assert_ok!(rx.try_recv());
+    assert_ok!(rx.try_recv());
+
+    // 2. Last receiver consuming via `recv().await`.
+    let tx2 = tx.clone();
+    assert_ok!(tx.send(OnDrop::new(move || {
+        assert_ok!(tx2.send(OnDrop::noop()));
+    })));
+    assert_ok!(rx.recv().await);
+    assert_ok!(rx.recv().await);
+
+    // 3. Last receiver draining unconsumed values in `Receiver::drop`.
+    let (tx, rx) = broadcast::channel(1);
+    let mut rx2 = tx.subscribe();
+    let tx2 = tx.clone();
+    assert_ok!(tx.send(OnDrop::new(move || {
+        assert_ok!(tx2.send(OnDrop::noop()));
+    })));
+    assert_ok!(rx2.try_recv());
+    drop(rx);
+    assert_ok!(rx2.try_recv());
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn panic_in_evicted_value_drop_still_notifies() {
+    use std::panic::{self, AssertUnwindSafe};
+
+    let (tx, _rx1) = broadcast::channel(1);
+    assert_ok!(tx.send(OnDrop::new(|| panic!("evicted value panicked on drop"))));
+
+    let mut rx2 = tx.subscribe();
+    let mut recv_task = task::spawn(rx2.recv());
+    assert_pending!(recv_task.poll());
+
+    // Evicts the panicking value from slot 0. Even though dropping the evicted
+    // value panics, `rx2` must still have been woken and able to receive the
+    // newly sent value.
+    let res = panic::catch_unwind(AssertUnwindSafe(|| tx.send(OnDrop::noop())));
+    assert_err!(res);
+
+    assert!(recv_task.is_woken());
+    assert_ready_ok!(recv_task.poll());
+}
