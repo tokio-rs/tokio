@@ -1,3 +1,17 @@
+# 1.55.1 (December 27th, 2026)
+
+### Fixed
+
+- fs: reset `ReadDir` state after `JoinError` ([#8956])
+- io: don't read again after EOF in `copy_buf` ([#8948])
+- rt: avoid sharing `CURRENT_PARKER` while in use ([#8961])
+- sync: drop broadcast values outside mutexes ([#8979])
+
+### Fixed (unstable)
+
+- io-uring: catch panics in finished operations ([#8779])
+- metrics: avoid `LogHistogram` truncation underflow ([#8974])
+
 # 1.55.0 (December 20th, 2026)
 
 The 1.55.0 release includes all changes up to 1.54.2.
