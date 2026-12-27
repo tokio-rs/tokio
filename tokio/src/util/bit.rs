@@ -54,11 +54,42 @@ impl fmt::Debug for Pack {
 
 /// Returns a `usize` with the right-most `n` bits set.
 pub(crate) const fn mask_for(n: u32) -> usize {
-    let shift = 1usize.wrapping_shl(n - 1);
+    assert!(n <= usize::BITS);
+    if n == 0 {
+        return 0;
+    }
+    let shift = 1usize << (n - 1);
     shift | (shift - 1)
 }
 
 /// Unpacks a value using a mask & shift.
 pub(crate) const fn unpack(src: usize, mask: usize, shift: u32) -> usize {
     (src & mask) >> shift
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mask_for;
+
+    #[test]
+    fn mask_for_zero_bits() {
+        assert_eq!(mask_for(0), 0);
+    }
+
+    #[test]
+    fn mask_for_some_bits() {
+        assert_eq!(mask_for(1), 0b1);
+        assert_eq!(mask_for(4), 0b1111);
+    }
+
+    #[test]
+    fn mask_for_all_bits() {
+        assert_eq!(mask_for(usize::BITS), usize::MAX);
+    }
+
+    #[test]
+    #[should_panic]
+    fn mask_for_too_many_bits() {
+        let _ = mask_for(usize::BITS + 1);
+    }
 }
