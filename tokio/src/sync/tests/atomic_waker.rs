@@ -73,7 +73,6 @@ fn failed_wake_synchronizes_inner() {
 
 #[cfg(panic = "unwind")]
 #[test]
-#[cfg(not(target_family = "wasm"))] // wasm currently doesn't support unwinding
 fn atomic_waker_panic_safe() {
     use std::panic;
     use std::ptr;

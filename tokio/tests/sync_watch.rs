@@ -307,7 +307,6 @@ fn reopened_after_subscribe() {
 
 #[test]
 #[cfg(panic = "unwind")]
-#[cfg(not(target_family = "wasm"))] // wasm currently doesn't support unwinding
 fn send_modify_panic() {
     let (tx, mut rx) = watch::channel("one");
 

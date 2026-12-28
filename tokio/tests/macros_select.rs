@@ -782,7 +782,6 @@ async fn cfg_all_disabled_uses_else() {
 }
 
 #[cfg(panic = "unwind")]
-#[cfg(not(target_family = "wasm"))] // wasm currently doesn't support unwinding
 #[maybe_tokio_test]
 async fn cfg_all_disabled_without_else_panics() {
     use futures::FutureExt;
