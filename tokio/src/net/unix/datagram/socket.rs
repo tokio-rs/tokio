@@ -698,6 +698,18 @@ impl UnixDatagram {
 
     /// Tries to send a datagram to the peer without waiting.
     ///
+    /// # Busy-waiting when the receiver is full
+    ///
+    /// On Linux, calling this method in a loop with [`writable`] can retry
+    /// repeatedly while the receiving socket's queue is full. See [`send_to`]
+    /// for details. If you always send to the same peer, use [`connect`] and
+    /// [`try_send`] instead.
+    ///
+    /// [`writable`]: UnixDatagram::writable
+    /// [`send_to`]: UnixDatagram::send_to
+    /// [`connect`]: UnixDatagram::connect
+    /// [`try_send`]: UnixDatagram::try_send
+    ///
     /// # Examples
     ///
     /// ```no_run
@@ -1064,6 +1076,25 @@ impl UnixDatagram {
 
     /// Sends data on the socket to the specified address.
     ///
+    /// # Busy-waiting when the receiver is full
+    ///
+    /// On Linux, if the receiving socket's queue is full, `send_to` may repeatedly
+    /// wake up and retry instead of sleeping until the receiver makes room.
+    /// This can keep a thread at full CPU usage until the receiver reads data.
+    ///
+    /// This happens because the readiness reported for an unconnected datagram
+    /// socket only reflects the sender's own buffer, not the state of the
+    /// destination's queue. The kernel reports the socket as writable (`EPOLLOUT`),
+    /// but the underlying `send_to` call fails with `EAGAIN` because the receiver's
+    /// queue is full. Tokio then waits for readiness again, and the cycle repeats.
+    ///
+    /// If you always send to the same peer, use [`connect`] and [`send`]
+    /// instead. A connected socket is only reported as writable when the
+    /// peer's queue has room, so the task sleeps until then.
+    ///
+    /// [`connect`]: UnixDatagram::connect
+    /// [`send`]: UnixDatagram::send
+    ///
     /// # Cancel safety
     ///
     /// This method is cancel safe. If `send_to` is used as a branch in
@@ -1208,6 +1239,16 @@ impl UnixDatagram {
     /// Note that on multiple calls to a `poll_*` method in the send direction, only the
     /// `Waker` from the `Context` passed to the most recent call will be scheduled to
     /// receive a wakeup.
+    ///
+    ///  # Busy-waiting when the receiver is full
+    ///
+    /// On Linux, the task can be woken and polled repeatedly while the
+    /// receiving socket's queue is full. See [`send_to`] for details. If you
+    /// always send to the same peer, use [`connect`] and [`poll_send`] instead.
+    ///
+    /// [`send_to`]: UnixDatagram::send_to
+    /// [`connect`]: UnixDatagram::connect
+    /// [`poll_send`]: UnixDatagram::poll_send
     ///
     /// # Return value
     ///
