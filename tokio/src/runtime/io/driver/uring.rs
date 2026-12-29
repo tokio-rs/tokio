@@ -12,7 +12,29 @@ use super::{Handle, TOKEN_WAKEUP};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::{io, mem, task::Waker};
 
-const DEFAULT_RING_SIZE: u32 = 256;
+/// Number of submission queue entries the ring is created with.
+///
+/// The ring's mappings are page aligned, so the memory it costs is a step
+/// function of this value rather than a linear one. Measured on `x86_64` with
+/// 4 KiB pages, by summing the `anon_inode:[io_uring]` extents in
+/// `/proc/self/maps`:
+///
+/// | entries | mapped |
+/// |---------|--------|
+/// | <= 64   | 8 KiB  |
+/// | 128     | 16 KiB |
+/// | 256     | 28 KiB |
+///
+/// 64 is therefore the deepest queue that still fits in the smallest possible
+/// mapping: dropping to 32 or 16 gives up queue depth and saves nothing.
+///
+/// Going shallower does not cost submission syscalls, because `register_op`
+/// submits every entry as soon as it is pushed instead of batching, so the
+/// number of `io_uring_enter` calls tracks the number of operations and not
+/// the depth of the queue. A queue that does fill up is not an error either:
+/// the push loop flushes to the kernel and retries, and completions are
+/// drained before the queue can overflow.
+const DEFAULT_RING_SIZE: u32 = 64;
 
 fn register_probe(uring: &IoUring, probe: &mut Probe) -> io::Result<()> {
     match uring.submitter().register_probe(probe) {
@@ -78,7 +100,7 @@ impl UringContext {
                     else {
                         unreachable!()
                     };
-                    waker.wake_by_ref();
+                    let _ = crate::runtime::task::catch_unwind(|| waker.wake());
                 }
                 Some(Lifecycle::Cancelled(cancel_data)) => {
                     if let CancelData::Open(_) = cancel_data {
@@ -90,7 +112,8 @@ impl UringContext {
                         }
                     }
                     // Op future was cancelled, so we discard the result.
-                    ops.remove(idx);
+                    let lifecycle = ops.remove(idx);
+                    let _ = crate::runtime::task::catch_unwind(|| drop(lifecycle));
                 }
                 Some(other) => {
                     panic!("unexpected lifecycle for slot {idx}: {other:?}");
@@ -184,7 +207,8 @@ impl Drop for UringContext {
                     }
                 };
 
-                ops.remove(idx);
+                let lifecycle = ops.remove(idx);
+                let _ = crate::runtime::task::catch_unwind(|| drop(lifecycle));
             }
         }
     }
@@ -276,9 +300,7 @@ impl Handle {
 
     /// Register an operation with the io_uring.
     ///
-    /// If this is the first io_uring operation, it will also initialize the io_uring context.
-    /// If io_uring isn't supported, this function returns an `ENOSYS` error, so the caller can
-    /// perform custom handling, such as falling back to an alternative mechanism.
+    /// The io_uring context must already be initialized via `check_and_init`.
     ///
     /// # Safety
     ///

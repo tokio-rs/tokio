@@ -1,3 +1,17 @@
+# 1.55.1 (December 27th, 2026)
+
+### Fixed
+
+- fs: reset `ReadDir` state after `JoinError` ([#8956])
+- io: don't read again after EOF in `copy_buf` ([#8948])
+- rt: avoid sharing `CURRENT_PARKER` while in use ([#8961])
+- sync: drop broadcast values outside mutexes ([#8979])
+
+### Fixed (unstable)
+
+- io-uring: catch panics in finished operations ([#8779])
+- metrics: avoid `LogHistogram` truncation underflow ([#8974])
+
 # 1.55.0 (December 20th, 2026)
 
 The 1.55.0 release includes all changes up to 1.54.2.
@@ -181,7 +195,7 @@ when this feature is enabled. ([#8745])
 
 # 1.54.0 (October 19th, 2026)
 
-The 1.54.0 release includes all changes up to 1.53.3, but changes in 1.53.4 are not included.
+The 1.54.0 release includes all changes up to 1.53.3, but changes in 1.53.4 and later 1.53.x releases are not included.
 
 The MSRV is increased to 1.85. ([#8514])
 
@@ -336,6 +350,30 @@ The MSRV is increased to 1.85. ([#8514])
 [#8627]: https://github.com/tokio-rs/tokio/pull/8627
 [#8628]: https://github.com/tokio-rs/tokio/pull/8628
 [#8663]: https://github.com/tokio-rs/tokio/pull/8663
+
+# 1.53.5 (December 27th, 2026)
+
+### Fixed
+
+- fs: reset `ReadDir` state after `JoinError` ([#8956])
+- io: don't clear readiness after a short read on pipes ([#8593])
+- io: don't read again after EOF in `copy_buf` ([#8948])
+- io: flush in `Blocking::poll_shutdown` ([#8930])
+- io: keep readiness after capped reads ([#8931])
+- io: keep write readiness after large partial writes ([#8924])
+- io: reset `BufWriter` `seek_state` on flush or pre-seek error ([#8835])
+- rt: avoid sharing `CURRENT_PARKER` while in use ([#8961])
+- rt: handle transient windows thread spawn errors ([#8766])
+- rt: treat `ERROR_COMMITMENT_LIMIT` as temporary ([#8854])
+- rt: wake deferred tasks on unwind instead of storing them ([#8932])
+- sync: drop broadcast values outside mutexes ([#8979])
+- sync: restore permits when close races a re-poll ([#8935])
+
+### Fixed (unstable)
+
+- io-uring: catch panics in finished operations ([#8779])
+- metrics: avoid `LogHistogram` truncation underflow ([#8974])
+- rt: preserve deferred wakes when a current-thread poll hook panics ([#8926])
 
 # 1.53.4 (December 11th, 2026)
 
@@ -589,6 +627,47 @@ The 1.52.0 release includes all changes up to 1.51.1, but changes in 1.51.2 and 
 [#8030]: https://github.com/tokio-rs/tokio/pull/8030
 [#8035]: https://github.com/tokio-rs/tokio/pull/8035
 [#8040]: https://github.com/tokio-rs/tokio/pull/8040
+
+# 1.51.8 (December 27th, 2026)
+
+### Fixed
+
+- fs: reset `ReadDir` state after `JoinError` ([#8956])
+- io: don't clear readiness after a short read on pipes ([#8593])
+- io: don't read again after EOF in `copy_buf` ([#8948])
+- io: flush in `Blocking::poll_shutdown` ([#8930])
+- io: keep readiness after capped reads ([#8931])
+- io: keep write readiness after large partial writes ([#8924])
+- io: reset `BufWriter` `seek_state` on flush or pre-seek error ([#8835])
+- rt: avoid sharing `CURRENT_PARKER` while in use ([#8961])
+- rt: handle transient windows thread spawn errors ([#8766])
+- rt: treat `ERROR_COMMITMENT_LIMIT` as temporary ([#8854])
+- rt: wake deferred tasks on unwind instead of storing them ([#8932])
+- sync: drop broadcast values outside mutexes ([#8979])
+- sync: restore permits when close races a re-poll ([#8935])
+
+### Fixed (unstable)
+
+- io-uring: catch panics in finished operations ([#8779])
+- metrics: avoid `LogHistogram` truncation underflow ([#8974])
+- rt: preserve deferred wakes when a current-thread poll hook panics ([#8926])
+
+[#8593]: https://github.com/tokio-rs/tokio/pull/8593
+[#8766]: https://github.com/tokio-rs/tokio/pull/8766
+[#8779]: https://github.com/tokio-rs/tokio/pull/8779
+[#8835]: https://github.com/tokio-rs/tokio/pull/8835
+[#8854]: https://github.com/tokio-rs/tokio/pull/8854
+[#8924]: https://github.com/tokio-rs/tokio/pull/8924
+[#8926]: https://github.com/tokio-rs/tokio/pull/8926
+[#8930]: https://github.com/tokio-rs/tokio/pull/8930
+[#8931]: https://github.com/tokio-rs/tokio/pull/8931
+[#8932]: https://github.com/tokio-rs/tokio/pull/8932
+[#8935]: https://github.com/tokio-rs/tokio/pull/8935
+[#8948]: https://github.com/tokio-rs/tokio/pull/8948
+[#8956]: https://github.com/tokio-rs/tokio/pull/8956
+[#8961]: https://github.com/tokio-rs/tokio/pull/8961
+[#8974]: https://github.com/tokio-rs/tokio/pull/8974
+[#8979]: https://github.com/tokio-rs/tokio/pull/8979
 
 # 1.51.7 (December 11th, 2026)
 
