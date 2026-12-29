@@ -52,3 +52,25 @@ async fn test_stream_reader_does_not_poll_after_eof() -> std::io::Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_stream_reader_drops_chunk_before_polling_again() -> std::io::Result<()> {
+    use std::io::Cursor;
+    use std::rc::Rc;
+
+    // Reuse the same buffer for both chunks.
+    let mut buf: Rc<[u8]> = Rc::from([0; 4]);
+    let stream = iter([b"abcd", b"efgh"].into_iter().map(|data| {
+        let bytes = Rc::get_mut(&mut buf).expect("previous chunk is still in use");
+        bytes.copy_from_slice(data);
+        std::io::Result::Ok(Cursor::new(buf.clone()))
+    }));
+
+    let mut reader = StreamReader::new(stream);
+    let mut bytes = [0; 8];
+    reader.read_exact(&mut bytes[..2]).await?;
+    assert_eq!(&bytes[..2], b"ab");
+    reader.read_exact(&mut bytes[2..]).await?;
+    assert_eq!(&bytes, b"abcdefgh");
+    Ok(())
+}
