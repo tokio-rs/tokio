@@ -23,7 +23,9 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::time::timeout;
 use tokio_test::assert_pending;
 
-use crate::support::io_uring::{assert_fds_are_not_leaking, io_uring_supported};
+use crate::support::io_uring::{
+    assert_fds_are_not_leaking, io_uring_supported, EnableIoUringIfSupported,
+};
 
 /// Count currently-open fds in this process.
 fn fd_count() -> usize {
@@ -116,6 +118,7 @@ fn uring_completed_then_dropped() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
+        .enable_io_uring_if_supported()
         .build()
         .unwrap();
 
