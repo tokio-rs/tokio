@@ -1118,8 +1118,10 @@ impl<T> DelayQueue<T> {
     /// ```
     #[track_caller]
     pub fn reserve(&mut self, additional: usize) {
+        // `Slab::reserve` makes room for `additional` entries on top of `len`,
+        // and `len <= MAX_ENTRIES`, so this cannot overflow.
         assert!(
-            self.slab.capacity() + additional <= MAX_ENTRIES,
+            additional <= MAX_ENTRIES - self.slab.len(),
             "max queue capacity exceeded"
         );
         self.slab.reserve(additional);
