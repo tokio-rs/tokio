@@ -375,8 +375,13 @@ impl AsyncRead for Mock {
 
             match self.inner.read(buf) {
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if let Some(rem) = self.inner.remaining_wait() {
-                        let until = Instant::now() + rem;
+                    // Preserve the active deadline. Checking the next action could
+                    // consume an expired wait before we register its timer.
+                    if self.inner.waiting.is_none() {
+                        // A scripted WouldBlock error can be followed by a wait.
+                        self.inner.action();
+                    }
+                    if let Some(until) = self.inner.waiting {
                         self.inner.sleep = Some(Box::pin(time::sleep_until(until)));
                     } else {
                         self.inner.read_wait = Some(cx.waker().clone());
@@ -573,5 +578,45 @@ impl<'a> fmt::Display for PanicMsgSnippet<'a> {
 impl Mock {
     fn pmsg(&self) -> PanicMsgSnippet<'_> {
         PanicMsgSnippet(&self.inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn read_after_wait_expires_during_poll() {
+        let mut builder = Builder::new();
+        // Bypass the minimum wait so the deadline is already due on the first poll.
+        builder.actions.push_back(Action::Wait(Duration::ZERO));
+        let mut mock = builder.read(b"x").build();
+        let mut read = crate::task::spawn(mock.read_u8());
+
+        let result = match read.poll() {
+            Poll::Ready(result) => result,
+            Poll::Pending => {
+                time::sleep(Duration::from_millis(2)).await;
+                assert!(read.is_woken(), "the expired wait did not wake the reader");
+                crate::assert_ready!(read.poll())
+            }
+        };
+        assert_eq!(result.unwrap(), b'x');
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_after_scripted_would_block_and_wait() {
+        let mut mock = Builder::new()
+            .read_error(io::ErrorKind::WouldBlock.into())
+            .wait(Duration::from_millis(1))
+            .read(b"x")
+            .build();
+
+        let mut read = crate::task::spawn(mock.read_u8());
+        crate::assert_pending!(read.poll());
+        time::sleep(Duration::from_millis(2)).await;
+        assert!(read.is_woken());
+        assert_eq!(crate::assert_ready_ok!(read.poll()), b'x');
     }
 }

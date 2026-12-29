@@ -2,8 +2,9 @@
 
 use std::io;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::{Duration, Instant};
+use tokio::time::{self, Duration, Instant};
 use tokio_test::io::Builder;
+use tokio_test::{assert_pending, assert_ready_ok, task};
 
 #[tokio::test]
 async fn read() {
@@ -137,6 +138,29 @@ async fn wait() {
         "consuming the whole mock only took {}ms",
         start.elapsed().as_millis()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn read_wakes_at_original_wait_deadline() {
+    let mut mock = Builder::new()
+        .write(b"w")
+        .wait(Duration::from_millis(20))
+        .read(b"r")
+        .build();
+
+    // Completing the write starts the wait before the reader is polled.
+    mock.write_all(b"w").await.unwrap();
+    time::advance(Duration::from_millis(10)).await;
+
+    let mut read = task::spawn(mock.read_u8());
+    assert_pending!(read.poll());
+
+    time::sleep(Duration::from_millis(11)).await;
+    assert!(
+        read.is_woken(),
+        "the original wait deadline did not wake the reader"
+    );
+    assert_eq!(assert_ready_ok!(read.poll()), b'r');
 }
 
 #[tokio::test(start_paused = true)]
