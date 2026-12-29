@@ -141,9 +141,9 @@ unsafe impl linked_list::Link for Arc<ScheduledIo> {
     unsafe fn pointers(
         target: NonNull<Self::Target>,
     ) -> NonNull<linked_list::Pointers<ScheduledIo>> {
-        // safety: `target.as_ref().linked_list_pointers` is a `UnsafeCell` that
-        // always returns a non-null pointer.
-        unsafe { NonNull::new_unchecked(target.as_ref().linked_list_pointers.get()) }
+        // SAFETY: The caller guarantees that `target` is valid, and a pointer
+        // to a field of a valid object is never null.
+        unsafe { NonNull::new_unchecked(&raw mut (*target.as_ptr()).linked_list_pointers) }
     }
 }
 
