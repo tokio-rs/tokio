@@ -113,13 +113,16 @@ fn contended_concurrent_single(g: &mut BenchmarkGroup<WallTime>) {
         b.iter(|| {
             let s = s.clone();
             rt.block_on(async move {
+                let permits = s.try_acquire_many(5).unwrap();
                 tokio::join! {
+                    biased;
                     task(s.clone()),
                     task(s.clone()),
                     task(s.clone()),
                     task(s.clone()),
                     task(s.clone()),
-                    task(s.clone())
+                    task(s.clone()),
+                    async { drop(permits) },
                 };
             })
         })
