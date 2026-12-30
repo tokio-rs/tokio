@@ -989,3 +989,11 @@ async fn wake_after_clear() {
 fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
+
+#[tokio::test]
+#[should_panic(expected = "max queue capacity exceeded")]
+async fn reserve_overflowing_length() {
+    let mut queue: DelayQueue<()> = DelayQueue::new();
+    queue.insert((), ms(1));
+    queue.reserve(usize::MAX);
+}
