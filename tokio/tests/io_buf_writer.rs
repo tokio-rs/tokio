@@ -721,3 +721,24 @@ async fn buf_writer_seek_preserves_state_on_pre_seek_poll_complete_pending() {
     assert_eq!(w.get_ref().seek_calls, vec![SeekFrom::Start(2)]);
     assert_eq!(w.stream_position().await.unwrap(), 2);
 }
+
+#[tokio::test]
+async fn buf_writer_write_after_cancelled_seek_clears_seek_state() {
+    let mut w = BufWriter::with_capacity(8, MockSeekWriter::new());
+    w.write_all(b"abcd").await.unwrap();
+
+    // Start a seek and cancel it while `flush_buf` is pending, leaving
+    // `BufWriter` in `SeekState::Start(Start(0))` without submitting the seek.
+    w.get_mut().next_write = Some(MockAction::Pending);
+    {
+        let mut seek = spawn(w.seek(SeekFrom::Start(0)));
+        assert_pending!(seek.poll());
+    }
+    assert!(w.get_ref().seek_calls.is_empty());
+
+    // Subsequent writes and `stream_position` must not execute the cancelled seek.
+    w.write_all(b"ef").await.unwrap();
+    assert_eq!(w.stream_position().await.unwrap(), 6);
+    assert_eq!(w.get_ref().seek_calls, vec![SeekFrom::Current(0)]);
+    assert_eq!(w.get_ref().inner.get_ref(), b"abcdef");
+}

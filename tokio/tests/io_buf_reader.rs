@@ -482,3 +482,62 @@ fn zero_capacity_panics() {
 fn zero_capacity_buf_stream_panics() {
     tokio::io::BufStream::with_capacity(0, 8, Cursor::new(Vec::new()));
 }
+
+#[tokio::test]
+async fn read_after_cancelled_seek_preserves_buffer_and_position() {
+    struct PendingSeekReader<'a> {
+        inner: Cursor<&'a [u8]>,
+        pending_once: bool,
+    }
+
+    impl AsyncRead for PendingSeekReader<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncSeek for PendingSeekReader<'_> {
+        fn start_seek(mut self: Pin<&mut Self>, pos: SeekFrom) -> io::Result<()> {
+            self.pending_once = true;
+            Pin::new(&mut self.inner).start_seek(pos)
+        }
+
+        fn poll_complete(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<u64>> {
+            if std::mem::take(&mut self.pending_once) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Pin::new(&mut self.inner).poll_complete(cx)
+        }
+    }
+
+    let data: Vec<u8> = (0..50).collect();
+    let mut reader = BufReader::with_capacity(
+        64,
+        PendingSeekReader {
+            inner: Cursor::new(&data),
+            pending_once: false,
+        },
+    );
+
+    // Start a seek and cancel it while `BufReader` is in `SeekState::Pending`.
+    {
+        let mut seek = spawn(reader.seek(SeekFrom::Start(10)));
+        assert_pending!(seek.poll());
+    }
+
+    // Read 5 bytes from the post-seek position; the remaining 35 bytes stay buffered.
+    let mut out = [0u8; 5];
+    reader.read_exact(&mut out).await.unwrap();
+    assert_eq!(out, [10, 11, 12, 13, 14]);
+
+    // `stream_position` must not discard the unread post-seek buffer.
+    assert_eq!(reader.stream_position().await.unwrap(), 15);
+    let mut rest = [0u8; 5];
+    reader.read_exact(&mut rest).await.unwrap();
+    assert_eq!(rest, [15, 16, 17, 18, 19]);
+}

@@ -113,8 +113,14 @@ impl<R: AsyncRead> AsyncRead for BufReader<R> {
         // (larger than our internal buffer), bypass our internal buffer
         // entirely.
         if self.pos == self.cap && buf.remaining() >= self.buf.len() {
+            if matches!(self.seek_state, SeekState::Start(_)) {
+                *self.as_mut().project().seek_state = SeekState::Init;
+            }
             let res = ready!(self.as_mut().get_pin_mut().poll_read(cx, buf));
-            self.discard_buffer();
+            self.as_mut().discard_buffer();
+            if res.is_ok() {
+                *self.project().seek_state = SeekState::Init;
+            }
             return Poll::Ready(res);
         }
         let rem = ready!(self.as_mut().poll_fill_buf(cx))?;
@@ -129,6 +135,10 @@ impl<R: AsyncRead> AsyncBufRead for BufReader<R> {
     fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
         let me = self.project();
 
+        if matches!(*me.seek_state, SeekState::Start(_)) {
+            *me.seek_state = SeekState::Init;
+        }
+
         // If we've reached the end of our internal buffer then we need to fetch
         // some more data from the underlying reader.
         // Branch using `>=` instead of the more correct `==`
@@ -139,6 +149,7 @@ impl<R: AsyncRead> AsyncBufRead for BufReader<R> {
             ready!(me.inner.poll_read(cx, &mut buf))?;
             *me.cap = buf.filled().len();
             *me.pos = 0;
+            *me.seek_state = SeekState::Init;
         }
         Poll::Ready(Ok(&me.buf[*me.pos..*me.cap]))
     }
@@ -262,18 +273,24 @@ impl<R: AsyncRead + AsyncSeek> AsyncSeek for BufReader<R> {
 
 impl<R: AsyncRead + AsyncWrite> AsyncWrite for BufReader<R> {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if matches!(self.seek_state, SeekState::Start(_)) {
+            *self.as_mut().project().seek_state = SeekState::Init;
+        }
         self.get_pin_mut().poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        if matches!(self.seek_state, SeekState::Start(_)) {
+            *self.as_mut().project().seek_state = SeekState::Init;
+        }
         self.get_pin_mut().poll_write_vectored(cx, bufs)
     }
 
@@ -281,11 +298,17 @@ impl<R: AsyncRead + AsyncWrite> AsyncWrite for BufReader<R> {
         self.get_ref().is_write_vectored()
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if matches!(self.seek_state, SeekState::Start(_)) {
+            *self.as_mut().project().seek_state = SeekState::Init;
+        }
         self.get_pin_mut().poll_flush(cx)
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if matches!(self.seek_state, SeekState::Start(_)) {
+            *self.as_mut().project().seek_state = SeekState::Init;
+        }
         self.get_pin_mut().poll_shutdown(cx)
     }
 }
