@@ -367,3 +367,189 @@ async fn poll_write_vectored_4() {
     let n = assert_ready!(tx.poll_write_vectored(&mut noop_context(), io_slices)).unwrap();
     assert_eq!(n, 0);
 }
+
+#[cfg(all(panic = "unwind", not(target_os = "wasi")))]
+mod ignore_lock_poisoning {
+    use super::*;
+    use futures_test::task::new_count_waker;
+    use std::io::ErrorKind;
+    use std::panic::{self, AssertUnwindSafe};
+    use std::pin::Pin;
+    use std::task::{Context, RawWaker, RawWakerVTable, Waker};
+
+    fn panicking_waker() -> Waker {
+        fn clone(_: *const ()) -> RawWaker {
+            panic!("waker clone panicked");
+        }
+        fn noop(_: *const ()) {}
+
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        // SAFETY: The vtable functions never dereference the null data pointer,
+        // `noop` is a valid no-op for wake/wake_by_ref/drop, and `clone` panics
+        // without returning an invalid `RawWaker`.
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    #[test]
+    fn poison_on_poll_read_allows_subsequent_operations() {
+        let (mut tx, mut rx) = simplex::new(4);
+
+        // Register a normal receiver waker first to ensure a panic in a later
+        // `Waker::clone` does not lose the previously registered waker.
+        let (rx_waker, rx_wake_count) = new_count_waker();
+        {
+            let mut cx = Context::from_waker(&rx_waker);
+            let mut buf = [0u8; 4];
+            let mut read_buf = ReadBuf::new(&mut buf);
+            assert_pending!(Pin::new(&mut rx).poll_read(&mut cx, &mut read_buf));
+        }
+
+        // Poison the internal mutex via a panicking waker during `poll_read`.
+        let waker = panicking_waker();
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut cx = Context::from_waker(&waker);
+            let mut buf = [0u8; 4];
+            let mut read_buf = ReadBuf::new(&mut buf);
+            let _ = Pin::new(&mut rx).poll_read(&mut cx, &mut read_buf);
+        }));
+        assert!(res.is_err());
+
+        // `poll_write` recovers the poisoned lock and wakes the previously registered reader.
+        let n = assert_ready!(Pin::new(&mut tx).poll_write(&mut noop_context(), b"ab")).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(rx_wake_count.get(), 1);
+
+        // `poll_flush` and `poll_write_vectored` succeed on the poisoned lock.
+        assert_ready!(Pin::new(&mut tx).poll_flush(&mut noop_context())).unwrap();
+        let io_slices = &[IoSlice::new(b"c"), IoSlice::new(b"d")];
+        let n =
+            assert_ready!(Pin::new(&mut tx).poll_write_vectored(&mut noop_context(), io_slices))
+                .unwrap();
+        assert_eq!(n, 2);
+
+        // Buffer is now full; park a writer and verify `poll_read` drains bytes and wakes it.
+        let (tx_waker, tx_wake_count) = new_count_waker();
+        {
+            let mut cx = Context::from_waker(&tx_waker);
+            assert_pending!(Pin::new(&mut tx).poll_write(&mut cx, b"e"));
+        }
+        assert_eq!(tx_wake_count.get(), 0);
+
+        let mut out = [0u8; 4];
+        let mut read_buf = ReadBuf::new(&mut out);
+        assert_ready!(Pin::new(&mut rx).poll_read(&mut noop_context(), &mut read_buf)).unwrap();
+        assert_eq!(read_buf.filled(), b"abcd");
+        assert_eq!(tx_wake_count.get(), 1);
+
+        // Write one more byte, park reader after reading it, then verify `poll_shutdown` wakes it.
+        let n = assert_ready!(Pin::new(&mut tx).poll_write(&mut noop_context(), b"e")).unwrap();
+        assert_eq!(n, 1);
+
+        let mut single = [0u8; 1];
+        let mut read_buf = ReadBuf::new(&mut single);
+        assert_ready!(Pin::new(&mut rx).poll_read(&mut noop_context(), &mut read_buf)).unwrap();
+        assert_eq!(read_buf.filled(), b"e");
+
+        let (rx_waker2, rx_wake_count2) = new_count_waker();
+        {
+            let mut cx = Context::from_waker(&rx_waker2);
+            let mut read_buf = ReadBuf::new(&mut single);
+            assert_pending!(Pin::new(&mut rx).poll_read(&mut cx, &mut read_buf));
+        }
+        assert_eq!(rx_wake_count2.get(), 0);
+
+        assert_ready!(Pin::new(&mut tx).poll_shutdown(&mut noop_context())).unwrap();
+        assert_eq!(rx_wake_count2.get(), 1);
+
+        // Reader now observes EOF and both halves drop cleanly.
+        let mut read_buf = ReadBuf::new(&mut single);
+        assert_ready!(Pin::new(&mut rx).poll_read(&mut noop_context(), &mut read_buf)).unwrap();
+        assert!(read_buf.filled().is_empty());
+    }
+
+    #[test]
+    fn poison_on_poll_write_vectored_allows_subsequent_operations() {
+        let (mut tx, mut rx) = simplex::new(2);
+        let n = assert_ready!(Pin::new(&mut tx).poll_write(&mut noop_context(), b"hi")).unwrap();
+        assert_eq!(n, 2);
+
+        // Poison the internal mutex via a panicking waker during `poll_write_vectored`.
+        let waker = panicking_waker();
+        let res = panic::catch_unwind(AssertUnwindSafe(|| {
+            let mut cx = Context::from_waker(&waker);
+            let io_slices = &[IoSlice::new(b"!")];
+            let _ = Pin::new(&mut tx).poll_write_vectored(&mut cx, io_slices);
+        }));
+        assert!(res.is_err());
+
+        let mut buf = [0u8; 2];
+        let mut read_buf = ReadBuf::new(&mut buf);
+        assert_ready!(Pin::new(&mut rx).poll_read(&mut noop_context(), &mut read_buf)).unwrap();
+        assert_eq!(read_buf.filled(), b"hi");
+
+        let io_slices = &[IoSlice::new(b"o"), IoSlice::new(b"k")];
+        let n =
+            assert_ready!(Pin::new(&mut tx).poll_write_vectored(&mut noop_context(), io_slices))
+                .unwrap();
+        assert_eq!(n, 2);
+
+        assert_ready!(Pin::new(&mut tx).poll_flush(&mut noop_context())).unwrap();
+        assert_ready!(Pin::new(&mut tx).poll_shutdown(&mut noop_context())).unwrap();
+
+        let mut read_buf = ReadBuf::new(&mut buf);
+        assert_ready!(Pin::new(&mut rx).poll_read(&mut noop_context(), &mut read_buf)).unwrap();
+        assert_eq!(read_buf.filled(), b"ok");
+
+        let mut read_buf = ReadBuf::new(&mut buf);
+        assert_ready!(Pin::new(&mut rx).poll_read(&mut noop_context(), &mut read_buf)).unwrap();
+        assert!(read_buf.filled().is_empty());
+    }
+
+    #[test]
+    fn poison_on_poll_write_drop_during_unwind() {
+        let (mut tx, mut rx) = simplex::new(2);
+        let n = assert_ready!(Pin::new(&mut tx).poll_write(&mut noop_context(), b"hi")).unwrap();
+        assert_eq!(n, 2);
+
+        // Move `tx` into the closure so `Sender::drop` runs during unwind on a poisoned lock.
+        let waker = panicking_waker();
+        let res = panic::catch_unwind(AssertUnwindSafe(move || {
+            let mut cx = Context::from_waker(&waker);
+            let _ = Pin::new(&mut tx).poll_write(&mut cx, b"!");
+        }));
+        assert!(res.is_err());
+
+        // `rx` still reads the buffered bytes, then sees EOF because `Sender::drop` closed it.
+        let mut buf = [0u8; 2];
+        let mut read_buf = ReadBuf::new(&mut buf);
+        assert_ready!(Pin::new(&mut rx).poll_read(&mut noop_context(), &mut read_buf)).unwrap();
+        assert_eq!(read_buf.filled(), b"hi");
+
+        let mut read_buf = ReadBuf::new(&mut buf);
+        assert_ready!(Pin::new(&mut rx).poll_read(&mut noop_context(), &mut read_buf)).unwrap();
+        assert!(read_buf.filled().is_empty());
+    }
+
+    #[test]
+    fn poison_on_poll_read_drop_during_unwind() {
+        let (mut tx, mut rx) = simplex::new(2);
+
+        // Move `rx` into the closure so `Receiver::drop` runs during unwind on a poisoned lock.
+        let waker = panicking_waker();
+        let res = panic::catch_unwind(AssertUnwindSafe(move || {
+            let mut cx = Context::from_waker(&waker);
+            let mut buf = [0u8; 2];
+            let mut read_buf = ReadBuf::new(&mut buf);
+            let _ = Pin::new(&mut rx).poll_read(&mut cx, &mut read_buf);
+        }));
+        assert!(res.is_err());
+
+        // `tx` sees `BrokenPipe` because `Receiver::drop` closed the channel.
+        let err =
+            assert_ready!(Pin::new(&mut tx).poll_write(&mut noop_context(), b"hi")).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+
+        let err = assert_ready!(Pin::new(&mut tx).poll_flush(&mut noop_context())).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::BrokenPipe);
+    }
+}
