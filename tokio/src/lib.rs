@@ -507,6 +507,12 @@
 //! [`AsyncFd`](crate::io::unix::AsyncFd) behave as on native. Node has no
 //! `socketpair(2)` (so `UnixStream::pair`), no datagram `AF_UNIX` (so
 //! `UnixDatagram`), and no `SO_PEERCRED` (so `peer_cred`).
+//!
+//! Under the `tokio_unstable` flag and without pthreads, a name is resolved
+//! through Emscripten's `emscripten_dns_lookup_promise` rather than on the
+//! blocking pool: the lookup completes from the host event loop, with no
+//! stack suspended for it, so other tasks run meanwhile. Such a build
+//! requires Emscripten 7.0.6 or later.
 
 // Test that pointer width is compatible. This asserts that e.g. usize is at
 // least 32 bits, which a lot of components in Tokio currently assumes.

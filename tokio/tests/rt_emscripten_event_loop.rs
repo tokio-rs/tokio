@@ -12,6 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -64,8 +65,8 @@ fn post_tick(after: Duration) {
 }
 
 /// Hands the loop to the host and yields to it, suspended without any
-/// runtime entered, until a task on it has run.
-fn run_hosted(builder: &mut Builder) {
+/// runtime entered, until `task` has run on it.
+fn run_hosted(builder: &mut Builder, task: impl Future<Output = ()> + 'static) {
     let el = builder
         .on_work_available(|| post_tick(Duration::ZERO))
         .build_local_event_loop(Default::default())
@@ -73,7 +74,7 @@ fn run_hosted(builder: &mut Builder) {
     let done = Rc::new(Cell::new(false));
     let d = done.clone();
     el.spawn_local(async move {
-        tokio::task::yield_now().await;
+        task.await;
         d.set(true);
     });
     HOSTED.with(|hosted| *hosted.borrow_mut() = Some(el));
@@ -99,7 +100,10 @@ fn tick_from_host_callback() {
     if !jspi_linked() {
         return;
     }
-    run_hosted(Builder::new_current_thread().enable_time());
+    run_hosted(
+        Builder::new_current_thread().enable_time(),
+        tokio::task::yield_now(),
+    );
 }
 
 // The same through the I/O driver's zero-timeout `epoll_wait`.
@@ -109,7 +113,80 @@ fn tick_from_host_callback_with_io_driver() {
     if !jspi_linked() {
         return;
     }
-    run_hosted(Builder::new_current_thread().enable_all());
+    run_hosted(
+        Builder::new_current_thread().enable_all(),
+        tokio::task::yield_now(),
+    );
+}
+
+// The host resolves a name, with no stack waiting for it: a host callback
+// has none that could. Needs `-sNODERAWSOCKETS` for a real lookup.
+#[cfg(feature = "net")]
+#[test]
+fn lookup_host_from_host_callback() {
+    use tokio::net::lookup_host;
+
+    if !jspi_linked() {
+        return;
+    }
+    run_hosted(Builder::new_current_thread().enable_all(), async {
+        let addrs: Vec<_> = lookup_host("localhost:80").await.unwrap().collect();
+        assert!(!addrs.is_empty());
+        assert!(addrs.iter().all(|a| a.ip().is_loopback() && a.port() == 80));
+
+        let addrs: Vec<_> = lookup_host(("localhost", 81)).await.unwrap().collect();
+        assert!(addrs.iter().all(|a| a.ip().is_loopback() && a.port() == 81));
+
+        let err = lookup_host("localhost:http").await.err().unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        assert!(lookup_host(":80").await.is_err());
+
+        let err = lookup_host("name.invalid:80").await.err().unwrap();
+        assert!(err
+            .to_string()
+            .contains("failed to lookup address information"));
+    });
+}
+
+// A lookup begun in a tick is left with the host, without JSPI too.
+#[cfg(feature = "net")]
+#[test]
+fn lookup_host_in_a_tick_is_left_with_the_host() {
+    let mut el = Builder::new_current_thread()
+        .enable_all()
+        .build_local_event_loop(Default::default())
+        .unwrap();
+    let lookup = el.spawn_local(async {
+        tokio::net::lookup_host("localhost:80")
+            .await
+            .map(Iterator::count)
+    });
+    el.tick(64);
+    assert!(!lookup.is_finished());
+}
+
+// A park's suspension lets the host complete the lookup, which unparks it.
+#[cfg(feature = "net")]
+#[test]
+fn lookup_host_completes_in_a_park() {
+    if !jspi_linked() {
+        return;
+    }
+    let mut el = Builder::new_current_thread()
+        .enable_all()
+        .build_local_event_loop(Default::default())
+        .unwrap();
+    let lookup = el.spawn_local(async {
+        tokio::net::lookup_host("localhost:80")
+            .await
+            .map(Iterator::count)
+    });
+    let start = Instant::now();
+    while !lookup.is_finished() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        el.park_and_tick(Some(Duration::from_secs(5)), 64);
+    }
 }
 
 thread_local! {
