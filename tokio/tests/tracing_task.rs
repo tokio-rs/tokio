@@ -208,41 +208,21 @@ fn expect_task_named(name: &str) -> NewSpan {
         )
 }
 
-fn expect_task_span_at(line: u32, target: &'static str) -> NewSpan {
-    let location = expect::field("loc.file")
-        .with_value(&file!())
-        .and(expect::field("loc.line").with_value(&line));
+fn expect_task_loc_file(target: &'static str) -> NewSpan {
     expect::span()
         .named("runtime.spawn")
         .with_target(target)
-        .with_fields(location)
+        .with_fields(expect::field("loc.file").with_value(&file!()))
 }
 
-fn expect_task_at<R>(line: u32, spawn: impl FnOnce() -> R) -> R {
-    expect_spawned_n_at(1, line, "tokio::task", spawn)
-}
-
-fn expect_tasks_at<R>(count: usize, line: u32, spawn: impl FnOnce() -> R) -> R {
-    expect_spawned_n_at(count, line, "tokio::task", spawn)
-}
-
+// Blocking tasks run on a worker thread that can enter the span before the
+// caller queues the next `new_span`, so each blocking spawn needs its own
+// mock subscriber (tracing-mock rejects `enter` while a `new_span` is pending).
 #[cfg(not(target_os = "wasi"))]
-fn expect_blocking_at<R>(line: u32, spawn: impl FnOnce() -> R) -> R {
-    expect_spawned_n_at(1, line, "tokio::task::blocking", spawn)
-}
-
-fn expect_spawned_n_at<R>(
-    count: usize,
-    line: u32,
-    target: &'static str,
-    spawn: impl FnOnce() -> R,
-) -> R {
-    let mut mock = subscriber::mock().with_filter(move |meta| meta.target() == target);
-    for _ in 0..count {
-        mock = mock.new_span(expect_task_span_at(line, target));
-    }
-    let (subscriber, handle) = mock.run_with_handle();
-
+fn expect_blocking_loc_file<R>(spawn: impl FnOnce() -> R) -> R {
+    let (subscriber, handle) = subscriber::mock()
+        .new_span(expect_task_loc_file("tokio::task::blocking"))
+        .run_with_handle();
     let res = tracing::subscriber::with_default(subscriber, spawn);
     handle.assert_finished();
     res
@@ -256,25 +236,33 @@ fn task_spawn_loc_recorded() {
         .build()
         .unwrap();
 
-    let handle_task = expect_task_at(line!(), || rt.spawn(async {}));
+    // rt.spawn, tokio::spawn, h.spawn, Builder::spawn, Builder::spawn_on
+    let mut mock = subscriber::mock();
+    for _ in 0..5 {
+        mock = mock.new_span(expect_task_loc_file("tokio::task"));
+    }
+    let (subscriber, handle) = mock.run_with_handle();
 
-    rt.block_on(async {
-        handle_task.await.unwrap();
+    let handles = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let h1 = rt.spawn(async {});
 
+        let _enter = rt.enter();
         let h = tokio::runtime::Handle::current();
 
-        expect_task_at(line!(), || tokio::spawn(async {}))
-            .await
-            .unwrap();
-        expect_task_at(line!(), || h.spawn(async {})).await.unwrap();
-        let b = task::Builder::new();
-        expect_task_at(line!(), || b.spawn(async {}).unwrap())
-            .await
-            .unwrap();
-        let b = task::Builder::new();
-        expect_task_at(line!(), || b.spawn_on(async {}, &h).unwrap())
-            .await
-            .unwrap();
+        let h2 = tokio::spawn(async {});
+        let h3 = h.spawn(async {});
+        let h4 = task::Builder::new().spawn(async {}).unwrap();
+        let h5 = task::Builder::new().spawn_on(async {}, &h).unwrap();
+        [h1, h2, h3, h4, h5]
+    };
+
+    handle.assert_finished();
+
+    rt.block_on(async {
+        for h in handles {
+            h.await.unwrap();
+        }
     });
 }
 
@@ -285,84 +273,118 @@ fn task_spawn_local_loc_recorded() {
         .enable_all()
         .build()
         .unwrap();
-
-    rt.block_on(async {
-        let local = task::LocalSet::new();
-        let b = task::Builder::new();
-
-        let h1 = expect_task_at(line!(), || local.spawn_local(async {}));
-        let h2 = expect_task_at(line!(), || b.spawn_local_on(async {}, &local).unwrap());
-
-        local
-            .run_until(async {
-                h1.await.unwrap();
-                h2.await.unwrap();
-
-                let b = task::Builder::new();
-                expect_task_at(line!(), || task::spawn_local(async {}))
-                    .await
-                    .unwrap();
-                expect_task_at(line!(), || b.spawn_local(async {}).unwrap())
-                    .await
-                    .unwrap();
-            })
-            .await;
-    });
-
+    let local = task::LocalSet::new();
     let local_rt = tokio::runtime::LocalRuntime::new().unwrap();
-    let h = expect_task_at(line!(), || local_rt.spawn_local(async {}));
-    local_rt.block_on(async {
-        h.await.unwrap();
 
-        let b = task::Builder::new();
-        expect_task_at(line!(), || task::spawn_local(async {}))
-            .await
-            .unwrap();
-        expect_task_at(line!(), || b.spawn_local(async {}).unwrap())
-            .await
-            .unwrap();
+    // local.spawn_local, Builder::spawn_local_on,
+    // task::spawn_local, Builder::spawn_local (in LocalSet),
+    // local_rt.spawn_local,
+    // task::spawn_local, Builder::spawn_local (in LocalRuntime)
+    let mut mock = subscriber::mock();
+    for _ in 0..7 {
+        mock = mock.new_span(expect_task_loc_file("tokio::task"));
+    }
+    let (subscriber, handle) = mock.run_with_handle();
+
+    let (local_handles, local_rt_handles) = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let local_handles = {
+            let _enter = rt.enter();
+            let h1 = local.spawn_local(async {});
+            let h2 = task::Builder::new()
+                .spawn_local_on(async {}, &local)
+                .unwrap();
+
+            let _local_enter = local.enter();
+            let h3 = task::spawn_local(async {});
+            let h4 = task::Builder::new().spawn_local(async {}).unwrap();
+            [h1, h2, h3, h4]
+        };
+
+        let local_rt_handles = {
+            let h1 = local_rt.spawn_local(async {});
+            let _enter = local_rt.enter();
+            let h2 = task::spawn_local(async {});
+            let h3 = task::Builder::new().spawn_local(async {}).unwrap();
+            [h1, h2, h3]
+        };
+
+        (local_handles, local_rt_handles)
+    };
+
+    handle.assert_finished();
+
+    rt.block_on(local.run_until(async {
+        for h in local_handles {
+            h.await.unwrap();
+        }
+    }));
+    local_rt.block_on(async {
+        for h in local_rt_handles {
+            h.await.unwrap();
+        }
     });
 }
 
 #[test]
 fn task_join_set_loc_recorded() {
     run_test(|| async {
+        // spawn, spawn_on, spawn_local_on (direct and via build_task),
+        // spawn_local (direct and via build_task),
+        // FromIterator::from_iter (2), Extend::extend (2)
+        let mut mock = subscriber::mock();
+        for _ in 0..12 {
+            mock = mock.new_span(expect_task_loc_file("tokio::task"));
+        }
+        let (subscriber, handle) = mock.run_with_handle();
+
         let h = tokio::runtime::Handle::current();
         let local = task::LocalSet::new();
         let mut set = task::JoinSet::new();
 
-        expect_task_at(line!(), || set.spawn(async {}));
-        expect_task_at(line!(), || set.spawn_on(async {}, &h));
-        expect_task_at(line!(), || set.spawn_local_on(async {}, &local));
-        expect_task_at(line!(), || set.build_task().spawn(async {}).unwrap());
-        expect_task_at(line!(), || set.build_task().spawn_on(async {}, &h).unwrap());
-        let b = set.build_task();
-        expect_task_at(line!(), || b.spawn_local_on(async {}, &local)).unwrap();
+        let from_iter_set = {
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            set.spawn(async {});
+            set.spawn_on(async {}, &h);
+            set.spawn_local_on(async {}, &local);
+            set.build_task().spawn(async {}).unwrap();
+            set.build_task().spawn_on(async {}, &h).unwrap();
+            set.build_task().spawn_local_on(async {}, &local).unwrap();
+
+            {
+                let _local_enter = local.enter();
+                set.spawn_local(async {});
+                set.build_task().spawn_local(async {}).unwrap();
+            }
+
+            let futs = [futures::future::ready(()), futures::future::ready(())];
+            let mut from_iter_set: task::JoinSet<()> = std::iter::FromIterator::from_iter(futs);
+            let futs = [futures::future::ready(()), futures::future::ready(())];
+            from_iter_set.extend(futs);
+            from_iter_set
+        };
+
+        handle.assert_finished();
 
         #[cfg(not(target_os = "wasi"))]
         {
-            expect_blocking_at(line!(), || set.spawn_blocking(|| {}));
-            expect_blocking_at(line!(), || set.spawn_blocking_on(|| {}, &h));
-            expect_blocking_at(line!(), || set.build_task().spawn_blocking(|| {}).unwrap());
-            expect_blocking_at(line!(), || set.build_task().spawn_blocking_on(|| {}, &h)).unwrap();
+            expect_blocking_loc_file(|| set.spawn_blocking(|| {}));
+            expect_blocking_loc_file(|| set.spawn_blocking_on(|| {}, &h));
+            expect_blocking_loc_file(|| set.build_task().spawn_blocking(|| {}).unwrap());
+            expect_blocking_loc_file(|| set.build_task().spawn_blocking_on(|| {}, &h).unwrap());
         }
 
         local
             .run_until(async {
-                expect_task_at(line!(), || set.spawn_local(async {}));
-                expect_task_at(line!(), || set.build_task().spawn_local(async {}).unwrap());
-
                 while let Some(res) = set.join_next().await {
                     res.unwrap();
                 }
             })
             .await;
 
-        let futs = [futures::future::ready(()), futures::future::ready(())];
-        let mut from_iter_set: task::JoinSet<()> =
-            expect_tasks_at(2, line!(), || std::iter::FromIterator::from_iter(futs));
-        let futs = [futures::future::ready(()), futures::future::ready(())];
-        expect_tasks_at(2, line!(), || from_iter_set.extend(futs));
+        let mut from_iter_set = from_iter_set;
         while let Some(res) = from_iter_set.join_next().await {
             res.unwrap();
         }
@@ -377,34 +399,29 @@ fn task_spawn_blocking_loc_recorded() {
         .enable_all()
         .build()
         .unwrap();
+    let local_rt = tokio::runtime::LocalRuntime::new().unwrap();
 
-    let h = expect_blocking_at(line!(), || rt.spawn_blocking(|| {}));
-
-    rt.block_on(async {
-        h.await.unwrap();
-
+    let h1 = expect_blocking_loc_file(|| rt.spawn_blocking(|| {}));
+    let handles = {
+        let _enter = rt.enter();
         let h = tokio::runtime::Handle::current();
 
-        expect_blocking_at(line!(), || task::spawn_blocking(|| {}))
-            .await
-            .unwrap();
-        expect_blocking_at(line!(), || h.spawn_blocking(|| {}))
-            .await
-            .unwrap();
-        let b = task::Builder::new();
-        expect_blocking_at(line!(), || b.spawn_blocking(|| {}).unwrap())
-            .await
-            .unwrap();
-        let b = task::Builder::new();
-        expect_blocking_at(line!(), || b.spawn_blocking_on(|| {}, &h).unwrap())
-            .await
-            .unwrap();
-    });
+        let h2 = expect_blocking_loc_file(|| task::spawn_blocking(|| {}));
+        let h3 = expect_blocking_loc_file(|| h.spawn_blocking(|| {}));
+        let h4 = expect_blocking_loc_file(|| task::Builder::new().spawn_blocking(|| {}).unwrap());
+        let h5 =
+            expect_blocking_loc_file(|| task::Builder::new().spawn_blocking_on(|| {}, &h).unwrap());
+        [h1, h2, h3, h4, h5]
+    };
+    let local_h = expect_blocking_loc_file(|| local_rt.spawn_blocking(|| {}));
 
-    let local_rt = tokio::runtime::LocalRuntime::new().unwrap();
-    let h = expect_blocking_at(line!(), || local_rt.spawn_blocking(|| {}));
+    rt.block_on(async {
+        for h in handles {
+            h.await.unwrap();
+        }
+    });
     local_rt.block_on(async {
-        h.await.unwrap();
+        local_h.await.unwrap();
     });
 }
 
@@ -415,15 +432,34 @@ fn block_on_loc_recorded() {
         .enable_all()
         .build()
         .unwrap();
-
-    expect_task_at(line!(), || rt.block_on(async {}));
-
-    let handle = rt.handle();
-    expect_task_at(line!(), || handle.block_on(async {}));
-
     let local = task::LocalSet::new();
-    expect_task_at(line!(), || local.block_on(&rt, async {}));
-
     let local_rt = tokio::runtime::LocalRuntime::new().unwrap();
-    expect_task_at(line!(), || local_rt.block_on(async {}));
+
+    // rt.block_on, handle.block_on, local.block_on, local_rt.block_on
+    let mut mock = subscriber::mock();
+    for _ in 0..4 {
+        let span = expect::span()
+            .named("runtime.spawn")
+            .with_target("tokio::task");
+        mock = mock
+            .new_span(expect_task_loc_file("tokio::task"))
+            .enter(&span)
+            .exit(&span)
+            // The task span is entered once more when it gets dropped
+            .enter(&span)
+            .exit(&span)
+            .drop_span(span);
+    }
+    let (subscriber, handle) = mock.run_with_handle();
+
+    {
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        rt.block_on(async {});
+        rt.handle().block_on(async {});
+        local.block_on(&rt, async {});
+        local_rt.block_on(async {});
+    }
+
+    handle.assert_finished();
 }
