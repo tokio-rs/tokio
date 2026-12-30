@@ -16,7 +16,11 @@ impl Pack {
 
     /// Value is packed in the `width` more-significant bits.
     pub(crate) const fn then(&self, width: u32) -> Pack {
+        if width == 0 {
+            return Pack { mask: 0, shift: 0 };
+        }
         let shift = usize::BITS - self.mask.leading_zeros();
+        assert!(width <= usize::BITS - shift);
         let mask = mask_for(width) << shift;
 
         Pack { mask, shift }
@@ -61,4 +65,31 @@ pub(crate) const fn mask_for(n: u32) -> usize {
 /// Unpacks a value using a mask & shift.
 pub(crate) const fn unpack(src: usize, mask: usize, shift: u32) -> usize {
     (src & mask) >> shift
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pack_then_packs_after_existing_width() {
+        let pack = Pack::least_significant(4).then(8);
+        assert_eq!(pack.width(), 8);
+        let packed = pack.pack(0xab, 0x5);
+        assert_eq!(pack.unpack(packed), 0xab);
+        assert_eq!(packed & 0xf, 0x5);
+    }
+
+    #[test]
+    fn pack_then_zero_width_is_empty() {
+        let pack = Pack::least_significant(4).then(0);
+        assert_eq!(pack.width(), 0);
+        assert_eq!(pack.pack(0, 0x1234), 0x1234);
+    }
+
+    #[test]
+    #[should_panic]
+    fn pack_then_panics_past_msb() {
+        let _ = Pack::least_significant(60).then(8);
+    }
 }
