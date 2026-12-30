@@ -70,4 +70,8 @@ pub(crate) struct Config {
     /// from polling the I/O driver to polling its own tasks (requires
     /// `tokio_unstable`).
     pub(crate) enable_eager_driver_handoff: bool,
+
+    /// If `true`, the last searching worker only wakes another worker when it
+    /// finds a task if more tasks are queued (requires `tokio_unstable`).
+    pub(crate) disable_speculative_wakeups: bool,
 }

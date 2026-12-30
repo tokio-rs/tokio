@@ -160,6 +160,10 @@ pub struct Builder {
     /// `tokio_unstable`).
     enable_eager_driver_handoff: bool,
 
+    /// Whether the last searching worker wakes another worker only if more
+    /// tasks are queued.
+    disable_speculative_wakeups: bool,
+
     /// When true, the blocking pool uses the sharded queue implementation.
     pub(super) sharded_blocking_queue: bool,
 
@@ -381,6 +385,7 @@ impl Builder {
 
             // Eager driver handoff is disabled by default.
             enable_eager_driver_handoff: false,
+            disable_speculative_wakeups: false,
 
             sharded_blocking_queue: sharded_blocking_queue_default(),
 
@@ -488,6 +493,58 @@ impl Builder {
     #[cfg_attr(docsrs, doc(cfg(all(tokio_unstable, feature = "rt-multi-thread"))))]
     pub fn enable_eager_driver_handoff(&mut self) -> &mut Self {
         self.enable_eager_driver_handoff = true;
+        self
+    }
+
+    /// Disables speculative wakeups of parked workers in multi-threaded
+    /// runtimes.
+    ///
+    /// By default, when the last worker that was searching for work finds a
+    /// task, it always wakes a parked worker to continue the search, without
+    /// checking whether there is anything left to find. When tasks arrive one
+    /// at a time, as in a lightly loaded server with short polls, the woken
+    /// worker usually finds nothing and parks again.
+    ///
+    /// When this option is enabled, the last searching worker first checks the
+    /// run queues, and only wakes another worker if a task is queued. This can
+    /// reduce CPU usage and context switches.
+    ///
+    /// The drawback is that a speculatively woken worker also takes over the
+    /// I/O and time drivers if they are free. With this option, I/O and timer
+    /// notifications are more likely to wait until a running poll completes,
+    /// even though other workers are idle. It should therefore only be used if
+    /// all tasks have short polls, or together with
+    /// [`enable_eager_driver_handoff`], which wakes another worker precisely
+    /// when the drivers need one.
+    ///
+    /// This option only applies to multi-threaded runtimes. Attempting to use
+    /// this option with any other runtime type will have no effect.
+    ///
+    /// **Note**: This is an [unstable API][unstable]. Disabling speculative
+    /// wakeups is an experimental feature whose behavior may be removed or
+    /// changed in 1.x releases. See [the documentation on unstable
+    /// features][unstable] for details.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(not(target_family = "wasm"))]
+    /// # {
+    /// use tokio::runtime;
+    ///
+    /// let rt = runtime::Builder::new_multi_thread()
+    ///     .disable_speculative_wakeups()
+    ///     .build()
+    ///     .unwrap();
+    /// # }
+    /// ```
+    ///
+    /// [`enable_eager_driver_handoff`]: Builder::enable_eager_driver_handoff
+    /// [unstable]: crate#unstable-features
+    #[cfg(all(tokio_unstable, feature = "rt-multi-thread"))]
+    #[cfg_attr(docsrs, doc(cfg(all(tokio_unstable, feature = "rt-multi-thread"))))]
+    pub fn disable_speculative_wakeups(&mut self) -> &mut Self {
+        self.disable_speculative_wakeups = true;
         self
     }
 
@@ -1961,6 +2018,8 @@ impl Builder {
                 // as it only configures how the I/O driver is stolen across
                 // workers.
                 enable_eager_driver_handoff: false,
+                // A current thread runtime has no other worker to wake.
+                disable_speculative_wakeups: false,
                 seed_generator: seed_generator_1,
                 metrics_poll_count_histogram: self.metrics_poll_count_histogram_builder(),
                 track_task_schedule_latency: self.track_task_schedule_latency,
@@ -2387,6 +2446,7 @@ cfg_rt_multi_thread! {
                     unhandled_panic: self.unhandled_panic.clone(),
                     disable_lifo_slot: self.disable_lifo_slot,
                     enable_eager_driver_handoff: self.enable_eager_driver_handoff,
+                    disable_speculative_wakeups: self.disable_speculative_wakeups,
                     seed_generator: seed_generator_1,
                     metrics_poll_count_histogram: self.metrics_poll_count_histogram_builder(),
                     track_task_schedule_latency: self.track_task_schedule_latency,
@@ -2432,6 +2492,10 @@ impl fmt::Debug for Builder {
             .field(
                 "enable_eager_driver_handoff",
                 &self.enable_eager_driver_handoff,
+            )
+            .field(
+                "disable_speculative_wakeups",
+                &self.disable_speculative_wakeups,
             );
 
         if self.name.is_none() {

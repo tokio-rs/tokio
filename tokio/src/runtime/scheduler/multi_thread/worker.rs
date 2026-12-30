@@ -1469,25 +1469,42 @@ impl Handle {
         }
     }
 
-    fn notify_if_work_pending(&self) {
+    /// Notify a parked worker if a task is waiting in a run queue.
+    ///
+    /// Returns `true` if a worker was notified, `false` otherwise.
+    fn notify_if_work_pending(&self) -> bool {
         for remote in &self.shared.remotes[..] {
             if !remote.steal.is_empty() {
-                self.notify_parked_local();
-                return;
+                return self.notify_parked_local();
             }
         }
 
         if !self.shared.inject.is_empty() {
-            self.notify_parked_local();
+            return self.notify_parked_local();
         }
+
+        false
     }
 
     /// Returns `true` if another parked worker was notified, `false` otherwise.
     fn transition_worker_from_searching(&self) -> bool {
         if self.shared.idle.transition_worker_from_searching() {
-            // We are the final searching worker. Because work was found, we
-            // need to notify another worker.
-            self.notify_parked_local()
+            // We are the final searching worker. Tasks that were scheduled
+            // while we were searching did not notify anyone, so another worker
+            // may be needed to run them.
+            //
+            // Note that this explicitly checks `cfg!(tokio_unstable)` in
+            // addition, so that the check is eliminated at compile-time when
+            // unstable features are disabled.
+            if cfg!(tokio_unstable) && self.shared.config.disable_speculative_wakeups {
+                // Look for such tasks now that we no longer count as searching.
+                // This is the same check as when the final searching worker
+                // parks.
+                self.notify_if_work_pending()
+            } else {
+                // Notify another worker without looking.
+                self.notify_parked_local()
+            }
         } else {
             false
         }
