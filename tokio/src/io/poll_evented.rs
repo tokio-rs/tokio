@@ -125,7 +125,10 @@ impl<E: Source> PollEvented<E> {
     }
 
     /// Returns a reference to the registration.
-    #[cfg(any(feature = "net", all(feature = "process", target_os = "linux")))]
+    #[cfg(any(
+        feature = "net",
+        all(feature = "process", any(target_os = "linux", target_os = "macos"))
+    ))]
     pub(crate) fn registration(&self) -> &Registration {
         &self.registration
     }
@@ -139,7 +142,7 @@ impl<E: Source> PollEvented<E> {
     }
 
     /// Re-register under new runtime with `interest`.
-    #[cfg(all(feature = "process", target_os = "linux"))]
+    #[cfg(all(feature = "process", any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn reregister(&mut self, interest: Interest) -> io::Result<()> {
         let io = self.io.as_mut().unwrap(); // As io shouldn't ever be None, just unwrap here.
         let _ = self.registration.deregister(io);

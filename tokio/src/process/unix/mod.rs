@@ -2,8 +2,12 @@
 //!
 //! Right now the only "fancy" thing about this is how we implement the
 //! `Future` implementation on `Child` to get the exit status. Unix offers
-//! no way to register a child with epoll, and the only real way to get a
-//! notification when a process exits is the SIGCHLD signal.
+//! no portable way to register a child with the runtime's event loop, so the
+//! fallback is the `SIGCHLD` signal.
+//!
+//! On Linux `pidfd_open` and on macOS `kqueue`'s `EVFILT_PROC` are used
+//! instead when available. Besides being more precise, they do not depend on
+//! the process's signal mask being arranged to deliver `SIGCHLD`.
 //!
 //! Signal handling in general is *super* hairy and complicated, and it's even
 //! more complicated here with the fact that signals are coalesced, so we may
@@ -29,6 +33,9 @@ use reap::Reaper;
 
 #[cfg(all(target_os = "linux", feature = "rt"))]
 mod pidfd_reaper;
+
+#[cfg(all(target_os = "macos", feature = "rt"))]
+mod kqueue_reaper;
 
 use crate::io::interest::Interest;
 use crate::io::{AsyncRead, AsyncWrite, PollEvented, ReadBuf};
@@ -131,6 +138,8 @@ pub(crate) enum Child {
     SignalReaper(Reaper<StdChild, GlobalOrphanQueue, Signal>),
     #[cfg(all(target_os = "linux", feature = "rt"))]
     PidfdReaper(pidfd_reaper::PidfdReaper<StdChild, GlobalOrphanQueue>),
+    #[cfg(all(target_os = "macos", feature = "rt"))]
+    KqueueReaper(kqueue_reaper::KqueueReaper<StdChild, GlobalOrphanQueue>),
 }
 
 impl fmt::Debug for Child {
@@ -176,6 +185,21 @@ pub(crate) fn build_child(mut child: StdChild) -> io::Result<SpawnedChild> {
         Err((None, child_returned)) => child = child_returned,
     }
 
+    // `EVFILT_PROC` does not depend on the inherited signal mask, so prefer it
+    // over the SIGCHLD based reaper when it is available.
+    #[cfg(all(target_os = "macos", feature = "rt"))]
+    match kqueue_reaper::KqueueReaper::new(child, GlobalOrphanQueue) {
+        Ok(kqueue_reaper) => {
+            return Ok(SpawnedChild {
+                child: Child::KqueueReaper(kqueue_reaper),
+                stdin,
+                stdout,
+                stderr,
+            })
+        }
+        Err((_, child_returned)) => child = child_returned,
+    }
+
     let signal = match signal(SignalKind::child()) {
         Ok(signal) => signal,
         Err(e) => return Err(orphan_child_on_error(child, GlobalOrphanQueue, e)),
@@ -195,6 +219,8 @@ impl Child {
             Self::SignalReaper(signal_reaper) => signal_reaper.id(),
             #[cfg(all(target_os = "linux", feature = "rt"))]
             Self::PidfdReaper(pidfd_reaper) => pidfd_reaper.id(),
+            #[cfg(all(target_os = "macos", feature = "rt"))]
+            Self::KqueueReaper(kqueue_reaper) => kqueue_reaper.id(),
         }
     }
 
@@ -203,6 +229,8 @@ impl Child {
             Self::SignalReaper(signal_reaper) => signal_reaper.inner_mut(),
             #[cfg(all(target_os = "linux", feature = "rt"))]
             Self::PidfdReaper(pidfd_reaper) => pidfd_reaper.inner_mut(),
+            #[cfg(all(target_os = "macos", feature = "rt"))]
+            Self::KqueueReaper(kqueue_reaper) => kqueue_reaper.inner_mut(),
         }
     }
 
@@ -225,6 +253,8 @@ impl Future for Child {
             Self::SignalReaper(signal_reaper) => Pin::new(signal_reaper).poll(cx),
             #[cfg(all(target_os = "linux", feature = "rt"))]
             Self::PidfdReaper(pidfd_reaper) => Pin::new(pidfd_reaper).poll(cx),
+            #[cfg(all(target_os = "macos", feature = "rt"))]
+            Self::KqueueReaper(kqueue_reaper) => Pin::new(kqueue_reaper).poll(cx),
         }
     }
 }
