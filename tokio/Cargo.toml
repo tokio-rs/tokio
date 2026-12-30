@@ -194,11 +194,5 @@ allowed_external_types = [
   "libc::*::mode_t",
 ]
 
-[package.metadata.cargo-semver-checks.lints]
-# This is triggered by the removal of `parking_lot` from `full`.
-# The breakage is accepted because Tokio itself does not have any functions
-# guarded on `parking_lot`, it's purely an optimization flag.
-feature_no_longer_enables_feature = "allow"
-
 [lints]
 workspace = true
