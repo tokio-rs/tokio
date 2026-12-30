@@ -129,17 +129,19 @@ generate_addr_of_methods! {
 impl Semaphore {
     /// The maximum number of permits which a semaphore can hold.
     ///
-    /// Note that this reserves three bits of flags in the permit counter, but
-    /// we only actually use one of them. However, the previous semaphore
-    /// implementation used three bits, so we will continue to reserve them to
-    /// avoid a breaking change if additional flags need to be added in the
-    /// future.
+    /// Note that this reserves three bits of flags in the permit counter, of
+    /// which we currently use two (`CLOSED` and `HAS_WAITERS`). Reserving all
+    /// three bits avoids a breaking change if an additional flag needs to be
+    /// added in the future.
     pub(crate) const MAX_PERMITS: usize = usize::MAX >> 3;
     const CLOSED: usize = 1;
-    // The least-significant bit in the number of permits is reserved to use
-    // as a flag indicating that the semaphore has been closed. Consequently
-    // PERMIT_SHIFT is used to leave that bit for that purpose.
-    const PERMIT_SHIFT: usize = 1;
+    // Set while the wait queue may be non-empty. Only mutated while holding
+    // `self.waiters`.
+    const HAS_WAITERS: usize = 1 << 1;
+    const FLAGS_MASK: usize = Self::CLOSED | Self::HAS_WAITERS;
+    // The two least-significant bits in the number of permits are reserved for
+    // the `CLOSED` and `HAS_WAITERS` flags.
+    const PERMIT_SHIFT: usize = 2;
 
     /// Creates a new semaphore with the initial number of permits
     ///
@@ -240,6 +242,43 @@ impl Semaphore {
             return;
         }
 
+        // Fast path: if no waiters are queued, add permits directly without
+        // locking `self.waiters`. Because `HAS_WAITERS` is set under
+        // `self.waiters` before a waiter enqueues itself (and only cleared
+        // under `self.waiters` when the queue is empty), observing
+        // `HAS_WAITERS == 0` in the CAS guarantees no waiter can miss these
+        // permits.
+        let mut curr = self.permits.load(Acquire);
+        while curr & Self::HAS_WAITERS == 0 {
+            assert!(
+                added <= Self::MAX_PERMITS,
+                "cannot add more than MAX_PERMITS permits ({})",
+                Self::MAX_PERMITS
+            );
+            let prev = curr >> Self::PERMIT_SHIFT;
+            assert!(
+                prev + added <= Self::MAX_PERMITS,
+                "number of added permits ({}) would overflow MAX_PERMITS ({})",
+                added,
+                Self::MAX_PERMITS
+            );
+            let next = curr + (added << Self::PERMIT_SHIFT);
+            match self.permits.compare_exchange(curr, next, Release, Acquire) {
+                Ok(_) => {
+                    #[cfg(all(tokio_unstable, feature = "tracing"))]
+                    self.resource_span.in_scope(|| {
+                        tracing::trace!(
+                            target: "runtime::resource::state_update",
+                            permits = added,
+                            permits.op = "add",
+                        )
+                    });
+                    return;
+                }
+                Err(actual) => curr = actual,
+            }
+        }
+
         // Assign permits to the wait queue
         self.add_permits_locked(added, self.waiters.lock());
     }
@@ -306,7 +345,7 @@ impl Semaphore {
             }
 
             // Are there enough permits remaining?
-            if curr < num_permits {
+            if (curr & !Self::FLAGS_MASK) < num_permits {
                 return Err(TryAcquireError::NoPermits);
             }
 
@@ -374,7 +413,17 @@ impl Semaphore {
                     "cannot add more than MAX_PERMITS permits ({})",
                     Self::MAX_PERMITS
                 );
-                let prev = self.permits.fetch_add(rem << Self::PERMIT_SHIFT, Release);
+                // Clear `HAS_WAITERS` atomically with adding `rem` permits.
+                // Because `self.waiters` is held, no other thread can modify
+                // `HAS_WAITERS` concurrently.
+                let has_waiters = self.permits.load(Relaxed) & Self::HAS_WAITERS != 0;
+                let delta = if has_waiters {
+                    (rem << Self::PERMIT_SHIFT) - Self::HAS_WAITERS
+                } else {
+                    rem << Self::PERMIT_SHIFT
+                };
+                let prev = self.permits.fetch_add(delta, Release);
+                debug_assert_eq!(prev & Self::HAS_WAITERS != 0, has_waiters);
                 let prev = prev >> Self::PERMIT_SHIFT;
                 assert!(
                     prev + permits <= Self::MAX_PERMITS,
@@ -419,7 +468,7 @@ impl Semaphore {
             let new = curr.saturating_sub(n);
             match self.permits.compare_exchange_weak(
                 curr_bits,
-                (new << Self::PERMIT_SHIFT) | (curr_bits & Self::CLOSED),
+                (new << Self::PERMIT_SHIFT) | (curr_bits & Self::FLAGS_MASK),
                 AcqRel,
                 Acquire,
             ) {
@@ -455,15 +504,16 @@ impl Semaphore {
             }
 
             let mut remaining = 0;
-            let total = curr
+            let curr_permits = curr & !Self::FLAGS_MASK;
+            let total = curr_permits
                 .checked_add(acquired)
                 .expect("number of permits must not overflow");
             let (next, acq) = if total >= needed {
-                let next = curr - (needed - acquired);
+                let next = (curr_permits - (needed - acquired)) | (curr & Self::HAS_WAITERS);
                 (next, needed >> Self::PERMIT_SHIFT)
             } else {
-                remaining = (needed - acquired) - curr;
-                (0, curr >> Self::PERMIT_SHIFT)
+                remaining = (needed - acquired) - curr_permits;
+                (Self::HAS_WAITERS, curr_permits >> Self::PERMIT_SHIFT)
             };
 
             if remaining > 0 && lock.is_none() {
