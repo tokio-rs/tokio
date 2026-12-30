@@ -176,7 +176,7 @@ impl LogHistogramBuilder {
     pub fn max_error(mut self, max_error: f64) -> Self {
         assert!(max_error > 0.0, "max_error must be greater than 0");
         assert!(max_error < 1.0, "max_error must be less than 1");
-        let mut p = 2;
+        let mut p = 1;
         while p < MAX_PRECISION && 2_f64.powf(-(p as f64)) > max_error {
             p += 1;
         }
@@ -517,6 +517,15 @@ mod test {
             } => required_bucket_count,
         };
         assert_eq!(num_buckets, 27291);
+    }
+
+    #[test]
+    fn max_error_picks_smallest_precision() {
+        for (max_error, p) in [(0.6, 1), (0.25, 2), (0.1, 4)] {
+            let conf = LogHistogram::builder().max_error(max_error).build();
+            let expected = LogHistogram::builder().precision_exact(p).build();
+            assert_eq!(conf, expected, "max_error = {max_error}");
+        }
     }
 
     #[test]
