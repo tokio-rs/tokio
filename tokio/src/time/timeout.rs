@@ -6,7 +6,7 @@
 
 use crate::{
     task::coop,
-    time::{error::Elapsed, Duration, Instant, Sleep},
+    time::{error::Elapsed, safe_delay, Duration, Instant, Sleep},
     util::trace,
 };
 
@@ -173,7 +173,9 @@ where
 }
 
 pin_project! {
-    /// Future returned by [`timeout`](timeout) and [`timeout_at`](timeout_at).
+    /// Future returned by [`timeout`] and [`timeout_at`].
+    ///
+    /// Internally, the timeout is driven by a [`Sleep`].
     #[must_use = "futures do nothing unless you `.await` or poll them"]
     #[derive(Debug)]
     pub struct Timeout<T> {
@@ -198,6 +200,21 @@ impl<T> Timeout<T> {
     /// Consumes this timeout, returning the underlying value.
     pub fn into_inner(self) -> T {
         self.value
+    }
+
+    /// Returns the instant at which the future will time out.
+    ///
+    /// This is useful for introspecting the remaining time on a timeout, e.g.
+    /// for logging or metrics.
+    ///
+    /// Currently, if a [`timeout`] duration overflows the representable
+    /// [`Instant`] range, this conjures a deadline 30 years in the future.
+    /// These details are subject to change in the future.
+    pub fn deadline(&self) -> Instant {
+        match self.delay {
+            Some(ref delay) => delay.deadline(),
+            None => Instant::now() + safe_delay(Duration::MAX),
+        }
     }
 }
 

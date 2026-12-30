@@ -146,6 +146,29 @@ fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 
+#[tokio::test(start_paused = true)]
+async fn timeout_deadline_matches_expected_instant() {
+    let expected = Instant::now() + ms(100);
+    let fut = timeout(ms(100), pending::<()>());
+    assert_eq!(fut.deadline(), expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_at_deadline_matches_given_instant() {
+    let expected = Instant::now() + ms(100);
+    let fut = timeout_at(expected, pending::<()>());
+    assert_eq!(fut.deadline(), expected);
+}
+
+#[tokio::test(start_paused = true)]
+async fn timeout_deadline_falls_back_when_duration_overflows_instant() {
+    let before = Instant::now();
+    let fut = timeout(Duration::MAX, pending::<()>());
+    // The duration overflows the representable `Instant` range, so the
+    // reported deadline falls back to one far in the future.
+    assert!(fut.deadline() >= before + Duration::from_secs(86400 * 365 * 30));
+}
+
 #[tokio::test]
 async fn timeout_is_not_exhausted_by_future() {
     let fut = timeout(ms(1), async {
