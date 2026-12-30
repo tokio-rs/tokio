@@ -29,7 +29,12 @@ impl Pack {
 
     /// Max representable value.
     pub(crate) const fn max_value(&self) -> usize {
-        (1 << self.width()) - 1
+        let width = self.width();
+        if width == usize::BITS {
+            usize::MAX
+        } else {
+            (1 << width) - 1
+        }
     }
 
     pub(crate) fn pack(&self, value: usize, base: usize) -> usize {
@@ -61,4 +66,24 @@ pub(crate) const fn mask_for(n: u32) -> usize {
 /// Unpacks a value using a mask & shift.
 pub(crate) const fn unpack(src: usize, mask: usize, shift: u32) -> usize {
     (src & mask) >> shift
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn max_value_handles_full_width() {
+        let pack = Pack::least_significant(usize::BITS);
+        assert_eq!(pack.width(), usize::BITS);
+        assert_eq!(pack.max_value(), usize::MAX);
+        assert_eq!(pack.pack(usize::MAX, 0), usize::MAX);
+        assert_eq!(pack.unpack(usize::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn max_value_respects_shift() {
+        let pack = Pack::least_significant(4).then(8);
+        assert_eq!(pack.max_value(), 0xff);
+    }
 }
