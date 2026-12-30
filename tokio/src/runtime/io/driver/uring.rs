@@ -2,15 +2,17 @@ use io_uring::{squeue::Entry, IoUring, Probe};
 use mio::unix::SourceFd;
 use slab::Slab;
 
-use crate::runtime::driver::op::CancelData;
-use crate::runtime::driver::op::CqeResult;
-use crate::runtime::driver::op::{Cancellable, Lifecycle};
-use crate::{io::Interest, loom::sync::Mutex};
+use crate::io::Interest;
+use crate::loom::sync::{Mutex, MutexGuard};
+use crate::runtime::driver::op::{CancelData, Cancellable, Lifecycle};
 
+use self::defer::DeferQueue;
 use super::{Handle, TOKEN_WAKEUP};
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::{io, mem, task::Waker};
+
+mod defer;
 
 /// Number of submission queue entries the ring is created with.
 ///
@@ -35,6 +37,14 @@ use std::{io, mem, task::Waker};
 /// the push loop flushes to the kernel and retries, and completions are
 /// drained before the queue can overflow.
 const DEFAULT_RING_SIZE: u32 = 64;
+
+/// The maximum number of batches of completions to dispatch in each turn of the
+/// driver. This is enough to empty a full completion queue.
+const MAX_BATCHES_PER_TURN: usize = 32;
+
+fn shutdown_error() -> io::Error {
+    io::Error::other(crate::util::error::RUNTIME_SHUTTING_DOWN_ERROR)
+}
 
 /// The io_uring setup step that failed.
 #[derive(Debug, Clone, Copy)]
@@ -115,7 +125,7 @@ pub(crate) enum RegisterResult {
     /// In-flight at this slab index.
     Submitted(usize),
 
-    /// Submit failed before reaching the kernel; the slot was removed.
+    /// Submit failed before reaching the kernel; no slot was allocated.
     NotPushed(io::Error),
 
     /// Submit failed after reaching the kernel; the slot is kept and the caller
@@ -126,6 +136,7 @@ pub(crate) enum RegisterResult {
 pub(crate) struct UringContext {
     pub(crate) uring: Option<io_uring::IoUring>,
     pub(crate) ops: Slab<Lifecycle>,
+    is_shutdown: bool,
 }
 
 impl UringContext {
@@ -133,6 +144,7 @@ impl UringContext {
         Self {
             ops: Slab::new(),
             uring: None,
+            is_shutdown: false,
         }
     }
 
@@ -184,73 +196,35 @@ impl UringContext {
         self.uring.as_mut().expect("io_uring not initialized")
     }
 
-    pub(crate) fn dispatch_completions(&mut self) {
-        let ops = &mut self.ops;
-        let Some(uring) = self.uring.as_mut() else {
-            // Uring is not initialized yet.
-            return;
-        };
-
-        let cq = uring.completion();
-
-        for cqe in cq {
-            let idx = cqe.user_data() as usize;
-
-            match ops.get_mut(idx) {
-                Some(lifecycle @ Lifecycle::Waiting(_)) => {
+    /// Consume a bounded batch. Nothing that can run user code is dropped here.
+    fn dispatch_completions(&mut self, defer: &mut DeferQueue) -> usize {
+        let mut cq = self.uring.as_mut().unwrap().completion();
+        let mut count = 0;
+        while defer.has_headroom() {
+            let Some(cqe) = cq.next() else { break };
+            let index = cqe.user_data() as usize;
+            match &mut self.ops[index] {
+                lifecycle @ Lifecycle::Waiting(_) => {
                     let Lifecycle::Waiting(waker) =
                         mem::replace(lifecycle, Lifecycle::Completed(cqe))
                     else {
                         unreachable!()
                     };
-                    let _ = crate::runtime::task::catch_unwind(|| waker.wake());
+                    defer.push_waker(waker);
                 }
-                Some(Lifecycle::Cancelled(cancel_data)) => {
-                    if let CancelData::Open(_) = cancel_data {
-                        if let Ok(fd) = CqeResult::from(cqe).result {
-                            // SAFETY: the successful CQE result provides
-                            // a non-negative integer, and the event is
-                            // related to an open operation.
-                            unsafe { OwnedFd::from_raw_fd(fd as i32) };
-                        }
-                    }
-                    // Op future was cancelled, so we discard the result.
-                    let lifecycle = ops.remove(idx);
-                    let _ = crate::runtime::task::catch_unwind(|| drop(lifecycle));
+                Lifecycle::Cancelled(_) => {
+                    let cancelled = self.ops.remove(index);
+                    let fd = cancelled_fd(&cancelled, cqe);
+                    // The slab stores cancellation data inline, so box it
+                    // to drop it outside the lock.
+                    defer.push_drop_box(Box::new((fd, cancelled)));
                 }
-                Some(other) => {
-                    panic!("unexpected lifecycle for slot {idx}: {other:?}");
-                }
-                None => {
-                    panic!("no op at index {idx}");
-                }
+                other => panic!("unexpected lifecycle for slot {index}: {other:?}"),
             }
+            count += 1;
         }
-
-        // `cq`'s drop gets called here, updating the latest head pointer
-    }
-
-    pub(crate) fn submit(&mut self) -> io::Result<()> {
-        loop {
-            // Errors from io_uring_enter: https://man7.org/linux/man-pages/man2/io_uring_enter.2.html#ERRORS
-            match self.ring().submit() {
-                Ok(_) => {
-                    if self.ring_mut().submission().is_empty() {
-                        return Ok(());
-                    }
-                }
-
-                // If the submission queue is full, we dispatch completions and try again.
-                Err(ref e) if e.raw_os_error() == Some(libc::EBUSY) => {
-                    self.dispatch_completions();
-                }
-                Err(ref e) if e.raw_os_error() == Some(libc::EINTR) => {}
-                // For other errors, we currently return the error as is.
-                Err(e) => {
-                    return Err(e);
-                }
-            }
-        }
+        // Dropping `cq` publishes the new head before any overflow flush.
+        count
     }
 
     pub(crate) fn remove_op(&mut self, index: usize) -> Lifecycle {
@@ -258,61 +232,89 @@ impl UringContext {
     }
 }
 
-/// Drop the driver, cancelling any in-progress ops and waiting for them to terminate.
+// Successful opens transfer ownership of the returned fd, even on cancellation.
+fn cancelled_fd(cancelled: &Lifecycle, cqe: io_uring::cqueue::Entry) -> Option<OwnedFd> {
+    if matches!(cancelled, Lifecycle::Cancelled(CancelData::Open(_))) && cqe.result() >= 0 {
+        // SAFETY: This is the successful result of the cancelled open operation.
+        Some(unsafe { OwnedFd::from_raw_fd(cqe.result()) })
+    } else {
+        None
+    }
+}
+
+/// Run one batch and report whether the driver needs another turn.
+///
+/// `#[inline(never)]` keeps `DeferQueue` off the stack of the common
+/// submission path.
+#[inline(never)]
+fn dispatch_batch(guard: MutexGuard<'_, UringContext>) -> io::Result<bool> {
+    if guard.uring.is_none() {
+        return Ok(false);
+    }
+    // This variable is large on the stack (32 inline `Waker` slots).
+    let mut defer = DeferQueue::new();
+    // Declare the guard last so it also drops before `defer` on unwind.
+    let mut ctx = guard;
+    ctx.dispatch_completions(&mut defer);
+
+    // Under `IORING_FEAT_NODROP`, the kernel buffers overflowed completions
+    // internally and won't flush them into the CQ slots we just drained until
+    // we enter the kernel with `IORING_ENTER_GETEVENTS`. `ring.submit()` sets
+    // that flag when `cq_overflow()` is true (submitting no new work when the
+    // SQ is empty). After flushing, take a fresh view of the CQ: epoll is
+    // edge-triggered and may not fire another event.
+    let ring = ctx.ring_mut();
+    let flush = if ring.submission().cq_overflow() {
+        ring.submit().map(|_| ())
+    } else {
+        Ok(())
+    };
+    let more = match flush {
+        Ok(()) => {
+            let ready = !ring.completion().is_empty();
+            Ok(ready || ring.submission().cq_overflow())
+        }
+        Err(e) if matches!(e.raw_os_error(), Some(libc::EBUSY | libc::EINTR)) => Ok(true),
+        Err(e) => Err(e),
+    };
+    drop(ctx);
+    defer.run_all();
+    more
+}
+
+/// Wait for the kernel to release all resources before dropping the driver.
 impl Drop for UringContext {
     fn drop(&mut self) {
         if self.uring.is_none() {
-            // Uring is not initialized or not supported.
             return;
         }
 
-        // Make sure we flush the submission queue before dropping the driver.
-        if !self.ring_mut().submission().is_empty() {
-            if let Err(error) = self.submit() {
-                // The kernel may still be using resources from previously submitted operations.
-                mem::forget(mem::take(&mut self.ops));
-                panic!("Internal error when dropping driver: {error:?}");
-            }
-        }
-
-        let mut ops = std::mem::take(&mut self.ops);
-
-        // Remove all completed ops since we don't need to wait for them.
-        ops.retain(|_, lifecycle| !matches!(lifecycle, Lifecycle::Completed(_)));
-
-        while !ops.is_empty() {
-            // Wait until at least one completion is available.
-            match self.ring_mut().submit_and_wait(1) {
+        self.ops
+            .retain(|_, op| !matches!(op, Lifecycle::Completed(_)));
+        let mut pending = self.ops.len();
+        while pending != 0 {
+            // Also submit any entries still in the SQ. A failed wait may
+            // leave completions available, so drain before retrying.
+            match self.ring().submit_and_wait(1) {
                 Ok(_) => {}
-                // A failed wait can still leave completions available. Drain them below
-                // before retrying, retaining resources for operations that remain pending.
-                Err(error)
+                Err(e)
                     if matches!(
-                        error.raw_os_error(),
+                        e.raw_os_error(),
                         Some(libc::EINTR | libc::EBUSY | libc::EAGAIN)
                     ) => {}
                 Err(error) => {
-                    // The kernel may still be using the resources held by pending operations.
-                    mem::forget(ops);
+                    // The kernel may still be using resources held by pending operations.
+                    mem::forget(mem::take(&mut self.ops));
                     panic!("Internal error when dropping driver: {error:?}");
                 }
             }
-
-            for cqe in self.ring_mut().completion() {
-                let idx = cqe.user_data() as usize;
-
-                if let Some(Lifecycle::Cancelled(CancelData::Open(_))) = ops.get_mut(idx) {
-                    if let Ok(fd) = CqeResult::from(cqe).result {
-                        // SAFETY: the successful CQE result provides
-                        // a non-negative integer, and the event is
-                        // related to an open operation.
-                        unsafe { OwnedFd::from_raw_fd(fd as i32) };
-                    }
-                };
-
-                let lifecycle = ops.remove(idx);
-                let _ = crate::runtime::task::catch_unwind(|| drop(lifecycle));
-            }
+            // The mutex is not held here, and panics are caught, so the rest
+            // stay alive. Futures can outlive the driver (e.g. polled on
+            // another runtime), so wake their wakers as well as dropping
+            // cancelled operations.
+            let mut defer = DeferQueue::new();
+            pending -= self.dispatch_completions(&mut defer);
+            defer.run_all();
         }
     }
 }
@@ -340,11 +342,54 @@ impl Handle {
         &self.uring_context
     }
 
+    pub(super) fn turn_uring(&self) {
+        for _ in 0..MAX_BATCHES_PER_TURN {
+            let more = dispatch_batch(self.get_uring().lock())
+                .expect("failed to flush io_uring completion queue overflow");
+            if !more {
+                return;
+            }
+        }
+
+        // Don't starve other event sources, but don't rely on another edge
+        // for work that is already visible in the CQ either.
+        self.backlog
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.unpark();
+    }
+
+    pub(super) fn shutdown_uring(&self) {
+        self.get_uring().lock().is_shutdown = true;
+    }
+
     /// Returns `true` if io_uring is set up and the given opcode is supported.
     pub(crate) fn is_uring_ready(&self, opcode: u8) -> bool {
         self.uring_probe
             .as_ref()
             .is_some_and(|probe| probe.is_supported(opcode))
+    }
+
+    /// Flush the SQ, making room for completions if the kernel requests it.
+    ///
+    /// Making room releases the lock, so this fails if the driver shuts down in
+    /// the meantime. Nothing would dispatch the completions after that.
+    fn submit<'a>(&'a self, mut ctx: MutexGuard<'a, UringContext>) -> io::Result<()> {
+        while !ctx.ring_mut().submission().is_empty() {
+            // Errors from io_uring_enter: https://man7.org/linux/man-pages/man2/io_uring_enter.2.html#ERRORS
+            match ctx.ring().submit() {
+                Ok(_) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EINTR) => {}
+                Err(e) if e.raw_os_error() == Some(libc::EBUSY) => {
+                    dispatch_batch(ctx)?;
+                    ctx = self.get_uring().lock();
+                    if ctx.is_shutdown {
+                        return Err(shutdown_error());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     /// Register an operation with the io_uring.
@@ -358,43 +403,44 @@ impl Handle {
     pub(crate) unsafe fn register_op(&self, entry: Entry, waker: Waker) -> RegisterResult {
         assert!(self.uring_probe.is_some());
 
-        // Uring is initialized.
-
-        let mut guard = self.get_uring().lock();
-        let ctx = &mut *guard;
-        let index = ctx.ops.insert(Lifecycle::Waiting(waker));
-        let entry = entry.user_data(index as u64);
-
-        // `entry` has not been pushed yet, so a submit error here means it never
-        // reached the kernel and we can drop the slot before returning.
-        let submit_before_push = |ctx: &mut UringContext| -> io::Result<()> {
-            if let Err(e) = ctx.submit() {
-                ctx.remove_op(index);
-                return Err(e);
+        // Reserve space before inserting the slab entry. Either slow path
+        // releases the lock, so recheck all conditions after it returns.
+        let mut ctx = loop {
+            let mut ctx = self.get_uring().lock();
+            // The handle can outlive the driver.
+            if ctx.is_shutdown {
+                // `waker` is a parameter, so it is dropped after unlocking.
+                return RegisterResult::NotPushed(shutdown_error());
             }
-            Ok(())
-        };
-
-        // SAFETY: entry is valid for the entire duration of the operation
-        while unsafe { ctx.ring_mut().submission().push(&entry).is_err() } {
-            // If the submission queue is full, flush it to the kernel and retry.
-            if let Err(e) = submit_before_push(ctx) {
+            let (must_dispatch, sq_full) = {
+                let (_, sq, cq) = ctx.ring_mut().split();
+                (cq.is_full() || sq.cq_overflow(), sq.is_full())
+            };
+            let result = if must_dispatch {
+                dispatch_batch(ctx).map(|_| ())
+            } else if sq_full {
+                self.submit(ctx)
+            } else {
+                break ctx;
+            };
+            if let Err(e) = result {
                 return RegisterResult::NotPushed(e);
             }
-        }
+        };
 
-        // Ensure that the completion queue is not full before submitting the entry.
-        while ctx.ring_mut().completion().is_full() {
-            ctx.dispatch_completions();
-        }
+        let index = ctx.ops.insert(Lifecycle::Waiting(waker));
+        let entry = entry.user_data(index as u64);
+        // SAFETY: The caller keeps the entry's resources alive. There is
+        // space, since we haven't released the lock since the last check.
+        unsafe { ctx.ring_mut().submission().push(&entry) }.unwrap();
 
         // Note: For now, we submit the entry immediately without utilizing batching.
         //
         // `entry` is now pushed, so the kernel may already own the buffer it
         // points at. Keep the slot on a submit error: dropping it would let the
         // `Op` free the buffer while it is still in use.
-        if let Err(e) = ctx.submit() {
-            return RegisterResult::Pushed { index, error: e };
+        if let Err(error) = self.submit(ctx) {
+            return RegisterResult::Pushed { index, error };
         }
 
         RegisterResult::Submitted(index)
@@ -425,14 +471,7 @@ impl Handle {
                 // `cancelled` drops after this unlock, as the owner of a write's
                 // `Bytes` buffer may cancel another operation from its destructor.
                 drop(guard);
-                if let Lifecycle::Cancelled(CancelData::Open(_)) = &cancelled {
-                    if let Ok(fd) = CqeResult::from(cqe).result {
-                        // SAFETY: the successful CQE result provides
-                        // a non-negative integer, and the event is
-                        // related to an open operation.
-                        unsafe { OwnedFd::from_raw_fd(fd as i32) };
-                    }
-                }
+                drop(cancelled_fd(&cancelled, cqe));
             }
             prev => {
                 drop(guard);

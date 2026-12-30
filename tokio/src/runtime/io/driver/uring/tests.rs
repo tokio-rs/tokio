@@ -1,11 +1,18 @@
 use super::super::{Driver, Handle};
-use super::{RegisterResult, SetupStep, UringContext, UringSetupError};
-use crate::runtime::driver::op::Lifecycle;
-use crate::runtime::Builder;
+use super::{RegisterResult, SetupStep, UringContext, UringSetupError, MAX_BATCHES_PER_TURN};
+use crate::io::blocking::Buf;
+use crate::io::uring::utils::ArcFd;
+use crate::runtime::driver::op::{Lifecycle, Op};
+use crate::runtime::{is_rt_shutdown_err, Builder};
 
+use futures::FutureExt;
 use io_uring::{opcode, Probe};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock, Weak};
+use std::task::{Wake, Waker};
+use std::time::{Duration, Instant};
 
 // Builds a driver whose io_uring context is stored and registered, or returns
 // `None` when io_uring can't be set up on the host.
@@ -288,11 +295,6 @@ fn probe_einval_error_has_kernel_version_hint() {
 mod panics {
     use super::*;
 
-    #[cfg(feature = "io-util")]
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-    use std::sync::Arc;
-    use std::task::{Wake, Waker};
-
     // Panics when the last reference is dropped, which happens inside `wake`
     // if the waker is woken by value.
     struct PanicWaker;
@@ -307,20 +309,12 @@ mod panics {
         }
     }
 
-    fn register_nop(handle: &Handle, waker: Waker) -> usize {
-        // SAFETY: the no-op entry does not reference any buffer.
-        match unsafe { handle.register_op(opcode::Nop::new().build(), waker) } {
-            RegisterResult::Submitted(index) => index,
-            _ => panic!("expected the no-op to be submitted"),
-        }
-    }
-
     // Given an op that panics when its completion is dispatched, checks that
     // `register_op` still returns the index of the op it pushed, and that all
     // other completions are dispatched.
-    fn check_register_op_with_full_cq(handle: &Handle) {
+    fn check_register_op_with_full_cq(driver: &mut Driver, handle: &Handle) {
         let (waker, count) = futures_test::task::new_count_waker();
-        let capacity = handle.get_uring().lock().ring_mut().completion().capacity();
+        let capacity = cq_capacity(handle);
 
         // The op that panics uses one of the entries.
         for _ in 1..capacity {
@@ -329,29 +323,33 @@ mod panics {
         assert!(handle.get_uring().lock().ring_mut().completion().is_full());
         assert_eq!(count.get(), 0);
 
-        // The completion queue is full, so this dispatches the completions
-        // after pushing the entry.
+        // The completion queue is full, so this dispatches a batch of
+        // completions before pushing the entry.
         let index = register_nop(handle, waker);
-        assert_eq!(count.get(), capacity - 1);
+        assert!(count.get() > 0);
+        assert!(matches!(
+            handle.get_uring().lock().ops.get(index),
+            Some(Lifecycle::Waiting(_))
+        ));
 
-        let mut ctx = handle.get_uring().lock();
-        assert!(matches!(ctx.ops.get(index), Some(Lifecycle::Waiting(_))));
-
-        // The ring still works.
-        ctx.dispatch_completions();
-        assert!(matches!(ctx.ops.get(index), Some(Lifecycle::Completed(_))));
+        // The ring still works; drain the remaining completions.
+        driver.turn(handle, Some(Duration::ZERO));
+        assert!(matches!(
+            handle.get_uring().lock().ops.get(index),
+            Some(Lifecycle::Completed(_))
+        ));
         assert_eq!(count.get(), capacity);
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
     fn register_op_catches_completion_waker_panic() {
-        let Some((_driver, handle)) = ready_handle() else {
+        let Some((mut driver, handle)) = ready_handle() else {
             return;
         };
 
         let index = register_nop(&handle, Arc::new(PanicWaker).into());
-        check_register_op_with_full_cq(&handle);
+        check_register_op_with_full_cq(&mut driver, &handle);
         assert!(matches!(
             handle.get_uring().lock().ops.get(index),
             Some(Lifecycle::Completed(_))
@@ -362,7 +360,6 @@ mod panics {
     // that increments the returned counter and panics when dropped.
     #[cfg(feature = "io-util")]
     fn cancel_op_with_panicking_buffer(handle: &Handle) -> (usize, Arc<AtomicUsize>) {
-        use crate::runtime::driver::op::Op;
         use crate::util::as_ref::OwnedBuf;
 
         struct PanicOwner(Arc<AtomicUsize>);
@@ -385,7 +382,7 @@ mod panics {
         let fd = std::fs::File::open("/dev/null").unwrap().into();
 
         // Creating an `Op` requires a runtime, but this one is never polled.
-        let rt = crate::runtime::Builder::new_current_thread()
+        let rt = Builder::new_current_thread()
             .enable_io_uring()
             .build()
             .unwrap();
@@ -402,14 +399,17 @@ mod panics {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn register_op_catches_cancelled_buffer_panic() {
-        let Some((_driver, handle)) = ready_handle() else {
+        let Some((mut driver, handle)) = ready_handle() else {
             return;
         };
 
         let (index, drops) = cancel_op_with_panicking_buffer(&handle);
-        check_register_op_with_full_cq(&handle);
+        check_register_op_with_full_cq(&mut driver, &handle);
         assert_eq!(drops.load(Relaxed), 1);
-        assert!(!handle.get_uring().lock().ops.contains(index));
+        assert!(!matches!(
+            handle.get_uring().lock().ops.get(index),
+            Some(Lifecycle::Cancelled(_))
+        ));
     }
 
     #[cfg(feature = "io-util")]
@@ -427,4 +427,285 @@ mod panics {
         assert_eq!(drops1.load(Relaxed), 1);
         assert_eq!(drops2.load(Relaxed), 1);
     }
+}
+
+// Fill the CQ without letting the driver run. The next submission must
+// dispatch a batch and retry its reservation before pushing anything.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn register_rechecks_shutdown_after_cq_full() {
+    struct ShutDown(Weak<Handle>);
+
+    impl Wake for ShutDown {
+        fn wake(self: Arc<Self>) {
+            if let Some(handle) = self.0.upgrade() {
+                // A wake under the lock must fail the test, not deadlock it.
+                handle.get_uring().try_lock().unwrap().is_shutdown = true;
+            }
+        }
+    }
+
+    let Some((_driver, handle)) = ready_handle() else {
+        return;
+    };
+    let handle = Arc::new(handle);
+    let capacity = cq_capacity(&handle);
+    let waker = Waker::from(Arc::new(ShutDown(Arc::downgrade(&handle))));
+    let submit = || {
+        // SAFETY: No buffer is associated with a no-op.
+        unsafe { handle.register_op(opcode::Nop::new().build(), waker.clone()) }
+    };
+    for _ in 0..capacity {
+        assert!(matches!(submit(), RegisterResult::Submitted(_)));
+    }
+    handle
+        .get_uring()
+        .lock()
+        .ring()
+        .submit_and_wait(capacity)
+        .unwrap();
+
+    let RegisterResult::NotPushed(err) = submit() else {
+        panic!("submitted after a wake shut down the ring");
+    };
+    assert!(is_rt_shutdown_err(&err));
+    assert_eq!(handle.get_uring().lock().ops.len(), capacity);
+}
+
+// Submitting a new op after driver shutdown must fail with `NotPushed`
+// instead of submitting to a ring whose completions will never be dispatched.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn register_op_after_shutdown_fails() {
+    if !host_supports_uring() {
+        return;
+    }
+
+    let rt = Builder::new_current_thread()
+        .enable_io_uring()
+        .build()
+        .unwrap();
+    let rt_handle = rt.handle().clone();
+    let io_handle = rt_handle.inner.driver().io();
+    assert!(io_handle.is_uring_ready(opcode::Nop::CODE));
+
+    drop(rt);
+
+    let entry = opcode::Nop::new().build();
+    // SAFETY: the no-op entry does not reference any buffer.
+    let res = unsafe { io_handle.register_op(entry, futures::task::noop_waker()) };
+    let RegisterResult::NotPushed(err) = res else {
+        panic!("expected NotPushed when registering after shutdown");
+    };
+    assert!(is_rt_shutdown_err(&err), "unexpected error: {err}");
+    assert!(io_handle.get_uring().lock().ops.is_empty());
+}
+
+// Counts the number of times it is woken while the io_uring mutex is not held.
+struct UnlockedWaker {
+    handle: Weak<Handle>,
+    wakes: AtomicUsize,
+}
+
+impl UnlockedWaker {
+    fn new(handle: &Arc<Handle>) -> Arc<Self> {
+        Arc::new(Self {
+            handle: Arc::downgrade(handle),
+            wakes: AtomicUsize::new(0),
+        })
+    }
+
+    fn wakes(&self) -> usize {
+        self.wakes.load(Relaxed)
+    }
+}
+
+impl Wake for UnlockedWaker {
+    fn wake(self: Arc<Self>) {
+        if let Some(handle) = self.handle.upgrade() {
+            if handle.get_uring().try_lock().is_some() {
+                self.wakes.fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
+// The kernel completes no-op entries as soon as they are submitted.
+fn register_nop(handle: &Handle, waker: Waker) -> usize {
+    let entry = opcode::Nop::new().build();
+    // SAFETY: the no-op entry does not reference any buffer.
+    match unsafe { handle.register_op(entry, waker) } {
+        RegisterResult::Submitted(index) => index,
+        _ => panic!("expected the no-op to be submitted"),
+    }
+}
+
+fn cq_capacity(handle: &Handle) -> usize {
+    let mut ctx = handle.get_uring().lock();
+    let capacity = ctx.ring_mut().completion().capacity();
+    capacity
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn turn_wakes_outside_lock() {
+    let Some((mut driver, handle)) = ready_handle() else {
+        return;
+    };
+    let handle = Arc::new(handle);
+    let waker = UnlockedWaker::new(&handle);
+
+    // This takes several batches.
+    for _ in 0..100 {
+        register_nop(&handle, waker.clone().into());
+    }
+    assert_eq!(waker.wakes(), 0);
+
+    driver.turn(&handle, Some(Duration::ZERO));
+    assert_eq!(waker.wakes(), 100);
+    assert!(!handle.backlog.load(Relaxed));
+}
+
+// Completions that do not fit in the queue are kept by the kernel until they are
+// flushed. As there is no new event for them, a single turn must dispatch them.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn turn_dispatches_overflowed_completions() {
+    let Some((mut driver, handle)) = ready_handle() else {
+        return;
+    };
+    let handle = Arc::new(handle);
+    let waker = UnlockedWaker::new(&handle);
+
+    let count = cq_capacity(&handle) + 32;
+    {
+        // `register_op` avoids overflowing the queue, so submit entries directly.
+        let mut ctx = handle.get_uring().lock();
+        if !ctx.ring().params().is_feature_nodrop() {
+            return;
+        }
+        for _ in 0..count {
+            if ctx.ring_mut().submission().is_full() {
+                ctx.ring().submit().unwrap();
+            }
+            let index = ctx.ops.insert(Lifecycle::Waiting(waker.clone().into()));
+            let entry = opcode::Nop::new().build().user_data(index as u64);
+            // SAFETY: the no-op entry does not reference any buffer.
+            unsafe { ctx.ring_mut().submission().push(&entry) }.unwrap();
+        }
+        ctx.ring().submit().unwrap();
+        assert!(ctx.ring_mut().submission().cq_overflow());
+    }
+
+    driver.turn(&handle, Some(Duration::ZERO));
+    assert_eq!(waker.wakes(), count);
+}
+
+// A turn must end even if there are always more completions than fit in a batch.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn turn_limits_number_of_batches() {
+    struct Resubmit {
+        handle: Weak<Handle>,
+        wakes: AtomicUsize,
+        stop: AtomicBool,
+    }
+
+    impl Wake for Resubmit {
+        fn wake(self: Arc<Self>) {
+            self.wakes.fetch_add(1, Relaxed);
+            if !self.stop.load(Relaxed) {
+                let handle = self.handle.upgrade().unwrap();
+                register_nop(&handle, self.into());
+            }
+        }
+    }
+
+    let Some((mut driver, handle)) = ready_handle() else {
+        return;
+    };
+    let handle = Arc::new(handle);
+    let waker = Arc::new(Resubmit {
+        handle: Arc::downgrade(&handle),
+        wakes: AtomicUsize::new(0),
+        stop: AtomicBool::new(false),
+    });
+    let count = 64;
+    for _ in 0..count {
+        register_nop(&handle, waker.clone().into());
+    }
+
+    driver.turn(&handle, Some(Duration::ZERO));
+    let wakes = waker.wakes.load(Relaxed);
+    assert!(wakes > MAX_BATCHES_PER_TURN);
+    assert!(handle.backlog.load(Relaxed));
+
+    // The remaining completions are dispatched by the next turn, which does not
+    // block.
+    waker.stop.store(true, Relaxed);
+    let start = Instant::now();
+    driver.turn(&handle, Some(Duration::from_secs(10)));
+    assert!(start.elapsed() < Duration::from_secs(10));
+    assert_eq!(waker.wakes.load(Relaxed), wakes + count);
+    assert!(!handle.backlog.load(Relaxed));
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn turn_drops_cancelled_op_outside_lock() {
+    // Records whether the io_uring mutex was free when this was dropped.
+    struct RecordDrop {
+        file: std::fs::File,
+        handle: crate::runtime::Handle,
+        unlocked: Arc<OnceLock<bool>>,
+    }
+
+    impl AsRawFd for RecordDrop {
+        fn as_raw_fd(&self) -> RawFd {
+            self.file.as_raw_fd()
+        }
+    }
+
+    impl Drop for RecordDrop {
+        fn drop(&mut self) {
+            let guard = self.handle.inner.driver().io().get_uring().try_lock();
+            self.unlocked.set(guard.is_some()).unwrap();
+        }
+    }
+
+    if !host_supports_uring() {
+        return;
+    }
+
+    let rt = Builder::new_current_thread()
+        .enable_io_uring()
+        .build()
+        .unwrap();
+    let handle = rt.handle().inner.driver().io();
+    if !handle.is_uring_ready(opcode::Read::CODE) {
+        return;
+    }
+
+    let unlocked = Arc::new(OnceLock::new());
+    {
+        let _enter = rt.enter();
+        let fd: ArcFd = Arc::new(RecordDrop {
+            file: std::fs::File::open("/dev/zero").unwrap(),
+            handle: rt.handle().clone(),
+            unlocked: unlocked.clone(),
+        });
+        let mut op = Op::read_at(fd, Buf::with_capacity(16), 16, 0);
+        assert!((&mut op).now_or_never().is_none());
+    }
+    // The driver owns the file until it sees the completion.
+    assert_eq!(unlocked.get(), None);
+
+    let start = Instant::now();
+    rt.block_on(async {
+        while unlocked.get().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            crate::task::yield_now().await;
+        }
+    });
+    assert_eq!(unlocked.get(), Some(&true));
 }

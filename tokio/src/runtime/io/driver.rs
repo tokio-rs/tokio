@@ -187,6 +187,16 @@ impl Driver {
 
     pub(crate) fn shutdown(&mut self, rt_handle: &driver::Handle) {
         let handle = rt_handle.io();
+
+        #[cfg(all(
+            tokio_unstable,
+            feature = "io-uring",
+            feature = "rt",
+            feature = "fs",
+            target_os = "linux",
+        ))]
+        handle.shutdown_uring();
+
         let ios = handle.registrations.shutdown(&mut handle.synced.lock());
 
         // `shutdown()` must be called without holding the lock.
@@ -271,23 +281,7 @@ impl Driver {
             feature = "fs",
             target_os = "linux",
         ))]
-        {
-            let mut guard = handle.get_uring().lock();
-            let ctx = &mut *guard;
-            ctx.dispatch_completions();
-
-            // There might be some cases where the CQ overflows, so we need to flush
-            // the remaining buffered CQEs.
-            while ctx
-                .uring
-                .as_mut()
-                .is_some_and(|uring| uring.submission().cq_overflow())
-            {
-                ctx.submit()
-                    .expect("failed to flush io_uring completion queue overflow");
-                ctx.dispatch_completions();
-            }
-        }
+        handle.turn_uring();
 
         handle.metrics.incr_ready_count_by(ready_count);
     }
