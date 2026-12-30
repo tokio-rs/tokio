@@ -30,9 +30,9 @@ pub(crate) const DEFAULT_MAX_BUF_SIZE: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 enum State<T> {
-    /// Holds `None` if an operation could not be spawned, normally because the
-    /// runtime is shutting down. `inner` is gone in that case, so all further
-    /// operations fail.
+    /// Holds `None` if an operation could not be spawned or failed with a
+    /// `JoinError` (for example, because the runtime is shutting down).
+    /// `inner` is gone in that case, so all further operations fail.
     Idle(Option<Buf>),
     Busy(sys::Blocking<(io::Result<usize>, Buf, T)>),
 }
@@ -127,7 +127,13 @@ where
                     self.state = State::Busy(rx);
                 }
                 State::Busy(ref mut rx) => {
-                    let (res, mut buf, inner) = ready!(Pin::new(rx).poll(cx))?;
+                    let (res, mut buf, inner) = match ready!(Pin::new(rx).poll(cx)) {
+                        Ok(val) => val,
+                        Err(e) => {
+                            self.state = State::Idle(None);
+                            return Poll::Ready(Err(e.into()));
+                        }
+                    };
                     self.inner = Some(inner);
 
                     match res {
@@ -186,7 +192,13 @@ where
                     return Poll::Ready(Ok(n));
                 }
                 State::Busy(ref mut rx) => {
-                    let (res, buf, inner) = ready!(Pin::new(rx).poll(cx))?;
+                    let (res, buf, inner) = match ready!(Pin::new(rx).poll(cx)) {
+                        Ok(val) => val,
+                        Err(e) => {
+                            self.state = State::Idle(None);
+                            return Poll::Ready(Err(e.into()));
+                        }
+                    };
                     self.state = State::Idle(Some(buf));
                     self.inner = Some(inner);
 
@@ -203,10 +215,11 @@ where
             match self.state {
                 // The buffer is not used here
                 State::Idle(ref mut buf_cell) => {
+                    if buf_cell.is_none() {
+                        return Poll::Ready(Err(gone()));
+                    }
                     if need_flush {
-                        let Some(buf) = buf_cell.take() else {
-                            return Poll::Ready(Err(gone()));
-                        };
+                        let buf = buf_cell.take().unwrap();
                         let mut inner = self.inner.take().unwrap();
 
                         let rx = spawn(self.mandatory, move || {
@@ -225,7 +238,13 @@ where
                     }
                 }
                 State::Busy(ref mut rx) => {
-                    let (res, buf, inner) = ready!(Pin::new(rx).poll(cx))?;
+                    let (res, buf, inner) = match ready!(Pin::new(rx).poll(cx)) {
+                        Ok(val) => val,
+                        Err(e) => {
+                            self.state = State::Idle(None);
+                            return Poll::Ready(Err(e.into()));
+                        }
+                    };
                     self.state = State::Idle(Some(buf));
                     self.inner = Some(inner);
 
@@ -472,5 +491,62 @@ mod tests {
         let inner = writer.inner.unwrap();
         assert_eq!(inner.written, b"hello");
         assert_eq!(inner.flush_count, 1);
+    }
+
+    #[test]
+    fn poll_after_join_error_does_not_panic() {
+        use crate::io::AsyncReadExt;
+        use std::task::Poll;
+
+        let rt = crate::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        rt.shutdown_timeout(std::time::Duration::ZERO);
+        let _enter = handle.enter();
+
+        // SAFETY: `&[u8]` meets `read_from` requirements.
+        let mut reader = unsafe { Blocking::new(&b"hello"[..]) };
+        let mut buf = [0u8; 8];
+        assert!(matches!(
+            tokio_test::task::spawn(reader.read(&mut buf)).poll(),
+            Poll::Ready(Err(_))
+        ));
+        assert!(matches!(
+            tokio_test::task::spawn(reader.read(&mut buf)).poll(),
+            Poll::Ready(Err(_))
+        ));
+
+        // SAFETY: `MockWriter` does not implement `Read`.
+        let mut writer = unsafe { Blocking::new(MockWriter::default()) };
+        assert!(matches!(
+            tokio_test::task::spawn(writer.write(b"a")).poll(),
+            Poll::Ready(Ok(1))
+        ));
+        assert!(matches!(
+            tokio_test::task::spawn(writer.write(b"b")).poll(),
+            Poll::Ready(Err(_))
+        ));
+        assert!(matches!(
+            tokio_test::task::spawn(writer.write(b"c")).poll(),
+            Poll::Ready(Err(_))
+        ));
+        assert!(matches!(
+            tokio_test::task::spawn(writer.flush()).poll(),
+            Poll::Ready(Err(_))
+        ));
+
+        // Cover `poll_flush` observing a `JoinError` directly, including when
+        // `need_flush` was already cleared before spawning the flush task.
+        let mut writer = unsafe { Blocking::new(MockWriter::default()) };
+        writer.need_flush = true;
+        assert!(matches!(
+            tokio_test::task::spawn(writer.flush()).poll(),
+            Poll::Ready(Err(_))
+        ));
+        assert!(matches!(
+            tokio_test::task::spawn(writer.flush()).poll(),
+            Poll::Ready(Err(_))
+        ));
     }
 }
