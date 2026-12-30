@@ -541,11 +541,9 @@ impl Builder {
     ///
     /// # Default
     ///
-    /// The default value is the number of cores available to the system.
-    ///
-    /// Currently, this is determined by calling
-    /// [`std::thread::available_parallelism`]. Please see its documentation
-    /// for caveats.
+    /// The multi-thread runtime uses `TOKIO_WORKER_THREADS` if set, or the
+    /// number of cores reported by [`std::thread::available_parallelism`].
+    /// Use `tokio::runtime::default_worker_threads()` to query this default.
     ///
     /// When using the `current_thread` runtime this method has no effect.
     ///
@@ -2347,11 +2345,10 @@ cfg_schedule_latency! {
 cfg_rt_multi_thread! {
     impl Builder {
         fn build_threaded_runtime(&mut self) -> io::Result<Runtime> {
-            use crate::loom::sys::num_cpus;
-            use crate::runtime::{Config, runtime::Scheduler};
+            use crate::runtime::{default_worker_threads, Config, runtime::Scheduler};
             use crate::runtime::scheduler::{self, MultiThread};
 
-            let worker_threads = self.worker_threads.unwrap_or_else(num_cpus);
+            let worker_threads = self.worker_threads.unwrap_or_else(default_worker_threads);
 
             let (driver, driver_handle) = driver::Driver::new(self.get_cfg())?;
 
