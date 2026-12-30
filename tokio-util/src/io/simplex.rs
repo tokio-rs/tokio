@@ -9,7 +9,7 @@ use std::io::Error as IoError;
 use std::io::ErrorKind as IoErrorKind;
 use std::io::IoSlice;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -83,6 +83,10 @@ impl Inner {
     }
 }
 
+fn lock(mutex: &Mutex<Inner>) -> MutexGuard<'_, Inner> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Receiver of the simplex channel.
 ///
 /// # Cancellation safety
@@ -106,7 +110,7 @@ impl Drop for Receiver {
     /// This also wakes up the [`Sender`].
     fn drop(&mut self) {
         let maybe_waker = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock(&self.inner);
             inner.close_receiver()
         };
 
@@ -124,7 +128,7 @@ impl AsyncRead for Receiver {
     ) -> Poll<IoResult<()>> {
         let coop = ready!(poll_proceed(cx));
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
 
         let to_read = buf.remaining().min(inner.buf.remaining());
         if to_read == 0 {
@@ -182,7 +186,7 @@ impl Drop for Sender {
     /// This also wakes up the [`Receiver`].
     fn drop(&mut self) {
         let maybe_waker = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock(&self.inner);
             inner.close_sender()
         };
 
@@ -200,7 +204,7 @@ impl AsyncWrite for Sender {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<IoResult<usize>> {
         let coop = ready!(poll_proceed(cx));
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
 
         if inner.is_closed() {
             return Poll::Ready(Err(IoError::new(IoErrorKind::BrokenPipe, CLOSED_ERROR_MSG)));
@@ -248,7 +252,7 @@ impl AsyncWrite for Sender {
     /// This method will return [`IoErrorKind::BrokenPipe`]
     /// if the channel has been closed.
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<IoResult<()>> {
-        let inner = self.inner.lock().unwrap();
+        let inner = lock(&self.inner);
         if inner.is_closed() {
             Poll::Ready(Err(IoError::new(IoErrorKind::BrokenPipe, CLOSED_ERROR_MSG)))
         } else {
@@ -264,7 +268,7 @@ impl AsyncWrite for Sender {
     /// until all bytes have been consumed.
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<IoResult<()>> {
         let maybe_waker = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = lock(&self.inner);
             inner.close_sender()
         };
 
@@ -286,7 +290,7 @@ impl AsyncWrite for Sender {
     ) -> Poll<Result<usize, IoError>> {
         let coop = ready!(poll_proceed(cx));
 
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = lock(&self.inner);
         if inner.is_closed() {
             return Poll::Ready(Err(IoError::new(IoErrorKind::BrokenPipe, CLOSED_ERROR_MSG)));
         }
