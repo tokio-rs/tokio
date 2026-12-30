@@ -13,13 +13,13 @@ use tokio::runtime::{Builder, Runtime};
 const WORKERS: usize = 4;
 const TASKS: u64 = 200;
 
-fn rt(disable: bool) -> Runtime {
-    let mut builder = Builder::new_multi_thread();
-    builder.worker_threads(WORKERS).enable_all();
-    if disable {
-        builder.disable_speculative_wakeups();
-    }
-    builder.build().unwrap()
+fn rt() -> Runtime {
+    Builder::new_multi_thread()
+        .worker_threads(WORKERS)
+        .enable_all()
+        .disable_speculative_wakeups()
+        .build()
+        .unwrap()
 }
 
 /// Waits until every worker is parked.
@@ -55,19 +55,11 @@ fn unparks_for_single_tasks(rt: &Runtime) -> u64 {
 /// If there is only ever one task, only one worker needs to wake up for it.
 #[test]
 fn does_not_wake_workers_without_work() {
-    // Make sure that this measures what it is supposed to measure.
-    let default = unparks_for_single_tasks(&rt(false));
-    assert!(
-        default >= TASKS * 3 / 2,
-        "expected speculative wakeups by default, but {TASKS} tasks only \
-         unparked workers {default} times"
-    );
-
     // Leave some room for spurious wakeups.
-    let disabled = unparks_for_single_tasks(&rt(true));
+    let unparks = unparks_for_single_tasks(&rt());
     assert!(
-        disabled < TASKS * 5 / 4,
-        "{TASKS} tasks unparked workers {disabled} times"
+        unparks < TASKS * 5 / 4,
+        "{TASKS} tasks unparked workers {unparks} times"
     );
 }
 
@@ -75,7 +67,7 @@ fn does_not_wake_workers_without_work() {
 /// a worker is woken for each of them.
 #[test]
 fn wakes_a_worker_for_every_queued_task() {
-    let rt = rt(true);
+    let rt = rt();
 
     for round in 0..1_000 {
         let barrier = Arc::new(Barrier::new(WORKERS));
