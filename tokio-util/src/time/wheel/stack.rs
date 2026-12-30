@@ -30,7 +30,10 @@ pub(crate) trait Stack: Default {
     /// Unlike `peek`, this does not have to agree with `pop`: a slot in a level
     /// above zero spans a range of deadlines, so its entries are only ordered
     /// once they cascade down.
-    fn peek_earliest(&self, store: &Self::Store) -> Option<Self::Owned>;
+    ///
+    /// If several items share the earliest deadline, the first of them is
+    /// returned, or the last of them if `last_tie_wins` is set.
+    fn peek_earliest(&self, store: &Self::Store, last_tie_wins: bool) -> Option<Self::Owned>;
 
     fn remove(&mut self, item: &Self::Borrowed, store: &mut Self::Store);
 

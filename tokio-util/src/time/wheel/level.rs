@@ -155,7 +155,12 @@ impl<T: Stack> Level<T> {
     }
 
     pub(crate) fn peek_entry_slot(&self, slot: usize, store: &T::Store) -> Option<T::Owned> {
-        self.slot[slot].peek_earliest(store)
+        // Cascading a slot pops its entries one by one and pushes them onto a
+        // slot of the level below, which reverses the order of the entries
+        // that share a deadline. They reach level zero, where they are popped
+        // in stack order, after one reversal per level, so on odd levels the
+        // last of them is popped first.
+        self.slot[slot].peek_earliest(store, self.level % 2 == 1)
     }
 }
 
@@ -233,7 +238,7 @@ mod test {
             self.items.last().copied()
         }
 
-        fn peek_earliest(&self, _store: &Self::Store) -> Option<Self::Owned> {
+        fn peek_earliest(&self, _store: &Self::Store, _last_tie_wins: bool) -> Option<Self::Owned> {
             self.items.last().copied()
         }
 
