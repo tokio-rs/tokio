@@ -568,6 +568,36 @@ cfg_rt! {
         pub use crate::util::rand::RngSeed;
     }
 
+    cfg_rt_multi_thread! {
+        /// Returns the number of worker threads a new multi-thread runtime will
+        /// use if [`Builder::worker_threads`] is not set.
+        ///
+        /// This reads the `TOKIO_WORKER_THREADS` environment variable. If it is
+        /// unset, Tokio uses [`std::thread::available_parallelism`], falling back
+        /// to one worker if the query fails.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `TOKIO_WORKER_THREADS` is set but is not a positive `usize`.
+        ///
+        /// # Examples
+        ///
+        /// Limit the runtime to at most eight worker threads while respecting
+        /// smaller defaults.
+        ///
+        /// ```
+        /// use tokio::runtime;
+        ///
+        /// let rt = runtime::Builder::new_multi_thread()
+        ///     .worker_threads(runtime::default_worker_threads().min(8))
+        ///     .build()
+        ///     .unwrap();
+        /// ```
+        pub fn default_worker_threads() -> usize {
+            crate::loom::sys::num_cpus()
+        }
+    }
+
     /// Returns the index of the current worker thread, if called from a
     /// runtime worker thread.
     ///

@@ -24,6 +24,13 @@ macro_rules! cfg_metrics {
 }
 
 #[test]
+fn default_worker_threads_matches_runtime() {
+    let workers = runtime::default_worker_threads();
+    let rt = runtime::Builder::new_multi_thread().build().unwrap();
+    assert_eq!(rt.metrics().num_workers(), workers);
+}
+
+#[test]
 fn single_thread() {
     // No panic when starting a runtime w/ a single thread
     let _ = runtime::Builder::new_multi_thread()
