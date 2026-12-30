@@ -12,7 +12,7 @@ use super::{Handle, TOKEN_WAKEUP};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::{io, mem, task::Waker};
 
-/// Number of submission queue entries the ring is created with.
+/// Default number of submission queue entries.
 ///
 /// The ring's mappings are page aligned, so the memory it costs is a step
 /// function of this value rather than a linear one. Measured on `x86_64` with
@@ -34,7 +34,7 @@ use std::{io, mem, task::Waker};
 /// the depth of the queue. A queue that does fill up is not an error either:
 /// the push loop flushes to the kernel and retries, and completions are
 /// drained before the queue can overflow.
-const DEFAULT_RING_SIZE: u32 = 64;
+pub(crate) const DEFAULT_RING_SIZE: u32 = 64;
 
 /// The io_uring setup step that failed.
 #[derive(Debug, Clone, Copy)]
@@ -92,7 +92,7 @@ impl std::fmt::Display for UringSetupError {
             write!(f, "; {hint}")?;
         }
         f.write_str(
-            ". Fix the cause, or build the runtime without `enable_io_uring()` to use the \
+            ". Fix the cause, or build the runtime without enabling io_uring to use the \
              blocking thread pool for file system operations",
         )
     }
@@ -140,10 +140,10 @@ impl UringContext {
     /// opcodes supported by the kernel.
     ///
     /// Any setup error is returned.
-    pub(crate) fn setup(registry: &mio::Registry) -> io::Result<(Self, Probe)> {
+    pub(crate) fn setup(registry: &mio::Registry, entries: u32) -> io::Result<(Self, Probe)> {
         let mut context = Self::new();
         let mut probe = Probe::new();
-        context.try_init(registry, &mut probe)?;
+        context.try_init(registry, &mut probe, entries)?;
 
         // `try_init` succeeded: the ring is stored in `context` and registered
         // with mio, and `probe` is filled.
@@ -156,8 +156,13 @@ impl UringContext {
     ///
     /// The ring is stored only after the registration succeeds, so a failure
     /// drops the ring and leaves nothing half set up.
-    fn try_init(&mut self, registry: &mio::Registry, probe: &mut Probe) -> io::Result<()> {
-        let uring = IoUring::new(DEFAULT_RING_SIZE)
+    fn try_init(
+        &mut self,
+        registry: &mio::Registry,
+        probe: &mut Probe,
+        entries: u32,
+    ) -> io::Result<()> {
+        let uring = IoUring::new(entries)
             .map_err(|e| UringSetupError::into_io_error(SetupStep::CreateRing, e))?;
         uring
             .submitter()
@@ -321,7 +326,7 @@ impl Drop for UringContext {
 /// supported by the kernel.
 ///
 /// Returns `false` if there is no current runtime, the runtime has no IO
-/// driver, the runtime was built without `enable_io_uring`, or the kernel
+/// driver, the runtime was built without io_uring enabled, or the kernel
 /// doesn't support `opcode`. In that case the caller should fall back to the
 /// blocking implementation.
 pub(crate) fn uring_supports(opcode: u8) -> bool {

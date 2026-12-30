@@ -64,8 +64,8 @@ pub struct Builder {
     nevents: usize,
     nevents_busy: Option<usize>,
 
-    /// Whether or not to set up io_uring in the I/O driver
-    enable_io_uring: bool,
+    /// Submission queue size, or None if io_uring is disabled.
+    io_uring_entries: Option<u32>,
 
     /// Whether or not to enable the time driver
     enable_time: bool,
@@ -319,7 +319,7 @@ impl Builder {
             nevents_busy: None,
 
             // io_uring defaults to "off"
-            enable_io_uring: false,
+            io_uring_entries: None,
 
             // Time defaults to "off"
             enable_time: false,
@@ -1354,7 +1354,7 @@ impl Builder {
                 Kind::MultiThread => false,
             },
             enable_io: self.enable_io,
-            enable_io_uring: self.enable_io_uring,
+            io_uring_entries: self.io_uring_entries,
             enable_time: self.enable_time,
             start_paused: self.start_paused,
             nevents: self.nevents,
@@ -2118,9 +2118,10 @@ cfg_time! {
 
 cfg_io_uring! {
     impl Builder {
-        /// Enables the tokio's io_uring driver.
+        /// Enables Tokio's io_uring driver with the default of 64 submission queue entries.
         ///
-        /// This also enables the I/O driver.
+        /// This also enables the I/O driver. To specify the queue size, use
+        /// [`enable_io_uring_with_entries`](Self::enable_io_uring_with_entries).
         ///
         /// io_uring is set up when the runtime is built. If it can't be set up,
         /// an error is returned describing the cause, such as
@@ -2138,8 +2139,24 @@ cfg_io_uring! {
         /// ```
         #[cfg_attr(docsrs, doc(cfg(feature = "io-uring")))]
         pub fn enable_io_uring(&mut self) -> &mut Self {
+            self.enable_io_uring_with_entries(crate::runtime::io::DEFAULT_RING_SIZE)
+        }
+
+        /// Enables [io_uring](Self::enable_io_uring) with the requested number of
+        /// submission queue entries.
+        ///
+        /// The kernel rounds the queue size up to a power of two. Larger queues
+        /// may require more memory. If the kernel rejects the requested size,
+        /// [`build`](Self::build) returns an error.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `entries` is zero.
+        #[cfg_attr(docsrs, doc(cfg(feature = "io-uring")))]
+        pub fn enable_io_uring_with_entries(&mut self, entries: u32) -> &mut Self {
+            assert!(entries > 0, "io_uring entries must be non-zero");
             self.enable_io = true;
-            self.enable_io_uring = true;
+            self.io_uring_entries = Some(entries);
             self
         }
     }

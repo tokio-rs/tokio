@@ -1,5 +1,5 @@
 use super::super::{Driver, Handle};
-use super::{RegisterResult, SetupStep, UringContext, UringSetupError};
+use super::{RegisterResult, SetupStep, UringContext, UringSetupError, DEFAULT_RING_SIZE};
 use crate::runtime::driver::op::Lifecycle;
 use crate::runtime::Builder;
 
@@ -11,7 +11,7 @@ use std::os::fd::AsRawFd;
 // `None` when io_uring can't be set up on the host.
 fn ready_handle() -> Option<(Driver, Handle)> {
     let (driver, mut handle) = Driver::new(1024, None).ok()?;
-    handle.setup_uring().ok()?;
+    handle.setup_uring(DEFAULT_RING_SIZE).ok()?;
     Some((driver, handle))
 }
 
@@ -96,7 +96,7 @@ fn register_failure_does_not_store_the_ring() {
 
     // `try_init` fails at the registration and doesn't store the ring.
     let mut context = UringContext::new();
-    let Err(err) = context.try_init(&handle.registry, &mut Probe::new()) else {
+    let Err(err) = context.try_init(&handle.registry, &mut Probe::new(), DEFAULT_RING_SIZE) else {
         panic!("registration against /dev/null should fail");
     };
     // Setup must have failed at the registration step, not earlier.
@@ -114,12 +114,12 @@ fn register_failure_does_not_store_the_ring() {
     );
 
     assert!(
-        UringContext::setup(&handle.registry).is_err(),
+        UringContext::setup(&handle.registry, DEFAULT_RING_SIZE).is_err(),
         "setup should return the registration error"
     );
 
     handle
-        .setup_uring()
+        .setup_uring(DEFAULT_RING_SIZE)
         .expect_err("setup_uring should return the registration error");
     assert!(
         handle.get_uring().lock().uring.is_none(),
@@ -196,7 +196,7 @@ fn runtime_with_enable_io_has_no_uring() {
 
 // For a builder that requests io_uring: the runtime uses io_uring if the host
 // supports it, and `build()` fails otherwise.
-fn assert_uring_used_or_build_fails(builder: &mut Builder) {
+fn assert_uring_used_or_build_fails(builder: &mut Builder, entries: u32) {
     let result = builder.build();
 
     if !host_supports_uring() {
@@ -211,6 +211,8 @@ fn assert_uring_used_or_build_fails(builder: &mut Builder) {
     }
 
     let rt = result.expect("build() failed although io_uring is available");
+    let io = rt.handle().inner.driver().io();
+    assert_eq!(io.get_uring().lock().ring().params().sq_entries(), entries);
     rt.block_on(async {
         assert!(super::uring_supports(opcode::Read::CODE));
     });
@@ -221,7 +223,25 @@ fn assert_uring_used_or_build_fails(builder: &mut Builder) {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn runtime_with_enable_io_uring_requires_uring() {
-    assert_uring_used_or_build_fails(Builder::new_current_thread().enable_io_uring());
+    assert_uring_used_or_build_fails(
+        Builder::new_current_thread().enable_io_uring(),
+        DEFAULT_RING_SIZE,
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn runtime_with_custom_uring_entries() {
+    assert_uring_used_or_build_fails(
+        Builder::new_current_thread().enable_io_uring_with_entries(128),
+        128,
+    );
+}
+
+#[test]
+#[should_panic(expected = "io_uring entries must be non-zero")]
+fn zero_uring_entries() {
+    Builder::new_current_thread().enable_io_uring_with_entries(0);
 }
 
 // `enable_all` doesn't include `enable_io_uring`, so io_uring is only set up
@@ -240,7 +260,10 @@ fn runtime_with_enable_all_has_no_uring() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn runtime_with_enable_all_and_enable_io_uring_requires_uring() {
-    assert_uring_used_or_build_fails(Builder::new_current_thread().enable_all().enable_io_uring());
+    assert_uring_used_or_build_fails(
+        Builder::new_current_thread().enable_all().enable_io_uring(),
+        DEFAULT_RING_SIZE,
+    );
 }
 
 // A setup error keeps the original `ErrorKind` and OS error, and its message
@@ -267,7 +290,7 @@ fn setup_error_is_actionable() {
             "{msg}"
         );
         assert!(msg.contains("kernel.io_uring_disabled"), "{msg}");
-        assert!(msg.contains("without `enable_io_uring()`"), "{msg}");
+        assert!(msg.contains("without enabling io_uring"), "{msg}");
     }
 }
 
