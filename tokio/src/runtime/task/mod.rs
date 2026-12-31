@@ -509,10 +509,18 @@ impl<S: 'static> Notified<S> {
 
 impl<S: Schedule> Task<S> {
     /// Preemptively cancels the task as part of the shutdown process.
-    pub(crate) fn shutdown(self) {
+    ///
+    /// # Safety
+    ///
+    /// If the task's future is not `Send`, this must only be called from the
+    /// thread that owns the task, because `shutdown` may drop the future
+    /// synchronously on the calling thread.
+    pub(crate) unsafe fn shutdown(self) {
         let raw = self.raw;
         mem::forget(self);
-        raw.shutdown();
+        // SAFETY: `self` owns a valid reference count (which we transfer via
+        // `mem::forget`), and the caller upholds the thread-affinity invariant.
+        unsafe { raw.shutdown() };
     }
 }
 
@@ -564,7 +572,8 @@ impl<S: Schedule> UnownedTask<S> {
     }
 
     pub(crate) fn shutdown(self) {
-        self.into_task().shutdown();
+        // SAFETY: `UnownedTask` can only be created from a `Send` task.
+        unsafe { self.into_task().shutdown() };
     }
 
     /// Returns a [task ID] that uniquely identifies this task relative to other
