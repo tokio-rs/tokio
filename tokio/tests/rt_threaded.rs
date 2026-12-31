@@ -1069,3 +1069,202 @@ mod unstable {
         assert_ne!(rt1.handle().id(), rt2.handle().id());
     }
 }
+
+#[cfg(not(miri))]
+#[test]
+fn drop_guard_block_in_place_io_on_shutdown() {
+    use std::sync::Condvar;
+    use std::time::Duration;
+
+    struct DropGuard {
+        listener: Option<TcpListener>,
+        result_tx: mpsc::Sender<std::io::Result<()>>,
+    }
+
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            let listener = self.listener.take().unwrap();
+            let res = tokio::task::block_in_place(|| {
+                runtime::Handle::current()
+                    .block_on(async move { listener.accept().await.map(|_| ()) })
+            });
+            let _ = self.result_tx.send(res);
+        }
+    }
+
+    for workers in [1, 4] {
+        let (done_tx, done_rx) = mpsc::channel();
+        let (res_tx, res_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()
+                .unwrap();
+            let listener = rt.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+            let ready = Arc::new((Mutex::new(false), Condvar::new()));
+            let ready2 = ready.clone();
+
+            rt.spawn(async move {
+                let _guard = DropGuard {
+                    listener: Some(listener),
+                    result_tx: res_tx,
+                };
+                let (lock, cv) = &*ready2;
+                *lock.lock().unwrap() = true;
+                cv.notify_one();
+                std::future::pending::<()>().await;
+            });
+
+            let (lock, cv) = &*ready;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+            drop(started);
+
+            drop(rt);
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "runtime with {workers} worker(s) hung on drop while DropGuard waited on I/O"
+        );
+        let err = res_rx.recv().unwrap().unwrap_err();
+        assert!(
+            runtime::is_rt_shutdown_err(&err),
+            "unexpected error: {err:?}"
+        );
+    }
+}
+
+#[cfg(not(miri))]
+#[cfg_attr(panic = "abort", ignore)]
+#[test]
+fn drop_guard_block_in_place_sleep_on_shutdown() {
+    use std::sync::Condvar;
+    use std::time::Duration;
+
+    struct DropGuard;
+
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            tokio::task::block_in_place(|| {
+                runtime::Handle::current().block_on(async {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                });
+            });
+        }
+    }
+
+    for workers in [1, 4] {
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = runtime::Builder::new_multi_thread()
+                .worker_threads(workers)
+                .enable_all()
+                .build()
+                .unwrap();
+            let ready = Arc::new((Mutex::new(false), Condvar::new()));
+            let ready2 = ready.clone();
+
+            // Spawn multiple tasks so several workers can enter pre_shutdown concurrently.
+            let num_tasks = workers * 2;
+            let count = Arc::new(AtomicUsize::new(0));
+            for _ in 0..num_tasks {
+                let ready2 = ready2.clone();
+                let count = count.clone();
+                rt.spawn(async move {
+                    let _guard = DropGuard;
+                    if count.fetch_add(1, Ordering::SeqCst) + 1 == num_tasks {
+                        let (lock, cv) = &*ready2;
+                        *lock.lock().unwrap() = true;
+                        cv.notify_one();
+                    }
+                    std::future::pending::<()>().await;
+                });
+            }
+
+            let (lock, cv) = &*ready;
+            let mut started = lock.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+            drop(started);
+
+            drop(rt);
+            let _ = done_tx.send(());
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "runtime with {workers} worker(s) hung on drop while DropGuard waited on sleep"
+        );
+    }
+}
+
+#[cfg(not(miri))]
+#[test]
+fn block_in_place_after_blocking_pool_shutdown_wakes_io() {
+    use std::sync::Condvar;
+    use std::time::Duration;
+
+    let rt = runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = rt.block_on(async { TcpListener::bind("127.0.0.1:0").await.unwrap() });
+    let started = Arc::new((Mutex::new(false), Condvar::new()));
+    let proceed = Arc::new((Mutex::new(false), Condvar::new()));
+    let (res_tx, res_rx) = mpsc::channel();
+
+    let started2 = started.clone();
+    let proceed2 = proceed.clone();
+    rt.spawn(async move {
+        {
+            let (lock, cv) = &*started2;
+            *lock.lock().unwrap() = true;
+            cv.notify_one();
+        }
+        {
+            let (lock, cv) = &*proceed2;
+            let mut go = lock.lock().unwrap();
+            while !*go {
+                go = cv.wait(go).unwrap();
+            }
+        }
+        // Runs after `shutdown_background()` has closed the blocking pool, so
+        // `block_in_place` cannot spawn a replacement worker.
+        let res = tokio::task::block_in_place(|| {
+            runtime::Handle::current().block_on(async move { listener.accept().await.map(|_| ()) })
+        });
+        let _ = res_tx.send(res);
+    });
+
+    {
+        let (lock, cv) = &*started;
+        let mut ready = lock.lock().unwrap();
+        while !*ready {
+            ready = cv.wait(ready).unwrap();
+        }
+    }
+
+    rt.shutdown_background();
+
+    {
+        let (lock, cv) = &*proceed;
+        *lock.lock().unwrap() = true;
+        cv.notify_one();
+    }
+
+    let err = res_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("block_in_place after blocking pool shutdown hung on I/O")
+        .unwrap_err();
+    assert!(
+        runtime::is_rt_shutdown_err(&err),
+        "unexpected error: {err:?}"
+    );
+}
