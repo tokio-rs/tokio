@@ -9,7 +9,7 @@ use tokio::sync::oneshot;
 use tokio::time::{timeout, Duration};
 use tokio_test::{assert_err, assert_ok};
 
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
@@ -45,6 +45,15 @@ fn spawned_task_does_not_progress_without_block_on() {
     let out = rt.block_on(async { assert_ok!(rx.await) });
 
     assert_eq!(out, "hello");
+}
+
+#[test]
+fn block_on_waker_matches_its_clone() {
+    rt().block_on(poll_fn(|cx| {
+        let waker = cx.waker();
+        assert!(waker.will_wake(&waker.clone()));
+        Poll::Ready(())
+    }));
 }
 
 #[test]
@@ -218,6 +227,211 @@ fn wake_in_drop_after_panic() {
         tokio::task::yield_now().await;
         panic!("boom");
     });
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn runtime_usable_after_waker_panics_in_driver() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
+
+    struct PanicWaker;
+
+    impl Wake for PanicWaker {
+        fn wake(self: Arc<Self>) {
+            panic!("waker panicked");
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+
+    // Register a timer whose waker panics when the time driver fires it.
+    let mut sleep = {
+        let _enter = rt.enter();
+        Box::pin(tokio::time::sleep(Duration::from_millis(1)))
+    };
+    let waker = Waker::from(Arc::new(PanicWaker));
+    assert!(sleep
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+
+    // The waker panics while `block_on` is parked in the driver.
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    }));
+    assert!(res.is_err());
+
+    // The runtime must still be able to park and drive timers.
+    for _ in 0..2 {
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+    }
+
+    drop(sleep);
+    drop(rt);
+}
+
+#[test]
+#[cfg(all(tokio_unstable, panic = "unwind"))]
+fn yielded_task_resumes_after_poll_hook_panics() {
+    let first = AtomicBool::new(true);
+    let rt = runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .on_after_task_poll(move |_| {
+            if first.swap(false, Ordering::SeqCst) {
+                panic!("hook panicked");
+            }
+        })
+        .build()
+        .unwrap();
+    let task = rt.spawn(tokio::task::yield_now());
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(tokio::task::yield_now());
+    }));
+    assert!(res.is_err());
+
+    // An immediately ready future shouldn't discard the deferred wake.
+    rt.block_on(async {});
+
+    rt.block_on(async {
+        assert_ok!(assert_ok!(timeout(Duration::from_secs(1), task).await));
+    });
+}
+
+#[test]
+fn deferred_wake_is_delivered_before_block_on_returns() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
+
+    struct Count(AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let rt = rt();
+    let count = Arc::new(Count(AtomicUsize::new(0)));
+    let waker = Waker::from(count.clone());
+
+    // The future completes in the same poll that defers the wake.
+    rt.block_on(poll_fn(|_| {
+        let mut cx = Context::from_waker(&waker);
+        assert!(std::pin::pin!(tokio::task::yield_now())
+            .poll(&mut cx)
+            .is_pending());
+        Poll::Ready(())
+    }));
+
+    assert_eq!(count.0.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn panicking_deferred_waker_does_not_abort_or_drop_other_wakes() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
+
+    struct Count(AtomicUsize);
+
+    impl Wake for Count {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct PanicWaker;
+
+    impl Wake for PanicWaker {
+        fn wake(self: Arc<Self>) {
+            panic!("deferred waker panicked");
+        }
+    }
+
+    let rt = rt();
+    let before = Arc::new(Count(AtomicUsize::new(0)));
+    let after = Arc::new(Count(AtomicUsize::new(0)));
+    let before_waker = Waker::from(before.clone());
+    let panic_waker = Waker::from(Arc::new(PanicWaker));
+    let after_waker = Waker::from(after.clone());
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        rt.block_on(poll_fn::<(), _>(|_| {
+            // Bracket the panicking waker so the other wake still runs
+            // regardless of iteration order.
+            for waker in [&before_waker, &panic_waker, &after_waker] {
+                let mut cx = Context::from_waker(waker);
+                assert!(std::pin::pin!(tokio::task::yield_now())
+                    .poll(&mut cx)
+                    .is_pending());
+            }
+            panic!("future panicked");
+        }));
+    }));
+
+    let err = res.expect_err("original panic should propagate");
+    assert_eq!(err.downcast_ref::<&str>(), Some(&"future panicked"));
+    assert_eq!(before.0.load(Ordering::SeqCst), 1);
+    assert_eq!(after.0.load(Ordering::SeqCst), 1);
+    rt.block_on(async {});
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn runtime_usable_after_park_callbacks_panic() {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::Arc;
+
+    let panic_on_park = Arc::new(AtomicBool::new(true));
+    let panic_on_unpark = Arc::new(AtomicBool::new(true));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .on_thread_park({
+            let panic_on_park = panic_on_park.clone();
+            move || {
+                if panic_on_park.swap(false, Ordering::SeqCst) {
+                    panic!("on_thread_park panicked");
+                }
+            }
+        })
+        .on_thread_unpark({
+            let panic_on_unpark = panic_on_unpark.clone();
+            move || {
+                if panic_on_unpark.swap(false, Ordering::SeqCst) {
+                    panic!("on_thread_unpark panicked");
+                }
+            }
+        })
+        .build()
+        .unwrap();
+
+    // First block_on panics in `on_thread_park`.
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+    }));
+    assert!(res.is_err());
+
+    // Second block_on parks and panics in `on_thread_unpark`.
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        rt.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+    }));
+    assert!(res.is_err());
+
+    // Runtime remains usable afterwards.
+    rt.block_on(async { tokio::time::sleep(Duration::from_millis(1)).await });
+    assert!(!panic_on_park.load(Ordering::SeqCst));
+    assert!(!panic_on_unpark.load(Ordering::SeqCst));
 }
 
 #[test]

@@ -188,8 +188,8 @@ impl<K, V, S> JoinMap<K, V, S> {
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
-    /// use tokio_util::task::JoinMap;
     /// use std::collections::hash_map::RandomState;
+    /// use tokio_util::task::JoinMap;
     ///
     /// let s = RandomState::new();
     /// let mut map = JoinMap::with_capacity_and_hasher(10, s);
@@ -591,7 +591,7 @@ where
     /// let mut map = JoinMap::new();
     ///
     /// map.spawn("hello world", async move { /* ... */ });
-    /// map.spawn("goodbye world", async move { /* ... */});
+    /// map.spawn("goodbye world", async move { /* ... */ });
     ///
     /// // A task for the key "goodbye world" should exist in the map:
     /// assert!(map.abort("goodbye world"));

@@ -166,6 +166,41 @@ feature! {
         where
             &'a E: io::Read + 'a,
         {
+            unsafe { self.poll_read_inner(cx, buf, true) }
+        }
+
+        /// Like `poll_read`, but a read that is shorter than the buffer is not taken as a sign that
+        /// the pipe is drained.
+        ///
+        /// A pipe can be in packet mode (`O_DIRECT`), where each read returns a single packet even
+        /// if more data is waiting. The flag is set on the write end, so the reader can't see it.
+        ///
+        /// Read more:
+        /// <https://github.com/tokio-rs/tokio/issues/7051>
+        ///
+        // Safety: The caller must ensure that `E` can read into uninitialized memory
+        #[cfg(unix)]
+        pub(crate) unsafe fn poll_read_pipe<'a>(
+            &'a self,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>>
+        where
+            &'a E: io::Read + 'a,
+        {
+            unsafe { self.poll_read_inner(cx, buf, false) }
+        }
+
+        // Safety: The caller must ensure that `E` can read into uninitialized memory
+        unsafe fn poll_read_inner<'a>(
+            &'a self,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+            short_read_means_drained: bool,
+        ) -> Poll<io::Result<()>>
+        where
+            &'a E: io::Read + 'a,
+        {
             use std::io::Read;
 
             loop {
@@ -173,8 +208,6 @@ feature! {
 
                 let b = unsafe { &mut *(buf.unfilled_mut() as *mut [std::mem::MaybeUninit<u8>] as *mut [u8]) };
 
-                // used only when the cfgs below apply
-                #[allow(unused_variables)]
                 let len = b.len();
 
                 match self.io.as_ref().unwrap().read(b) {
@@ -187,7 +220,7 @@ feature! {
                         //
                         // Read more:
                         // https://github.com/tokio-rs/tokio/issues/5866
-                        #[cfg(all(
+                        if cfg!(all(
                             // keep in sync with poll_write
                             not(mio_unsupported_force_poll_poll),
                             any(
@@ -207,8 +240,7 @@ feature! {
                                 target_os = "visionos",
                                 target_os = "watchos",
                             )
-                        ))]
-                        if 0 < n && n < len {
+                        )) && short_read_means_drained && short_io_clears_readiness(n, len) {
                             self.registration.clear_readiness(evt);
                         }
 
@@ -241,7 +273,7 @@ feature! {
                         // that the socket buffer is full.  Unfortunately this assumption
                         // fails for level-triggered selectors (like on Windows or poll even for
                         // UNIX): https://github.com/tokio-rs/tokio/issues/5866
-                        #[cfg(all(
+                        if cfg!(all(
                             // keep in sync with poll_read
                             not(mio_unsupported_force_poll_poll),
                             any(
@@ -261,8 +293,8 @@ feature! {
                                 target_os = "visionos",
                                 target_os = "watchos",
                             )
-                        ))]
-                        if 0 < n && n < buf.len() {
+                        )) && short_io_clears_readiness(n, buf.len())
+                        {
                             self.registration.clear_readiness(evt);
                         }
 
@@ -288,6 +320,23 @@ feature! {
             use std::io::Write;
             self.registration.poll_write_io(cx, || self.io.as_ref().unwrap().write_vectored(bufs))
         }
+    }
+
+    fn short_io_clears_readiness(n: usize, len: usize) -> bool {
+        // The OS or standard library can cap a single read or write. Below
+        // 1 GiB, an I/O call cannot have hit those caps.
+        0 < n && n < len && n < 1 << 30
+    }
+
+    #[cfg(all(test, not(loom)))]
+    #[test]
+    fn kernel_capped_io_does_not_clear_readiness() {
+        let len = 1 << 31;
+        // INT_MAX and Linux MAX_RW_COUNT with 4 KiB and 64 KiB pages.
+        assert!(!short_io_clears_readiness(len - 1, len));
+        assert!(!short_io_clears_readiness(len - 4096, len));
+        assert!(!short_io_clears_readiness(len - 65536, len));
+        assert!(short_io_clears_readiness(512, len));
     }
 }
 

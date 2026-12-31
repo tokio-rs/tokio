@@ -213,11 +213,11 @@ impl<W: AsyncWrite> AsyncWrite for BufWriter<W> {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum SeekState {
-    /// `start_seek` has not been called.
+    /// No seek is in progress.
     Init,
-    /// `start_seek` has been called, but `poll_complete` has not yet been called.
+    /// The seek has not yet been submitted to the inner writer.
     Start(SeekFrom),
-    /// Waiting for completion of `poll_complete`.
+    /// The inner writer has started the seek but has not yet completed it.
     Pending,
 }
 
@@ -243,12 +243,26 @@ impl<W: AsyncWrite + AsyncSeek> AsyncSeek for BufWriter<W> {
         };
 
         // Flush the internal buffer before seeking.
-        ready!(self.as_mut().flush_buf(cx))?;
+        match self.as_mut().flush_buf(cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(e)) => {
+                *self.project().seek_state = SeekState::Init;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Pending => return Poll::Pending,
+        }
 
         let mut me = self.project();
         if let Some(pos) = pos {
             // Ensure previous seeks have finished before starting a new one
-            ready!(me.inner.as_mut().poll_complete(cx))?;
+            match me.inner.as_mut().poll_complete(cx) {
+                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(e)) => {
+                    *me.seek_state = SeekState::Init;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => return Poll::Pending,
+            }
             if let Err(e) = me.inner.as_mut().start_seek(pos) {
                 *me.seek_state = SeekState::Init;
                 return Poll::Ready(Err(e));

@@ -4,6 +4,7 @@ use loom::future::block_on;
 use loom::sync::Arc;
 use loom::thread;
 use std::future::poll_fn;
+use std::task::Poll;
 use tokio_test::assert_ok;
 
 #[test]
@@ -94,6 +95,41 @@ fn closing_unbounded_rx() {
 
         block_on(tx1.closed());
         block_on(tx2.closed());
+    });
+}
+
+#[test]
+fn unbounded_len_and_is_empty_after_close() {
+    loom::model(|| {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sender = thread::spawn(move || tx.send(()));
+
+        rx.close();
+        // An accepted send must be counted even before its value is ready.
+        let len = rx.len();
+        let is_empty = rx.is_empty();
+
+        let sent = sender.join().unwrap().is_ok();
+        assert_eq!(len, usize::from(sent));
+        assert_eq!(is_empty, !sent);
+    });
+}
+
+#[test]
+fn unbounded_try_recv_after_close() {
+    loom::model(|| {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sender = thread::spawn(move || tx.send(()));
+
+        rx.close();
+        let received = rx.try_recv();
+
+        if sender.join().unwrap().is_ok() {
+            assert_eq!(received, Ok(()));
+        } else {
+            assert_eq!(received, Err(mpsc::error::TryRecvError::Disconnected));
+        }
+        assert_eq!(rx.try_recv(), Err(mpsc::error::TryRecvError::Disconnected));
     });
 }
 
@@ -274,4 +310,28 @@ fn len_during_close_block_cap() {
 #[test]
 fn len_during_close_block_cap_plus_1() {
     len_during_close_helper(BLOCK_CAP + 1);
+}
+
+#[test]
+fn try_recv_does_not_consume_block_on_wakeup() {
+    loom::model(|| {
+        let (tx, mut rx) = mpsc::channel(16);
+        let th = thread::spawn(move || {
+            tx.try_send(()).unwrap();
+        });
+
+        let mut polled = false;
+        crate::future::block_on(poll_fn(|cx| {
+            if !polled {
+                polled = true;
+                cx.waker().wake_by_ref();
+                let _ = rx.try_recv();
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        }));
+
+        th.join().unwrap();
+    });
 }

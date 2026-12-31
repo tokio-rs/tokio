@@ -3,11 +3,15 @@
 // unintentionally defined as a public module. Hide it from the documentation
 // instead of changing it to a private module to avoid breakage.
 #[doc(hidden)]
+#[cfg(not(target_os = "emscripten"))]
 pub mod datagram;
 
 pub(crate) mod listener;
 
 pub(crate) mod socket;
+
+mod permissions;
+pub use permissions::Permissions;
 
 mod split;
 pub use split::{ReadHalf, WriteHalf};
@@ -37,3 +41,7 @@ pub type gid_t = u32;
 /// A type representing process and process group IDs.
 #[allow(non_camel_case_types)]
 pub type pid_t = i32;
+
+/// A type representing file mode bits.
+#[allow(non_camel_case_types)]
+pub type mode_t = libc::mode_t;

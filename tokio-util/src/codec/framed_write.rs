@@ -28,7 +28,7 @@ pin_project! {
     ///
     /// [`Sink`]: futures_sink::Sink
     /// [`codec`]: crate::codec
-    /// [`futures_util::sink::SinkExt::send`]: futures_util::sink::SinkExt::send
+    /// [`futures_util::sink::SinkExt::send`]: https://docs.rs/futures-util/latest/futures_util/sink/trait.SinkExt.html#method.send
     pub struct FramedWrite<T, E> {
         #[pin]
         inner: FramedImpl<T, E, WriteFrame>,

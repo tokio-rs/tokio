@@ -20,7 +20,6 @@
 ///     pub struct AnotherStruct {};
 /// }
 /// ```
-///
 macro_rules! feature {
     (
         #![$meta:meta]
@@ -629,6 +628,18 @@ macro_rules! cfg_unstable {
         $(
             #[cfg(tokio_unstable)]
             #[cfg_attr(docsrs, doc(cfg(tokio_unstable)))]
+            $item
+        )*
+    };
+}
+
+/// `EventLoop` and `LocalEventLoop`: the runtime driven from a host loop,
+/// under `tokio_unstable`.
+macro_rules! cfg_event_loop {
+    ($($item:item)*) => {
+        $(
+            #[cfg(all(tokio_unstable, feature = "rt"))]
+            #[cfg_attr(docsrs, doc(cfg(all(tokio_unstable, feature = "rt"))))]
             $item
         )*
     };

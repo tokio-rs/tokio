@@ -300,6 +300,14 @@ where
         futures_io::AsyncWrite::poll_write(self.project().inner, cx, buf)
     }
 
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        futures_io::AsyncWrite::poll_write_vectored(self.project().inner, cx, bufs)
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         futures_io::AsyncWrite::poll_flush(self.project().inner, cx)
     }
@@ -346,7 +354,9 @@ impl<T: tokio::io::AsyncSeek> futures_io::AsyncSeek for Compat<T> {
     ) -> Poll<io::Result<u64>> {
         if self.seek_pos != Some(pos) {
             // Ensure previous seeks have finished before starting a new one
-            ready!(self.as_mut().project().inner.poll_complete(cx))?;
+            let res = ready!(self.as_mut().project().inner.poll_complete(cx));
+            *self.as_mut().project().seek_pos = None;
+            res?;
             self.as_mut().project().inner.start_seek(pos)?;
             *self.as_mut().project().seek_pos = Some(pos);
         }

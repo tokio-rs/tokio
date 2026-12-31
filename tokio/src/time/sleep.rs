@@ -132,6 +132,10 @@ pin_project! {
     /// use it with [`select!`] or by calling `poll`, you have to pin it first.
     /// If you use it with `.await`, this does not apply.
     ///
+    /// `Sleep` is safe to poll after completion. Polling a completed `Sleep` does
+    /// not panic and is idempotent, but may spuriously return `Poll::Pending`
+    /// and register the current task for wakeup.
+    ///
     /// # Examples
     ///
     /// Wait 100ms and print "100 ms have elapsed".
@@ -224,15 +228,6 @@ pin_project! {
         inner: Inner,
         #[pin]
         timer: Option<Timer>,
-    }
-
-    impl PinnedDrop for Sleep {
-        fn drop(this: Pin<&mut Self>) {
-            let this = this.project();
-            if let Some(timer) = this.timer.as_pin_mut() {
-                timer.cancel(this.driver);
-            }
-        }
     }
 }
 
@@ -371,26 +366,17 @@ impl Sleep {
         }
 
         match this.timer.as_mut().as_pin_mut() {
-            Some(timer) => timer.reset(handle, deadline),
+            Some(timer) => timer.reset(handle.clone(), deadline),
             None => {
-                let timer = Timer::new(handle, deadline);
+                let timer = Timer::new(handle.clone(), deadline);
                 this.timer.set(Some(timer));
-                this.timer.as_pin_mut().unwrap().init(handle, deadline);
+                this.timer.as_pin_mut().unwrap().init(deadline);
             }
         }
     }
 
-    /// Resets the `Sleep` instance to a new deadline.
-    ///
-    /// Unlike [`reset`][Self::reset], this __removes__ the internal timer.
-    ///
-    /// # Safety
-    ///
-    /// The internal timer must be elapsed.
-    pub(super) unsafe fn reset_without_timer(self: Pin<&mut Self>, deadline: Instant) {
-        let mut this = self.project();
-        *this.deadline = deadline;
-        this.timer.set(None);
+    pub(super) fn set_deadline(self: Pin<&mut Self>, deadline: Instant) {
+        *self.project().deadline = deadline;
     }
 
     fn poll_elapsed(self: Pin<&mut Self>, cx: &mut task::Context<'_>) -> Poll<Result<(), Error>> {
@@ -414,10 +400,10 @@ impl Sleep {
         #[cfg(any(not(tokio_unstable), not(feature = "tracing")))]
         let coop = ready!(crate::task::coop::poll_proceed(cx));
 
-        let handle = this.driver;
         let timer = match this.timer.as_mut().as_pin_mut() {
             Some(timer) => timer,
             None => {
+                let handle = this.driver;
                 let time_source = handle.driver().time().time_source();
                 let deadline = time_source.deadline_to_tick(*this.deadline);
 
@@ -433,15 +419,15 @@ impl Sleep {
                     );
                 }
 
-                let timer = Timer::new(handle, deadline);
+                let timer = Timer::new(handle.clone(), deadline);
                 this.timer.set(Some(timer));
                 let mut timer = this.timer.as_pin_mut().unwrap();
-                timer.as_mut().init(handle, deadline);
+                timer.as_mut().init(deadline);
                 timer
             }
         };
 
-        let result = timer.poll_elapsed(cx, handle).map(move |r| {
+        let result = timer.poll_elapsed(cx).map(move |r| {
             coop.made_progress();
             r
         });

@@ -53,7 +53,6 @@ cfg_rt! {
             task::{Context, Poll},
         };
         use pin_project_lite::pin_project;
-        use std::mem;
         use std::future::Future;
         use tracing::instrument::Instrument;
         pub(crate) use tracing::instrument::Instrumented;
@@ -81,13 +80,13 @@ cfg_rt! {
                 )
             }
             use tracing::instrument::Instrument;
-            let span = get_span(kind, meta, id, mem::size_of::<F>());
+            let span = get_span(kind, meta, id, size_of::<F>());
             task.instrument(span)
         }
 
         #[inline]
         pub(crate) fn blocking_task<Fn, Fut>(task: Fut, spawn_meta: SpawnMeta<'_>, id: u64) -> Instrumented<Fut> {
-            let fn_size = mem::size_of::<Fn>();
+            let fn_size = size_of::<Fn>();
             let original_size = if spawn_meta.original_size != fn_size {
                 Some(spawn_meta.original_size)
             } else {

@@ -15,6 +15,14 @@ cfg_io_std! {
     /// to occur as a single write, so multiple threads writing data with
     /// [`write_all`] may result in interleaved output.
     ///
+    /// For technical reasons, writes to stdout are performed as ordinary
+    /// blocking writes on a thread from Tokio's [blocking thread pool], and it
+    /// is impossible to cancel a write once it has been started. Dropping the
+    /// `Stdout` handle, or a future that is waiting for a write to complete,
+    /// does not stop the write, and the data is still written. Runtime shutdown
+    /// waits for such writes to finish, so a write that blocks (for example,
+    /// because stdout is a pipe that is not being read) can make shutdown hang.
+    ///
     /// # Warning
     ///
     /// Each call to [`stdout()`] creates a **new** handle with its own
@@ -59,6 +67,7 @@ cfg_io_std! {
     /// [`stdout`]: stdout()
     /// [`AsyncWrite`]: AsyncWrite
     /// [`write_all`]: crate::io::AsyncWriteExt::write_all()
+    /// [blocking thread pool]: fn@crate::task::spawn_blocking
     ///
     /// # Examples
     ///

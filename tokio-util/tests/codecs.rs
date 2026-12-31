@@ -76,6 +76,16 @@ fn lines_decoder_invalid_utf8() {
 }
 
 #[test]
+fn lines_decoder_invalid_utf8_line() {
+    let mut codec = LinesCodec::new();
+    let buf = &mut BytesMut::new();
+    buf.put_slice(b"line 1\xc3\x28\r\nline 2\n");
+    assert!(codec.decode(buf).is_err());
+    assert_eq!("line 2", codec.decode(buf).unwrap().unwrap());
+    assert_eq!(None, codec.decode(buf).unwrap());
+}
+
+#[test]
 fn lines_decoder_max_length() {
     const MAX_LENGTH: usize = 6;
 
@@ -498,4 +508,37 @@ fn any_delimiter_encoder() {
 
     codec.encode("chunk 2", &mut buf).unwrap();
     assert_eq!("chunk 1;--;chunk 2;--;", buf);
+}
+
+#[test]
+fn codec_error_sources() {
+    use std::error::Error;
+    use std::io::{self, ErrorKind};
+    use tokio_util::codec::{AnyDelimiterCodecError, LinesCodecError};
+
+    let lines_error = LinesCodecError::from(io::Error::from(ErrorKind::BrokenPipe));
+    assert_eq!(
+        lines_error
+            .source()
+            .unwrap()
+            .downcast_ref::<io::Error>()
+            .unwrap()
+            .kind(),
+        ErrorKind::BrokenPipe
+    );
+    assert!(LinesCodecError::MaxLineLengthExceeded.source().is_none());
+
+    let delimiter_error = AnyDelimiterCodecError::from(io::Error::from(ErrorKind::TimedOut));
+    assert_eq!(
+        delimiter_error
+            .source()
+            .unwrap()
+            .downcast_ref::<io::Error>()
+            .unwrap()
+            .kind(),
+        ErrorKind::TimedOut
+    );
+    assert!(AnyDelimiterCodecError::MaxChunkLengthExceeded
+        .source()
+        .is_none());
 }

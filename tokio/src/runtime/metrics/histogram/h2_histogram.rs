@@ -13,7 +13,7 @@ const MAX_PRECISION: u32 = 10;
 
 /// Log Histogram
 ///
-/// This implements an [H2 Histogram](https://iop.systems/blog/h2-histogram/), a histogram similar
+/// This implements an [H2 Histogram](https://h2histogram.org/), a histogram similar
 /// to HdrHistogram, but with better performance. It guarantees an error bound of `2^-p`.
 ///
 /// Unlike a traditional H2 histogram this has two small changes:
@@ -60,7 +60,8 @@ impl LogHistogram {
 
     fn truncate_to_max_value(&self, max_value: u64) -> LogHistogram {
         let mut hist = *self;
-        while hist.max_value() >= max_value {
+        // Keep at least two buckets so `max_value()` cannot underflow.
+        while hist.num_buckets > 2 && hist.max_value() >= max_value {
             hist.num_buckets -= 1;
         }
         hist.num_buckets += 1;
@@ -282,7 +283,7 @@ impl Error for InvalidHistogramConfiguration {}
 ///
 /// This function does NOT enforce that the value is within the number of expected buckets.
 fn bucket_index(value: u64, p: u32) -> u64 {
-    // Algorithm described here: https://iop.systems/blog/h2-histogram/
+    // Algorithm described here: https://h2histogram.org/
     // find the highest non-zero digit
     if value == 0 {
         return 0;
@@ -528,5 +529,33 @@ mod test {
     fn default_configuration_size() {
         let conf = LogHistogram::builder().build();
         assert_eq!(conf.num_buckets, 119);
+    }
+
+    #[test]
+    fn small_max_value_does_not_underflow() {
+        use std::time::Duration;
+
+        let cases = [
+            (0, 1, 2, 1, 2),
+            (1, 1, 2, 1, 2),
+            (96, 96, 2, 96, 112),
+            (128, 128, 2, 128, 160),
+            (64, 64, 0, 64, 128),
+        ];
+
+        for (min_ns, max_ns, p, first_end, second_end) in cases {
+            let conf = LogHistogram::builder()
+                .min_value(Duration::from_nanos(min_ns))
+                .max_value(Duration::from_nanos(max_ns))
+                .precision_exact(p)
+                .build();
+
+            assert_eq!(conf.num_buckets, 3);
+            assert_eq!(conf.bucket_range(0), 0..first_end);
+            assert_eq!(conf.bucket_range(1), first_end..second_end);
+            assert_eq!(conf.bucket_range(2), second_end..u64::MAX);
+            assert_eq!(conf.max_value(), second_end);
+            assert!(conf.max_value() > max_ns);
+        }
     }
 }

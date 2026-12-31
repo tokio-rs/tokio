@@ -30,9 +30,8 @@ const EMPTY: usize = 0;
 const PARKED: usize = 1;
 const NOTIFIED: usize = 2;
 
-#[cfg(not(all(target_os = "emscripten", not(target_feature = "atomics"))))]
 tokio_thread_local! {
-    static CURRENT_PARKER: ParkThread = ParkThread::new();
+    static CURRENT_PARKER: Cell<Option<ParkThread>> = Cell::new(Some(ParkThread::new()));
 }
 
 // Bit of a hack, but it is only for loom
@@ -147,6 +146,12 @@ impl Inner {
             return;
         }
 
+        // Within an event loop's tick a zero-duration park is a probe: the
+        // host already has the turn, and there is no activation to suspend.
+        if dur == Some(Duration::ZERO) && crate::runtime::jspi::in_host_turn() {
+            return;
+        }
+
         // If JSPI is disabled, then we cannot park on JSPI, so instead use a
         // spin loop for a timed park, and a panic for any other suspension.
         // A zero-duration park returns immediately as on native.
@@ -223,15 +228,24 @@ impl Inner {
             Err(actual) => panic!("inconsistent park_timeout state; actual = {actual}"),
         }
 
-        #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+        #[cfg(not(all(
+            target_family = "wasm",
+            not(target_feature = "atomics"),
+            not(all(target_os = "wasi", not(target_env = "p1")))
+        )))]
         // Wait with a timeout, and if we spuriously wake up or otherwise wake up
         // from a notification, we just want to unconditionally set the state back to
         // empty, either consuming a notification or un-flagging ourselves as
         // parked.
         let (_m, _result) = self.condvar.wait_timeout(m, dur).unwrap();
 
-        #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
-        // Wasm without atomics doesn't have threads, so just sleep.
+        #[cfg(all(
+            target_family = "wasm",
+            not(target_feature = "atomics"),
+            not(all(target_os = "wasi", not(target_env = "p1")))
+        ))]
+        // Wasm without atomics doesn't have threads (except modern WASI targets like
+        // wasip2/wasip3 with component-model threading), so just sleep.
         {
             let _m = m;
             std::thread::sleep(dur);
@@ -302,6 +316,7 @@ impl UnparkThread {
 }
 
 use crate::loom::thread::AccessError;
+use std::cell::Cell;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -310,13 +325,16 @@ use std::task::{RawWaker, RawWakerVTable, Waker};
 /// Blocks the current thread using a condition variable.
 #[derive(Debug)]
 pub(crate) struct CachedParkThread {
-    // While a suspended stack is parked, host callbacks can still run tokio
-    // code on this thread, and a shared thread-local parker would hand this
-    // stack's notification token to that code. Each blocking call gets its
-    // own parker instead.
-    #[cfg(all(target_os = "emscripten", not(target_feature = "atomics")))]
-    park: ParkThread,
+    park: CachedParkThreadInner,
     _anchor: PhantomData<Rc<()>>,
+}
+
+#[derive(Debug)]
+enum CachedParkThreadInner {
+    Cached(ParkThread),
+    Dedicated(ParkThread),
+    AccessError,
+    Dropped,
 }
 
 impl CachedParkThread {
@@ -325,9 +343,13 @@ impl CachedParkThread {
     /// This type cannot be moved to other threads, so it should be created on
     /// the thread that the caller intends to park.
     pub(crate) fn new() -> CachedParkThread {
+        let park = match CURRENT_PARKER.try_with(Cell::take) {
+            Ok(Some(park)) => CachedParkThreadInner::Cached(park),
+            Ok(None) => CachedParkThreadInner::Dedicated(ParkThread::new()),
+            Err(_) => CachedParkThreadInner::AccessError,
+        };
         CachedParkThread {
-            #[cfg(all(target_os = "emscripten", not(target_feature = "atomics")))]
-            park: ParkThread::new(),
+            park,
             _anchor: PhantomData,
         }
     }
@@ -355,12 +377,14 @@ impl CachedParkThread {
     where
         F: FnOnce(&ParkThread) -> R,
     {
-        #[cfg(not(all(target_os = "emscripten", not(target_feature = "atomics"))))]
-        return CURRENT_PARKER.try_with(|inner| f(inner));
-
-        // See the comment on the `park` field.
-        #[cfg(all(target_os = "emscripten", not(target_feature = "atomics")))]
-        return Ok(f(&self.park));
+        match &self.park {
+            CachedParkThreadInner::Cached(park_thread)
+            | CachedParkThreadInner::Dedicated(park_thread) => Ok(f(park_thread)),
+            CachedParkThreadInner::AccessError => Err(CURRENT_PARKER.try_with(|_| ()).unwrap_err()),
+            CachedParkThreadInner::Dropped => {
+                unreachable!("CachedParkThread used after drop")
+            }
+        }
     }
 
     pub(crate) fn block_on<F: Future>(&mut self, f: F) -> Result<F::Output, AccessError> {
@@ -382,12 +406,22 @@ impl CachedParkThread {
     }
 }
 
+impl Drop for CachedParkThread {
+    fn drop(&mut self) {
+        if let CachedParkThreadInner::Cached(park) =
+            std::mem::replace(&mut self.park, CachedParkThreadInner::Dropped)
+        {
+            let _ = CURRENT_PARKER.try_with(|cell| {
+                cell.set(Some(park));
+            });
+        }
+    }
+}
+
 impl UnparkThread {
     pub(crate) fn into_waker(self) -> Waker {
-        unsafe {
-            let raw = unparker_to_raw_waker(self.inner);
-            Waker::from_raw(raw)
-        }
+        let raw = unparker_to_raw_waker(self.inner);
+        unsafe { Waker::from_raw(raw) }
     }
 }
 
@@ -405,12 +439,10 @@ impl Inner {
     }
 }
 
-// TODO: Is this really an unsafe function?
-unsafe fn unparker_to_raw_waker(unparker: Arc<Inner>) -> RawWaker {
-    RawWaker::new(
-        Inner::into_raw(unparker),
-        &RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker),
-    )
+static RAW_WAKER_VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+
+fn unparker_to_raw_waker(unparker: Arc<Inner>) -> RawWaker {
+    RawWaker::new(Inner::into_raw(unparker), &RAW_WAKER_VTABLE)
 }
 
 /// # Safety
@@ -420,7 +452,7 @@ unsafe fn clone(raw: *const ()) -> RawWaker {
     unsafe {
         Arc::increment_strong_count(raw as *const Inner);
     }
-    unsafe { unparker_to_raw_waker(Inner::from_raw(raw)) }
+    RawWaker::new(raw, &RAW_WAKER_VTABLE)
 }
 
 /// # Safety

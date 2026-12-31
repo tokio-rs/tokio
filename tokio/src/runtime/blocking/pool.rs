@@ -220,6 +220,10 @@ impl Task {
         self.task.run();
     }
 
+    pub(super) fn id(&self) -> task::Id {
+        self.task.id()
+    }
+
     pub(super) fn shutdown_or_run_if_mandatory(self) {
         match self.mandatory {
             Mandatory::NonMandatory => self.task.shutdown(),
@@ -361,10 +365,10 @@ impl Spawner {
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        let fn_size = std::mem::size_of::<F>();
+        let fn_size = size_of::<F>();
         let (join_handle, spawn_result) = if AutoBox::<F>::SHOULD_BOX {
             self.spawn_blocking_inner(
-                Box::new(func),
+                AutoBox::box_fn_once(func),
                 Mandatory::NonMandatory,
                 SpawnMeta::new_unnamed(fn_size),
                 rt,
@@ -400,10 +404,10 @@ impl Spawner {
             F: FnOnce() -> R + Send + 'static,
             R: Send + 'static,
         {
-            let fn_size = std::mem::size_of::<F>();
+            let fn_size = size_of::<F>();
             let (join_handle, spawn_result) = if AutoBox::<F>::SHOULD_BOX {
                 self.spawn_blocking_inner(
-                    Box::new(func),
+                    AutoBox::box_fn_once(func),
                     Mandatory::Mandatory,
                     SpawnMeta::new_unnamed(fn_size),
                     rt,
@@ -457,6 +461,14 @@ impl Spawner {
             .metrics
             .num_threads()
             .saturating_sub(self.inner.scheduler_threads)
+    }
+
+    #[cfg(all(test, not(loom), not(target_family = "wasm")))]
+    pub(super) fn sharded_queue(&self) -> (&ShardedImpl, &SpawnerMetrics) {
+        match &self.inner.inner_impl {
+            InnerImpl::Sharded(queue) => (queue, &self.inner.metrics),
+            InnerImpl::Locked(_) => panic!("expected a sharded blocking queue"),
+        }
     }
 
     fn spawn_task(&self, task: Task, rt: &Handle) -> Result<(), SpawnError> {
@@ -621,11 +633,12 @@ impl LockedImpl {
             return Err(SpawnError::ShuttingDown);
         }
 
-        locked.queue.push_back(task);
-        metrics.inc_queue_depth();
-
         if metrics.num_idle_threads() == 0 {
-            on_no_idle(&mut locked.thread_mgmt_state)?;
+            if let Err(e) = on_no_idle(&mut locked.thread_mgmt_state) {
+                drop(locked);
+                task.shutdown();
+                return Err(e);
+            }
         } else {
             // Notify an idle worker thread. The notification counter
             // is used to count the needed amount of notifications
@@ -636,6 +649,9 @@ impl LockedImpl {
             locked.num_notify += 1;
             self.condvar.notify_one();
         }
+
+        locked.queue.push_back(task);
+        metrics.inc_queue_depth();
 
         Ok(())
     }
@@ -750,7 +766,24 @@ impl LockedImpl {
 // Tells whether the error when spawning a thread is temporary.
 #[inline]
 fn is_temporary_os_thread_error(error: &io::Error) -> bool {
-    matches!(error.kind(), io::ErrorKind::WouldBlock)
+    if matches!(error.kind(), io::ErrorKind::WouldBlock) {
+        return true;
+    }
+
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(1450) {
+        // Windows reports temporary resource exhaustion as ERROR_NO_SYSTEM_RESOURCES.
+        return true;
+    }
+
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(1455) {
+        // Windows reports a thread it cannot commit memory for, at the commit
+        // limit, as ERROR_COMMITMENT_LIMIT.
+        return true;
+    }
+
+    false
 }
 
 impl Inner {

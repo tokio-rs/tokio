@@ -661,7 +661,7 @@ cfg_io_util! {
             /// ```
             fn write_u64(&mut self, n: u64) -> WriteU64;
 
-            /// Writes an signed 64-bit integer in big-endian order to the
+            /// Writes a signed 64-bit integer in big-endian order to the
             /// underlying writer.
             ///
             /// Equivalent to:
@@ -739,7 +739,7 @@ cfg_io_util! {
             /// ```
             fn write_u128(&mut self, n: u128) -> WriteU128;
 
-            /// Writes an signed 128-bit integer in big-endian order to the
+            /// Writes a signed 128-bit integer in big-endian order to the
             /// underlying writer.
             ///
             /// Equivalent to:
@@ -1045,7 +1045,7 @@ cfg_io_util! {
             /// ```
             fn write_u64_le(&mut self, n: u64) -> WriteU64Le;
 
-            /// Writes an signed 64-bit integer in little-endian order to the
+            /// Writes a signed 64-bit integer in little-endian order to the
             /// underlying writer.
             ///
             /// Equivalent to:
@@ -1123,7 +1123,7 @@ cfg_io_util! {
             /// ```
             fn write_u128_le(&mut self, n: u128) -> WriteU128Le;
 
-            /// Writes an signed 128-bit integer in little-endian order to the
+            /// Writes a signed 128-bit integer in little-endian order to the
             /// underlying writer.
             ///
             /// Equivalent to:

@@ -9,10 +9,106 @@ use crate::{io::Interest, loom::sync::Mutex};
 
 use super::{Handle, TOKEN_WAKEUP};
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::{io, mem, task::Waker};
 
-const DEFAULT_RING_SIZE: u32 = 256;
+/// Number of submission queue entries the ring is created with.
+///
+/// The ring's mappings are page aligned, so the memory it costs is a step
+/// function of this value rather than a linear one. Measured on `x86_64` with
+/// 4 KiB pages, by summing the `anon_inode:[io_uring]` extents in
+/// `/proc/self/maps`:
+///
+/// | entries | mapped |
+/// |---------|--------|
+/// | <= 64   | 8 KiB  |
+/// | 128     | 16 KiB |
+/// | 256     | 28 KiB |
+///
+/// 64 is therefore the deepest queue that still fits in the smallest possible
+/// mapping: dropping to 32 or 16 gives up queue depth and saves nothing.
+///
+/// Going shallower does not cost submission syscalls, because `register_op`
+/// submits every entry as soon as it is pushed instead of batching, so the
+/// number of `io_uring_enter` calls tracks the number of operations and not
+/// the depth of the queue. A queue that does fill up is not an error either:
+/// the push loop flushes to the kernel and retries, and completions are
+/// drained before the queue can overflow.
+const DEFAULT_RING_SIZE: u32 = 64;
+
+/// The io_uring setup step that failed.
+#[derive(Debug, Clone, Copy)]
+enum SetupStep {
+    CreateRing,
+    ProbeOpcodes,
+    RegisterRing,
+}
+
+/// An io_uring setup error, with the step that failed and a hint about the
+/// likely cause.
+struct UringSetupError {
+    step: SetupStep,
+    source: io::Error,
+}
+
+impl UringSetupError {
+    /// Wraps `source` into an `io::Error` that keeps its `ErrorKind`.
+    fn into_io_error(step: SetupStep, source: io::Error) -> io::Error {
+        io::Error::new(source.kind(), UringSetupError { step, source })
+    }
+
+    fn hint(&self) -> Option<&'static str> {
+        match (self.step, self.source.raw_os_error()?) {
+            (SetupStep::CreateRing, libc::EPERM) => Some(
+                "io_uring may be disabled by the `kernel.io_uring_disabled` sysctl \
+                 or blocked by a seccomp filter (for example, Docker's default profile)",
+            ),
+            (SetupStep::CreateRing, libc::ENOSYS) => {
+                Some("the kernel doesn't support io_uring (requires Linux 5.6+)")
+            }
+            (SetupStep::CreateRing, libc::ENOMEM) => {
+                Some("the ring may exceed RLIMIT_MEMLOCK (on kernels before 5.12)")
+            }
+            (SetupStep::CreateRing, libc::EMFILE | libc::ENFILE) => {
+                Some("the file descriptor limit has been reached")
+            }
+            (SetupStep::ProbeOpcodes, libc::EINVAL) => {
+                Some("the kernel is too old to probe io_uring opcodes (requires Linux 5.6+)")
+            }
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for UringSetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let step = match self.step {
+            SetupStep::CreateRing => "creating the ring",
+            SetupStep::ProbeOpcodes => "probing supported opcodes",
+            SetupStep::RegisterRing => "registering the ring with the I/O driver",
+        };
+        write!(f, "failed to set up io_uring ({step}): {}", self.source)?;
+        if let Some(hint) = self.hint() {
+            write!(f, "; {hint}")?;
+        }
+        f.write_str(
+            ". Fix the cause, or build the runtime without `enable_io_uring()` to use the \
+             blocking thread pool for file system operations",
+        )
+    }
+}
+
+impl std::fmt::Debug for UringSetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::error::Error for UringSetupError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
 
 /// Outcome of registering an op with the io_uring.
 pub(crate) enum RegisterResult {
@@ -29,7 +125,7 @@ pub(crate) enum RegisterResult {
 
 pub(crate) struct UringContext {
     pub(crate) uring: Option<io_uring::IoUring>,
-    pub(crate) ops: slab::Slab<Lifecycle>,
+    pub(crate) ops: Slab<Lifecycle>,
 }
 
 impl UringContext {
@@ -40,39 +136,52 @@ impl UringContext {
         }
     }
 
+    /// Sets up io_uring for an IO driver, returning the context and the
+    /// opcodes supported by the kernel.
+    ///
+    /// Any setup error is returned.
+    pub(crate) fn setup(registry: &mio::Registry) -> io::Result<(Self, Probe)> {
+        let mut context = Self::new();
+        let mut probe = Probe::new();
+        context.try_init(registry, &mut probe)?;
+
+        // `try_init` succeeded: the ring is stored in `context` and registered
+        // with mio, and `probe` is filled.
+        Ok((context, probe))
+    }
+
+    /// Creates the ring, fills `probe` with the opcodes supported by the
+    /// kernel, and registers the ring's file descriptor with mio so
+    /// completions wake the driver.
+    ///
+    /// The ring is stored only after the registration succeeds, so a failure
+    /// drops the ring and leaves nothing half set up.
+    fn try_init(&mut self, registry: &mio::Registry, probe: &mut Probe) -> io::Result<()> {
+        let uring = IoUring::new(DEFAULT_RING_SIZE)
+            .map_err(|e| UringSetupError::into_io_error(SetupStep::CreateRing, e))?;
+        uring
+            .submitter()
+            .register_probe(probe)
+            .map_err(|e| UringSetupError::into_io_error(SetupStep::ProbeOpcodes, e))?;
+
+        let fd = uring.as_raw_fd();
+        registry
+            .register(
+                &mut SourceFd(&fd),
+                TOKEN_WAKEUP,
+                Interest::READABLE.to_mio(),
+            )
+            .map_err(|e| UringSetupError::into_io_error(SetupStep::RegisterRing, e))?;
+        self.uring = Some(uring);
+        Ok(())
+    }
+
     pub(crate) fn ring(&self) -> &io_uring::IoUring {
         self.uring.as_ref().expect("io_uring not initialized")
     }
 
     pub(crate) fn ring_mut(&mut self) -> &mut io_uring::IoUring {
         self.uring.as_mut().expect("io_uring not initialized")
-    }
-
-    /// Perform `io_uring_setup` system call, and Returns true if this
-    /// actually initialized the io_uring.
-    ///
-    /// If the machine doesn't support io_uring, then this will return an
-    /// `ENOSYS` error.
-    pub(crate) fn try_init(&mut self, probe: &mut Probe) -> io::Result<bool> {
-        if self.uring.is_some() {
-            // Already initialized.
-            return Ok(false);
-        }
-
-        let uring = IoUring::new(DEFAULT_RING_SIZE)?;
-
-        match uring.submitter().register_probe(probe) {
-            Ok(_) => {}
-            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => {
-                // The kernel does not support IORING_REGISTER_PROBE.
-                return Err(io::Error::from_raw_os_error(libc::ENOSYS));
-            }
-            Err(e) => return Err(e),
-        }
-
-        self.uring.replace(uring);
-
-        Ok(true)
     }
 
     pub(crate) fn dispatch_completions(&mut self) {
@@ -94,7 +203,7 @@ impl UringContext {
                     else {
                         unreachable!()
                     };
-                    waker.wake_by_ref();
+                    let _ = crate::runtime::task::catch_unwind(|| waker.wake());
                 }
                 Some(Lifecycle::Cancelled(cancel_data)) => {
                     if let CancelData::Open(_) = cancel_data {
@@ -106,7 +215,8 @@ impl UringContext {
                         }
                     }
                     // Op future was cancelled, so we discard the result.
-                    ops.remove(idx);
+                    let lifecycle = ops.remove(idx);
+                    let _ = crate::runtime::task::catch_unwind(|| drop(lifecycle));
                 }
                 Some(other) => {
                     panic!("unexpected lifecycle for slot {idx}: {other:?}");
@@ -158,7 +268,11 @@ impl Drop for UringContext {
 
         // Make sure we flush the submission queue before dropping the driver.
         if !self.ring_mut().submission().is_empty() {
-            self.submit().expect("Internal error when dropping driver");
+            if let Err(error) = self.submit() {
+                // The kernel may still be using resources from previously submitted operations.
+                mem::forget(mem::take(&mut self.ops));
+                panic!("Internal error when dropping driver: {error:?}");
+            }
         }
 
         let mut ops = std::mem::take(&mut self.ops);
@@ -168,9 +282,21 @@ impl Drop for UringContext {
 
         while !ops.is_empty() {
             // Wait until at least one completion is available.
-            self.ring_mut()
-                .submit_and_wait(1)
-                .expect("Internal error when dropping driver");
+            match self.ring_mut().submit_and_wait(1) {
+                Ok(_) => {}
+                // A failed wait can still leave completions available. Drain them below
+                // before retrying, retaining resources for operations that remain pending.
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::EINTR | libc::EBUSY | libc::EAGAIN)
+                    ) => {}
+                Err(error) => {
+                    // The kernel may still be using the resources held by pending operations.
+                    mem::forget(ops);
+                    panic!("Internal error when dropping driver: {error:?}");
+                }
+            }
 
             for cqe in self.ring_mut().completion() {
                 let idx = cqe.user_data() as usize;
@@ -184,101 +310,53 @@ impl Drop for UringContext {
                     }
                 };
 
-                ops.remove(idx);
+                let lifecycle = ops.remove(idx);
+                let _ = crate::runtime::task::catch_unwind(|| drop(lifecycle));
             }
         }
     }
 }
 
-impl Handle {
-    fn add_uring_source(&self, uringfd: RawFd) -> io::Result<()> {
-        let mut source = SourceFd(&uringfd);
-        self.registry
-            .register(&mut source, TOKEN_WAKEUP, Interest::READABLE.to_mio())
-    }
+/// Returns `true` if the current runtime has io_uring set up and `opcode` is
+/// supported by the kernel.
+///
+/// Returns `false` if there is no current runtime, the runtime has no IO
+/// driver, the runtime was built without `enable_io_uring`, or the kernel
+/// doesn't support `opcode`. In that case the caller should fall back to the
+/// blocking implementation.
+pub(crate) fn uring_supports(opcode: u8) -> bool {
+    crate::runtime::Handle::try_current().is_ok_and(|handle| {
+        handle
+            .inner
+            .driver()
+            .io
+            .as_ref()
+            .is_some_and(|io| io.is_uring_ready(opcode))
+    })
+}
 
+impl Handle {
     pub(crate) fn get_uring(&self) -> &Mutex<UringContext> {
         &self.uring_context
     }
 
-    /// Returns `true` if io_uring has already been initialized and the given
-    /// opcode is supported. Returns `false` if io_uring hasn't been
-    /// initialized yet or is unsupported. Unlike `check_and_init`, this
-    /// doesn't attempt initialization.
-    #[cfg_attr(test, allow(dead_code))]
+    /// Returns `true` if io_uring is set up and the given opcode is supported.
     pub(crate) fn is_uring_ready(&self, opcode: u8) -> bool {
         self.uring_probe
-            .get()
-            .and_then(|opt| opt.as_ref())
-            .is_some_and(|probe| probe.is_supported(opcode))
-    }
-
-    /// Returns `true` if the io_uring probe has already been attempted
-    /// (regardless of whether io_uring is supported). Returns `false` if
-    /// no probe has been attempted yet.
-    #[cfg_attr(test, allow(dead_code))]
-    pub(crate) fn is_uring_probed(&self) -> bool {
-        self.uring_probe.get().is_some()
-    }
-
-    /// Check if the io_uring context is initialized. If not, it will try to initialize it.
-    /// Then, check if the provided opcode is supported.
-    ///
-    /// If both the context initialization succeeds and the opcode is supported,
-    /// this returns `Ok(true)`.
-    /// If either io_uring is unsupported or the opcode is unsupported,
-    /// this returns `Ok(false)`.
-    /// An error is returned if an io_uring syscall returns an unexpected error value.
-    ///
-    /// TODO: This would like to be a synchronous function,
-    /// but we require `OnceLock::get_or_try_init`.
-    /// <https://github.com/rust-lang/rust/issues/109737>
-    pub(crate) async fn check_and_init(&self, opcode: u8) -> io::Result<bool> {
-        let probe = self
-            .uring_probe
-            .get_or_try_init(|| async {
-                let mut probe = Probe::new();
-                match self.try_init(&mut probe) {
-                    Ok(()) => Ok(Some(probe)),
-                    // If the system doesn't support io_uring, we set the probe to `None`.
-                    Err(e) if e.raw_os_error() == Some(libc::ENOSYS) => Ok(None),
-                    // If we get EPERM, io-uring syscalls may be blocked (for example, by seccomp).
-                    // In this case, we try to fall back to spawn_blocking for this and future operations.
-                    // See also: https://github.com/tokio-rs/tokio/issues/7691
-                    Err(e) if e.raw_os_error() == Some(libc::EPERM) => Ok(None),
-                    // For other system errors, we just return it.
-                    Err(e) => Err(e),
-                }
-            })
-            .await?;
-
-        Ok(probe
             .as_ref()
-            .is_some_and(|probe| probe.is_supported(opcode)))
-    }
-
-    /// Initialize the io_uring context if it hasn't been initialized yet.
-    fn try_init(&self, probe: &mut Probe) -> io::Result<()> {
-        let mut guard = self.get_uring().lock();
-        if guard.try_init(probe)? {
-            self.add_uring_source(guard.ring().as_raw_fd())?;
-        }
-
-        Ok(())
+            .is_some_and(|probe| probe.is_supported(opcode))
     }
 
     /// Register an operation with the io_uring.
     ///
-    /// If this is the first io_uring operation, it will also initialize the io_uring context.
-    /// If io_uring isn't supported, this function returns an `ENOSYS` error, so the caller can
-    /// perform custom handling, such as falling back to an alternative mechanism.
+    /// Callers must check `uring_supports` for the entry's opcode first.
     ///
     /// # Safety
     ///
     /// Callers must ensure that parameters of the entry (such as buffer) are valid and will
     /// be valid for the entire duration of the operation, otherwise it may cause memory problems.
     pub(crate) unsafe fn register_op(&self, entry: Entry, waker: Waker) -> RegisterResult {
-        assert!(self.uring_probe.initialized());
+        assert!(self.uring_probe.is_some());
 
         // Uring is initialized.
 
@@ -336,10 +414,18 @@ impl Handle {
 
         let cancel_data = data.expect("Data should be present").cancel();
         match mem::replace(lifecycle, Lifecycle::Cancelled(cancel_data)) {
-            Lifecycle::Submitted | Lifecycle::Waiting(_) => (),
+            previous @ (Lifecycle::Submitted | Lifecycle::Waiting(_)) => {
+                drop(guard);
+                // A waker destructor may cancel another filesystem operation.
+                drop(previous);
+            }
             // The driver saw the completion, but it was never polled.
             Lifecycle::Completed(cqe) => {
-                if let Lifecycle::Cancelled(CancelData::Open(_)) = lifecycle {
+                let cancelled = ops.remove(index);
+                // `cancelled` drops after this unlock, as the owner of a write's
+                // `Bytes` buffer may cancel another operation from its destructor.
+                drop(guard);
+                if let Lifecycle::Cancelled(CancelData::Open(_)) = &cancelled {
                     if let Ok(fd) = CqeResult::from(cqe).result {
                         // SAFETY: the successful CQE result provides
                         // a non-negative integer, and the event is
@@ -347,10 +433,11 @@ impl Handle {
                         unsafe { OwnedFd::from_raw_fd(fd as i32) };
                     }
                 }
-                // We can safely remove the entry from the slab, as it has already been completed.
-                ops.remove(index);
             }
-            prev => panic!("Unexpected state: {prev:?}"),
+            prev => {
+                drop(guard);
+                panic!("Unexpected state: {prev:?}");
+            }
         };
     }
 }

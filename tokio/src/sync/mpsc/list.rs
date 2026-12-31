@@ -224,7 +224,6 @@ impl<T> Tx<T> {
         // Safety: curr_ptr is never null.
         let mut curr = unsafe { NonNull::new_unchecked(curr_ptr) };
 
-        // TODO: Unify this logic with Block::grow
         for _ in 0..3 {
             match unsafe { curr.as_ref().try_push(&mut block, AcqRel, Acquire) } {
                 Ok(()) => {
@@ -432,7 +431,7 @@ impl<T> Rx<T> {
 
     /// Effectively `Drop` all the blocks. Should only be called once, when
     /// the list is dropping.
-    pub(super) unsafe fn free_blocks(&mut self) {
+    pub(in crate::sync) unsafe fn free_blocks(&mut self) {
         debug_assert_ne!(self.free_head, NonNull::dangling());
 
         let mut cur = Some(self.free_head);

@@ -1,6 +1,6 @@
-use crate::stream_ext::Fuse;
+use crate::stream_ext::{safe_delay, Fuse};
 use crate::Stream;
-use tokio::time::{sleep, Sleep};
+use tokio::time::{sleep, Instant, Sleep};
 
 use core::future::Future;
 use core::pin::Pin;
@@ -18,7 +18,7 @@ pin_project! {
         #[pin]
         stream: Fuse<S>,
         #[pin]
-        deadline: Sleep,
+        deadline: Option<Sleep>,
         duration: Duration,
         poll_deadline: bool,
     }
@@ -34,8 +34,8 @@ impl<S: Stream> Timeout<S> {
 
         Timeout {
             stream: Fuse::new(stream),
-            deadline,
-            duration,
+            deadline: Some(deadline),
+            duration: safe_delay(duration),
             poll_deadline: true,
         }
     }
@@ -46,20 +46,25 @@ impl<S: Stream> Stream for Timeout<S> {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut me = self.project();
-
-        match me.stream.poll_next(cx) {
-            Poll::Ready(v) => {
-                if v.is_some() {
-                    me.deadline.set(sleep(*me.duration));
-                    *me.poll_deadline = true;
-                }
-                return Poll::Ready(v.map(Ok));
-            }
-            Poll::Pending => {}
+        let Some(deadline) = me.deadline.as_mut().as_pin_mut() else {
+            return Poll::Ready(None);
         };
 
+        match me.stream.poll_next(cx) {
+            Poll::Ready(Some(item)) => {
+                deadline.reset(Instant::now() + *me.duration);
+                *me.poll_deadline = true;
+                return Poll::Ready(Some(Ok(item)));
+            }
+            Poll::Ready(None) => {
+                me.deadline.set(None);
+                return Poll::Ready(None);
+            }
+            Poll::Pending => {}
+        }
+
         if *me.poll_deadline {
-            ready!(me.deadline.poll(cx));
+            ready!(deadline.poll(cx));
             *me.poll_deadline = false;
             return Poll::Ready(Some(Err(Elapsed::new())));
         }

@@ -38,8 +38,8 @@
 //! ```no_run
 //! # #[cfg(not(target_family = "wasm"))]
 //! # {
-//! use tokio::io::{self, AsyncReadExt};
 //! use tokio::fs::File;
+//! use tokio::io::{self, AsyncReadExt};
 //!
 //! #[tokio::main]
 //! async fn main() -> io::Result<()> {
@@ -78,8 +78,8 @@
 //! ```no_run
 //! # #[cfg(not(target_family = "wasm"))]
 //! # {
-//! use tokio::io::{self, BufReader, AsyncBufReadExt};
 //! use tokio::fs::File;
+//! use tokio::io::{self, AsyncBufReadExt, BufReader};
 //!
 //! #[tokio::main]
 //! async fn main() -> io::Result<()> {
@@ -103,8 +103,8 @@
 //! ```no_run
 //! # #[cfg(not(target_family = "wasm"))]
 //! # {
-//! use tokio::io::{self, BufWriter, AsyncWriteExt};
 //! use tokio::fs::File;
+//! use tokio::io::{self, AsyncWriteExt, BufWriter};
 //!
 //! #[tokio::main]
 //! async fn main() -> io::Result<()> {
@@ -117,7 +117,6 @@
 //!
 //!         // Flush the buffer before it goes out of scope.
 //!         writer.flush().await?;
-//!
 //!     } // Unless flushed or shut down, the contents of the buffer is discarded on drop.
 //!
 //!     Ok(())
@@ -286,9 +285,11 @@ cfg_io_util! {
     pub(crate) mod seek;
     pub(crate) mod util;
     pub use util::{
-        copy, copy_bidirectional, copy_bidirectional_with_sizes, copy_buf, duplex, empty, repeat, sink, simplex, AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt,
+        copy, copy_bidirectional, copy_bidirectional_with_sizes, copy_buf, duplex, empty, repeat, sink, AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt,
         BufReader, BufStream, BufWriter, Chain, DuplexStream, Empty, Lines, Repeat, Sink, Split, Take, SimplexStream,
     };
+    #[allow(deprecated)]
+    pub use util::simplex;
 }
 
 cfg_not_io_util! {

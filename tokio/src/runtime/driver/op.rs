@@ -91,12 +91,21 @@ pub(crate) struct Op<T: Cancellable> {
 }
 
 impl<T: Cancellable> Op<T> {
+    /// Callers must check [`crate::runtime::io::uring_supports`] for the entry's
+    /// opcode first, and fall back to a blocking implementation if it returns `false`.
+    ///
     /// # Safety
     ///
     /// Callers must ensure that parameters of the entry (such as buffer) are valid and will
     /// be valid for the entire duration of the operation, otherwise it may cause memory problems.
     pub(crate) unsafe fn new(entry: Entry, data: T) -> Self {
         let handle = Handle::current();
+        let opcode = entry.get_opcode() as u8;
+        assert!(
+            handle.inner.driver().io().is_uring_ready(opcode),
+            "io_uring op created without checking `uring_supports` (opcode {opcode})"
+        );
+
         Self {
             handle,
             data: Some(data),
@@ -222,8 +231,12 @@ impl<T: Cancellable + Completable + Send> Future for Op<T> {
                 match mem::replace(lifecycle, Lifecycle::Submitted) {
                     // Only replace the stored waker if it wouldn't wake the new one
                     Lifecycle::Waiting(prev) if !prev.will_wake(cx.waker()) => {
-                        let waker = cx.waker().clone();
-                        *lifecycle = Lifecycle::Waiting(waker);
+                        *lifecycle = Lifecycle::Waiting(cx.waker().clone());
+                        // Drop the replaced waker after the lock is released,
+                        // as its destructor may cancel another op, which
+                        // locks the driver again.
+                        drop(ctx);
+                        drop(prev);
                         Poll::Pending
                     }
 

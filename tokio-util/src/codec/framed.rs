@@ -33,7 +33,7 @@ pin_project! {
     /// [`Sink`]: futures_sink::Sink
     /// [`AsyncRead`]: tokio::io::AsyncRead
     /// [`Decoder::framed`]: crate::codec::Decoder::framed()
-    /// [`futures_util::sink::SinkExt::send`]: futures_util::sink::SinkExt::send
+    /// [`futures_util::sink::SinkExt::send`]: https://docs.rs/futures-util/latest/futures_util/sink/trait.SinkExt.html#method.send
     /// [`tokio_stream::StreamExt::next`]: https://docs.rs/tokio-stream/latest/tokio_stream/trait.StreamExt.html#method.next
     pub struct Framed<T, U> {
         #[pin]
@@ -248,6 +248,10 @@ impl<T, U> Framed<T, U> {
     }
 
     /// Returns a mutable reference to the read buffer.
+    ///
+    /// The decoder may behave incorrectly if the buffer is modified in any way
+    /// other than reserving more space or appending data to the end of the
+    /// buffer.
     pub fn read_buffer_mut(&mut self) -> &mut BytesMut {
         &mut self.inner.state.read.buffer
     }

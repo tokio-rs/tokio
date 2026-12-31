@@ -42,6 +42,8 @@ jobs:
         with:
             toolchain: ${{ env.rust_stable }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: run tests
         run: cargo test --lib --release --features full -- --nocapture loom_blocking
         working-directory: tokio
@@ -60,6 +62,8 @@ jobs:
         with:
             toolchain: ${{ env.rust_stable }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: run tests
         run: cargo test --lib --release --features full -- --nocapture sync::tests
         working-directory: tokio
@@ -76,6 +80,8 @@ jobs:
         with:
             toolchain: ${{ env.rust_stable }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: run tests
         run: |
           cargo test --lib --release --features full -- --nocapture runtime::time
@@ -94,6 +100,8 @@ jobs:
         with:
             toolchain: ${{ env.rust_stable }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: run tests
         run: cargo test --lib --release --features full -- --nocapture loom_current_thread
         working-directory: tokio
@@ -117,6 +125,8 @@ jobs:
         with:
             toolchain: ${{ env.rust_stable }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: loom ${{ matrix.scope }}
         run: cargo test --lib --release --features full -- --nocapture $SCOPE
         working-directory: tokio
@@ -135,6 +145,8 @@ jobs:
         with:
             toolchain: ${{ env.rust_stable }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'pull_request' }}
       - name: run tests
         run: cargo test --lib --release --features full -- --nocapture
         working-directory: tokio-util

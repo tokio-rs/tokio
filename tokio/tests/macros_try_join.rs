@@ -94,20 +94,19 @@ async fn err_abort_early() {
 #[cfg(target_pointer_width = "64")]
 fn try_join_size() {
     use futures::future;
-    use std::mem;
 
     let fut = async {
         let ready = future::ready(ok(0i32));
         tokio::try_join!(ready)
     };
-    assert_eq!(mem::size_of_val(&fut), 32);
+    assert_eq!(size_of_val(&fut), 32);
 
     let fut = async {
         let ready1 = future::ready(ok(0i32));
         let ready2 = future::ready(ok(0i32));
         tokio::try_join!(ready1, ready2)
     };
-    assert_eq!(mem::size_of_val(&fut), 48);
+    assert_eq!(size_of_val(&fut), 48);
 }
 
 fn ok<T>(val: T) -> Result<T, ()> {
@@ -226,20 +225,19 @@ async fn futures_are_polled_in_order_in_biased_mode() {
 #[cfg(target_pointer_width = "64")]
 fn try_join_size_biased() {
     use futures::future;
-    use std::mem;
 
     let fut = async {
         let ready = future::ready(ok(0i32));
         tokio::try_join!(biased; ready)
     };
-    assert_eq!(mem::size_of_val(&fut), 24);
+    assert_eq!(size_of_val(&fut), 24);
 
     let fut = async {
         let ready1 = future::ready(ok(0i32));
         let ready2 = future::ready(ok(0i32));
         tokio::try_join!(biased; ready1, ready2)
     };
-    assert_eq!(mem::size_of_val(&fut), 40);
+    assert_eq!(size_of_val(&fut), 40);
 }
 
 #[tokio::test]

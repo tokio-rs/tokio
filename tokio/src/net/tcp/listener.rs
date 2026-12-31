@@ -131,6 +131,10 @@ impl TcpListener {
     /// established, the corresponding [`TcpStream`] and the remote peer's
     /// address will be returned.
     ///
+    /// This function does not enable [`TCP_NODELAY`] on the resulting stream,
+    /// leaving Nagle's algorithm enabled by default, which can add latency when
+    /// interacting with TCP delayed ACKs.
+    ///
     /// # Cancel safety
     ///
     /// This method is cancel safe. If the method is used as a branch in
@@ -139,6 +143,7 @@ impl TcpListener {
     /// accepted by this method.
     ///
     /// [`TcpStream`]: struct@crate::net::TcpStream
+    /// [`TCP_NODELAY`]: TcpStream::set_nodelay
     ///
     /// # Examples
     ///
@@ -383,6 +388,11 @@ impl TcpListener {
     /// ```
     pub fn set_ttl(&self, ttl: u32) -> io::Result<()> {
         self.io.set_ttl(ttl)
+    }
+
+    /// Returns the value of the `SO_ERROR` option.
+    pub fn take_error(&self) -> io::Result<Option<io::Error>> {
+        self.io.take_error()
     }
 }
 
