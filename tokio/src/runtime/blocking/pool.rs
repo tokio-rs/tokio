@@ -633,25 +633,26 @@ impl LockedImpl {
             return Err(SpawnError::ShuttingDown);
         }
 
-        if metrics.num_idle_threads() == 0 {
-            if let Err(e) = on_no_idle(&mut locked.thread_mgmt_state) {
-                drop(locked);
-                task.shutdown();
-                return Err(e);
-            }
-        } else {
-            // Notify an idle worker thread. The notification counter
-            // is used to count the needed amount of notifications
-            // exactly. Thread libraries may generate spurious
-            // wakeups, this counter is used to keep us in a
-            // consistent state.
+        let notify = metrics.num_idle_threads() != 0;
+        if notify {
+            // Count notifications under the lock to distinguish them
+            // from spurious wakeups.
             metrics.dec_num_idle_threads();
             locked.num_notify += 1;
-            self.condvar.notify_one();
+        } else if let Err(e) = on_no_idle(&mut locked.thread_mgmt_state) {
+            drop(locked);
+            task.shutdown();
+            return Err(e);
         }
 
         locked.queue.push_back(task);
         metrics.inc_queue_depth();
+
+        // Let the worker take the task without waiting for this lock.
+        drop(locked);
+        if notify {
+            self.condvar.notify_one();
+        }
 
         Ok(())
     }
