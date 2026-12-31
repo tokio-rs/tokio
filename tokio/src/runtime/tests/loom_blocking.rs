@@ -228,3 +228,26 @@ fn mk_runtime(num_threads: usize) -> Runtime {
         .build()
         .unwrap()
 }
+
+#[test]
+fn mandatory_spawn_on_warm_worker_racing_shutdown() {
+    loom::model(|| {
+        let rt = runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .thread_keep_alive(Duration::from_secs(7200))
+            .build()
+            .unwrap();
+        let handle = rt.handle().clone();
+        // The only worker can be transitioning from busy to idle.
+        loom::future::block_on(handle.spawn_blocking(|| ())).unwrap();
+
+        let shutdown = loom::thread::spawn(move || drop(rt));
+        let _enter = handle.enter();
+        let task = runtime::spawn_mandatory_blocking(|| 42);
+        shutdown.join().unwrap();
+
+        if let Some(task) = task {
+            assert_eq!(loom::future::block_on(task).unwrap(), 42);
+        }
+    });
+}
