@@ -31,7 +31,9 @@ use crate::time::ClockState;
 use crate::time::{Clock, Duration};
 use crate::util::WakeList;
 
+use std::any::Any;
 use std::fmt;
+use std::panic::{self, AssertUnwindSafe};
 use std::{num::NonZeroU64, ptr::NonNull};
 
 /// Time implementation that drives [`Sleep`][sleep], [`Interval`][interval], and [`Timeout`][timeout].
@@ -197,7 +199,11 @@ impl Driver {
 
         // Advance time forward to the end of time.
 
-        handle.process_at_time(u64::MAX);
+        if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(|| {
+            handle.process_at_time(u64::MAX);
+        })) {
+            resume_unwind_after(payload, || self.park.shutdown(rt_handle));
+        }
 
         self.park.shutdown(rt_handle);
     }
@@ -255,6 +261,12 @@ impl Driver {
     }
 }
 
+#[cold]
+fn resume_unwind_after(payload: Box<dyn Any + Send>, cleanup: impl FnOnce()) -> ! {
+    let _ = panic::catch_unwind(AssertUnwindSafe(cleanup));
+    panic::resume_unwind(payload);
+}
+
 impl Handle {
     /// Record the deadline the driver or host will wait for, so a nearer
     /// timer registered on another thread wakes it even after a cancellation.
@@ -297,6 +309,7 @@ impl Handle {
 
     pub(self) fn process_at_time(&self, mut now: u64) {
         let mut waker_list = WakeList::new();
+        let mut first_panic = None;
 
         let mut lock = self.inner.lock();
 
@@ -321,7 +334,11 @@ impl Handle {
                     // Wake a batch of wakers. To avoid deadlock, we must do this with the lock temporarily dropped.
                     drop(lock);
 
-                    waker_list.wake_all();
+                    if let Err(payload) =
+                        panic::catch_unwind(AssertUnwindSafe(|| waker_list.wake_all()))
+                    {
+                        first_panic.get_or_insert(payload);
+                    }
 
                     lock = self.inner.lock();
                 }
@@ -334,6 +351,10 @@ impl Handle {
             .map(|t| NonZeroU64::new(t).unwrap_or_else(|| NonZeroU64::new(1).unwrap()));
 
         drop(lock);
+
+        if let Some(payload) = first_panic {
+            resume_unwind_after(payload, || waker_list.wake_all());
+        }
 
         waker_list.wake_all();
     }
