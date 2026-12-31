@@ -771,6 +771,9 @@ impl<T> Receiver<T> {
     /// returns `true` and [`changed()`](Self::changed) returns
     /// immediately, regardless of whether a new value has been sent.
     ///
+    /// If the channel has been closed, `has_changed()` returns an error
+    /// instead, but `changed()` still returns `Ok(())` once.
+    ///
     /// This is useful for triggering an initial change notification after
     /// subscribing to synchronize new receivers.
     pub fn mark_changed(&mut self) {

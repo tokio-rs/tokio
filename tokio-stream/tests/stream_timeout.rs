@@ -94,6 +94,25 @@ async fn return_elapsed_errors_only_once() {
     assert_ready_eq!(stream.poll_next(), None);
 }
 
+#[tokio::test(start_paused = true)]
+async fn repeating_timeout_cancels_tick_at_end_of_stream() {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let interval = time::interval_at(time::Instant::now() + ms(100), ms(100));
+    let stream =
+        tokio_stream::wrappers::UnboundedReceiverStream::new(rx).timeout_repeating(interval);
+    let mut stream = task::spawn(stream);
+
+    assert_pending!(stream.poll_next());
+
+    drop(tx);
+    assert_ready_eq!(stream.poll_next(), None);
+    assert!(!stream.is_woken());
+
+    sleep(ms(200)).await;
+    assert!(!stream.is_woken(), "the old tick woke the completed stream");
+    assert_ready_eq!(stream.poll_next(), None);
+}
+
 #[tokio::test]
 async fn no_timeouts() {
     let stream = stream::iter(vec![1, 3, 5])
@@ -114,4 +133,20 @@ async fn duration_max_does_not_overflow() {
     let mut stream = task::spawn(stream);
 
     assert_ready_eq!(stream.poll_next(), Some(Ok(1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancels_deadline_at_end_of_stream() {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx).timeout(ms(100));
+    let mut stream = task::spawn(stream);
+
+    assert_pending!(stream.poll_next());
+
+    drop(tx);
+    assert_ready_eq!(stream.poll_next(), None);
+    assert!(!stream.is_woken());
+
+    sleep(ms(200)).await;
+    assert!(!stream.is_woken());
 }

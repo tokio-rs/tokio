@@ -51,27 +51,31 @@ pub struct DuplexStream {
     write: Arc<Mutex<SimplexStream>>,
 }
 
-/// A unidirectional pipe to read and write bytes in memory.
+/// A unidirectional in-memory pipe for reading and writing bytes.
 ///
-/// It can be constructed by [`simplex`] function which will create a pair of
-/// reader and writer or by calling [`SimplexStream::new_unsplit`] that will
-/// create a handle for both reading and writing.
+/// Use [`SimplexStream::new_unsplit`] to create a single handle for both
+/// reading and writing. If you need separate read and write halves, prefer
+/// [`tokio_util::io::simplex::new`] (from `tokio-util` with the `io`
+/// feature), as splitting a `SimplexStream` with [`split`](crate::io::split())
+/// does not close the pipe when one half is dropped.
 ///
 /// # Example
 ///
 /// ```
 /// # async fn ex() -> std::io::Result<()> {
 /// # use tokio::io::{AsyncReadExt, AsyncWriteExt};
-/// let (mut receiver, mut sender) = tokio::io::simplex(64);
+/// let mut stream = tokio::io::SimplexStream::new_unsplit(64);
 ///
-/// sender.write_all(b"ping").await?;
+/// stream.write_all(b"ping").await?;
 ///
 /// let mut buf = [0u8; 4];
-/// receiver.read_exact(&mut buf).await?;
+/// stream.read_exact(&mut buf).await?;
 /// assert_eq!(&buf, b"ping");
 /// # Ok(())
 /// # }
 /// ```
+///
+/// [`tokio_util::io::simplex::new`]: https://docs.rs/tokio-util/latest/tokio_util/io/simplex/fn.new.html
 #[derive(Debug)]
 #[cfg_attr(docsrs, doc(cfg(feature = "io-util")))]
 pub struct SimplexStream {
@@ -236,6 +240,19 @@ impl Wakers {
 /// The `max_buf_size` argument is the maximum amount of bytes that can be
 /// written to a buffer before it returns `Poll::Pending`.
 ///
+/// # Deprecation
+///
+/// This function is deprecated because dropping either half does not close
+/// the pipe or notify the other half, which can cause reads or writes on the
+/// remaining half to hang forever.
+///
+/// Prefer [`tokio_util::io::simplex::new`] (from `tokio-util` with the `io`
+/// feature), which closes the pipe when either half is dropped. Note that
+/// `tokio_util::io::simplex::new` returns `(Sender, Receiver)`, whereas this
+/// function returns `(reader, writer)`.
+///
+/// Despite being deprecated, this function will never be removed.
+///
 /// # Unify reader and writer
 ///
 /// The reader and writer half can be unified into a single structure
@@ -244,6 +261,7 @@ impl Wakers {
 /// using [`SimplexStream::new_unsplit()`].
 ///
 /// ```
+/// # #[allow(deprecated)]
 /// # async fn ex() -> std::io::Result<()> {
 /// # use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// let (reader, writer) = tokio::io::simplex(64);
@@ -260,6 +278,9 @@ impl Wakers {
 /// # Panics
 ///
 /// This function panics if `max_buf_size` is 0.
+///
+/// [`tokio_util::io::simplex::new`]: https://docs.rs/tokio-util/latest/tokio_util/io/simplex/fn.new.html
+#[deprecated(note = "use `tokio_util::io::simplex::new` instead")]
 #[track_caller]
 #[cfg_attr(docsrs, doc(cfg(feature = "io-util")))]
 pub fn simplex(max_buf_size: usize) -> (ReadHalf<SimplexStream>, WriteHalf<SimplexStream>) {
@@ -267,8 +288,8 @@ pub fn simplex(max_buf_size: usize) -> (ReadHalf<SimplexStream>, WriteHalf<Simpl
 }
 
 impl SimplexStream {
-    /// Creates unidirectional buffer that acts like in memory pipe. To create split
-    /// version with separate reader and writer you can use [`simplex`] function.
+    /// Creates a unidirectional in-memory pipe with one handle for both reading
+    /// and writing.
     ///
     /// The `max_buf_size` argument is the maximum amount of bytes that can be
     /// written to a buffer before it returns `Poll::Pending`.

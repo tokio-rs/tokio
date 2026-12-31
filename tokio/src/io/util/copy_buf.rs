@@ -19,6 +19,7 @@ cfg_io_util! {
         writer: &'a mut W,
         amt: u64,
         need_flush: bool,
+        read_done: bool,
     }
 
     /// Asynchronously copies the entire contents of a reader into a writer.
@@ -77,6 +78,7 @@ cfg_io_util! {
             writer,
             amt: 0,
             need_flush: false,
+            read_done: false,
         }.await
     }
 }
@@ -102,6 +104,23 @@ where
         // Keep track of task budget
         let coop = ready!(crate::task::coop::poll_proceed(cx));
         loop {
+            // Don't read again after EOF if flushing the writer was pending.
+            if self.read_done {
+                ready!(Pin::new(&mut self.writer).poll_flush(cx))?;
+                #[cfg(any(
+                    feature = "fs",
+                    feature = "io-std",
+                    feature = "net",
+                    feature = "process",
+                    feature = "rt",
+                    feature = "signal",
+                    feature = "sync",
+                    feature = "time",
+                ))]
+                coop.made_progress();
+                return Poll::Ready(Ok(self.amt));
+            }
+
             let me = &mut *self;
             let buffer = match Pin::new(&mut *me.reader).poll_fill_buf(cx) {
                 Poll::Ready(Ok(buffer)) => {
@@ -146,8 +165,8 @@ where
             };
 
             if buffer.is_empty() {
-                ready!(Pin::new(&mut self.writer).poll_flush(cx))?;
-                return Poll::Ready(Ok(self.amt));
+                self.read_done = true;
+                continue;
             }
 
             let i = match ready!(Pin::new(&mut *me.writer).poll_write(cx, buffer)) {

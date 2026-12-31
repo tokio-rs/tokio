@@ -1,5 +1,7 @@
-use crate::loom::sync::Mutex;
-use crate::sync::watch;
+use crate::loom::sync::atomic::AtomicUsize;
+use crate::loom::sync::atomic::Ordering::Relaxed;
+use crate::sync::Notify;
+
 #[cfg(all(tokio_unstable, feature = "tracing"))]
 use crate::util::trace;
 
@@ -40,18 +42,12 @@ use crate::util::trace;
 /// ```
 #[derive(Debug)]
 pub struct Barrier {
-    state: Mutex<BarrierState>,
-    wait: watch::Receiver<usize>,
+    notify: Notify,
+    // Updates are serialized by `notify` wait-list's `NotifyGuard`
+    arrived: AtomicUsize,
     n: usize,
     #[cfg(all(tokio_unstable, feature = "tracing"))]
     resource_span: tracing::Span,
-}
-
-#[derive(Debug)]
-struct BarrierState {
-    waker: watch::Sender<usize>,
-    arrived: usize,
-    generation: usize,
 }
 
 impl Barrier {
@@ -61,8 +57,6 @@ impl Barrier {
     /// tasks at once when the `n`th task calls `wait`.
     #[track_caller]
     pub fn new(mut n: usize) -> Barrier {
-        let (waker, wait) = crate::sync::watch::channel(0);
-
         if n == 0 {
             // if n is 0, it's not clear what behavior the user wants.
             // in std::sync::Barrier, an n of 0 exhibits the same behavior as n == 1, where every
@@ -98,13 +92,9 @@ impl Barrier {
         };
 
         Barrier {
-            state: Mutex::new(BarrierState {
-                waker,
-                arrived: 0,
-                generation: 1,
-            }),
+            notify: Notify::new(),
+            arrived: AtomicUsize::new(0),
             n,
-            wait,
             #[cfg(all(tokio_unstable, feature = "tracing"))]
             resource_span,
         }
@@ -139,17 +129,12 @@ impl Barrier {
     async fn wait_internal(&self) -> BarrierWaitResult {
         crate::trace::async_trace_leaf().await;
 
-        // NOTE: we are taking a _synchronous_ lock here.
-        // It is okay to do so because the critical section is fast and never yields, so it cannot
-        // deadlock even if another future is concurrently holding the lock.
-        // It is _desirable_ to do so as synchronous Mutexes are, at least in theory, faster than
-        // the asynchronous counter-parts, so we should use them where possible [citation needed].
-        // NOTE: the extra scope here is so that the compiler doesn't think `state` is held across
+        // NOTE: the extra scope here is so that the compiler doesn't think `notify_guard` is held across
         // a yield point, and thus marks the returned future as !Send.
-        let generation = {
-            let mut state = self.state.lock();
-            let generation = state.generation;
-            state.arrived += 1;
+        let notified = {
+            let notify_guard = self.notify.lock_waiter_list();
+
+            let next = self.arrived.load(Relaxed) + 1;
             #[cfg(all(tokio_unstable, feature = "tracing"))]
             tracing::trace!(
                 target: "runtime::resource::state_update",
@@ -161,7 +146,7 @@ impl Barrier {
                 target: "runtime::resource::async_op::state_update",
                 arrived = true,
             );
-            if state.arrived == self.n {
+            if next == self.n {
                 #[cfg(all(tokio_unstable, feature = "tracing"))]
                 tracing::trace!(
                     target: "runtime::resource::async_op::state_update",
@@ -174,31 +159,19 @@ impl Barrier {
                 // woken, and unwinding with `arrived == n` and a stale
                 // generation would let every later `wait` pass the barrier
                 // immediately.
-                state.arrived = 0;
-                state.generation += 1;
-                state
-                    .waker
-                    .send(generation)
-                    .expect("there is at least one receiver");
+                self.arrived.store(0, Relaxed);
+                notify_guard.notify_waiters();
                 return BarrierWaitResult(true);
             }
 
-            generation
+            self.arrived.store(next, Relaxed);
+
+            // Create `Notified` while `notify_guard` is held, so barrier leader arrival and
+            // `Notified` creation are serialized
+            self.notify.notified()
         };
 
-        // we're going to have to wait for the last of the generation to arrive
-        let mut wait = self.wait.clone();
-
-        loop {
-            let _ = wait.changed().await;
-
-            // note that the first time through the loop, this _will_ yield a generation
-            // immediately, since we cloned a receiver that has never seen any values.
-            if *wait.borrow() >= generation {
-                break;
-            }
-        }
-
+        notified.await;
         BarrierWaitResult(false)
     }
 }

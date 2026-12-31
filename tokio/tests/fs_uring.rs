@@ -20,18 +20,31 @@ use tokio::{
     runtime::{Builder, Runtime},
 };
 
+use crate::support::io_uring::{uring_rt, EnableIoUringIfSupported};
+
+mod support {
+    pub(crate) mod io_uring;
+}
+
 fn multi_rt(n: usize) -> Box<dyn Fn() -> Runtime> {
     Box::new(move || {
         Builder::new_multi_thread()
             .worker_threads(n)
             .enable_all()
+            .enable_io_uring_if_supported()
             .build()
             .unwrap()
     })
 }
 
 fn current_rt() -> Box<dyn Fn() -> Runtime> {
-    Box::new(|| Builder::new_current_thread().enable_all().build().unwrap())
+    Box::new(|| {
+        Builder::new_current_thread()
+            .enable_all()
+            .enable_io_uring_if_supported()
+            .build()
+            .unwrap()
+    })
 }
 
 fn rt_combinations() -> Vec<Box<dyn Fn() -> Runtime>> {
@@ -208,8 +221,12 @@ async fn shutdown_retries_interrupted_wait() {
     interrupt_result.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn cancel_op_future() {
+#[test]
+fn cancel_op_future() {
+    uring_rt().block_on(cancel_op_future_body());
+}
+
+async fn cancel_op_future_body() {
     let (_tmp_file, path): (Vec<NamedTempFile>, Vec<PathBuf>) = create_tmp_files(1);
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -246,13 +263,14 @@ async fn cancel_op_future() {
 #[cfg(panic = "unwind")]
 #[test]
 fn completion_waker_panic_preserves_uring() {
-    use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::Arc;
     use std::task::{Context, Wake, Waker};
+    use tokio::sync::Notify;
 
-    struct PanicWaker;
+    struct PanicWaker(Arc<Notify>);
     impl Wake for PanicWaker {
         fn wake(self: Arc<Self>) {
+            self.0.notify_one();
             panic!("completion waker panic");
         }
     }
@@ -261,23 +279,26 @@ fn completion_waker_panic_preserves_uring() {
         return;
     }
 
-    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = Builder::new_current_thread()
+        .enable_all()
+        .enable_io_uring_if_supported()
+        .build()
+        .unwrap();
 
     // Initialize io_uring on the runtime.
     rt.block_on(tokio::fs::File::open("/dev/null")).unwrap();
 
+    let notify = Arc::new(Notify::new());
     let mut open_fut = Box::pin(tokio::fs::File::open("/dev/null"));
     {
         let _enter = rt.enter();
-        let waker = Waker::from(Arc::new(PanicWaker));
+        let waker = Waker::from(Arc::new(PanicWaker(notify.clone())));
         let mut cx = Context::from_waker(&waker);
         tokio_test::assert_pending!(open_fut.as_mut().poll_unpin(&mut cx));
     }
 
-    let res = catch_unwind(AssertUnwindSafe(|| {
-        rt.block_on(std::future::pending::<()>());
-    }));
-    assert!(res.is_err());
+    // The driver catches the panic.
+    rt.block_on(notify.notified());
 
     // The completed operation recorded its CQE before waking, and the ring is still intact.
     {
@@ -307,7 +328,11 @@ fn drop_cancelled_waker_outside_lock() {
     if io_uring::IoUring::new(2).is_err() {
         return;
     }
-    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = Builder::new_current_thread()
+        .enable_all()
+        .enable_io_uring_if_supported()
+        .build()
+        .unwrap();
     // Initialize io_uring on the runtime.
     rt.block_on(tokio::fs::File::open("/dev/null")).unwrap();
     let _enter = rt.enter();
@@ -341,7 +366,11 @@ fn drop_cancelled_write_buffer_outside_lock() {
     if io_uring::IoUring::new(2).is_err() {
         return;
     }
-    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = Builder::new_current_thread()
+        .enable_all()
+        .enable_io_uring_if_supported()
+        .build()
+        .unwrap();
     // Initialize io_uring on the runtime.
     rt.block_on(tokio::fs::File::open("/dev/null")).unwrap();
     let _enter = rt.enter();
@@ -370,7 +399,11 @@ fn cancel_completed_open_closes_fd() {
     if io_uring::IoUring::new(2).is_err() {
         return;
     }
-    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = Builder::new_current_thread()
+        .enable_all()
+        .enable_io_uring_if_supported()
+        .build()
+        .unwrap();
     // `TempPath` closes the descriptor `NamedTempFile` keeps open.
     let tmp = NamedTempFile::new().unwrap().into_temp_path();
     let path = tmp.canonicalize().unwrap();

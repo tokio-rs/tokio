@@ -648,13 +648,15 @@ doc! {macro_rules! select {
         mod __tokio_select_util {
             // Generate an enum with one variant per select branch
             $crate::select_priv_declare_output_enum!( ( $($count)* ) );
+
+            // Items are not hygienic, so this is declared here to avoid
+            // shadowing a `BRANCHES` constant of the caller.
+            pub(super) const BRANCHES: u32 = $crate::count!( $($count)* );
         }
 
         // `tokio::macros::support` is a public, but doc(hidden) module
         // including a re-export of all types needed by this macro.
         use $crate::macros::support::Pin;
-
-        const BRANCHES: u32 = $crate::count!( $($count)* );
 
         let mut disabled: __tokio_select_util::Mask = Default::default();
 
@@ -709,11 +711,11 @@ doc! {macro_rules! select {
                 // supplied.
                 let start = $start;
 
-                for i in 0..BRANCHES {
+                for i in 0..__tokio_select_util::BRANCHES {
                     let branch;
                     #[allow(clippy::modulo_one)]
                     {
-                        branch = (start + i) % BRANCHES;
+                        branch = (start + i) % __tokio_select_util::BRANCHES;
                     }
                     match branch {
                         $(
@@ -925,13 +927,13 @@ doc! {macro_rules! select {
     };
 
     (#[cfg($($meta:tt)*)] $p:pat = $($t:tt)* ) => {
-        $crate::select!(@{ start={ $crate::macros::support::thread_rng_n(BRANCHES) }; () } #[cfg($($meta)*)] $p = $($t)*)
+        $crate::select!(@{ start={ $crate::macros::support::thread_rng_n(__tokio_select_util::BRANCHES) }; () } #[cfg($($meta)*)] $p = $($t)*)
     };
 
     ( $p:pat = $($t:tt)* ) => {
         // Randomly generate a starting point. This makes `select!` a bit more
         // fair and avoids always polling the first future.
-        $crate::select!(@{ start={ $crate::macros::support::thread_rng_n(BRANCHES) }; () } $p = $($t)*)
+        $crate::select!(@{ start={ $crate::macros::support::thread_rng_n(__tokio_select_util::BRANCHES) }; () } $p = $($t)*)
     };
 
     () => {

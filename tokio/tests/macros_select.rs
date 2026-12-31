@@ -1167,3 +1167,16 @@ async fn clippy_redundant_pub_crate() {
         else => {}
     }
 }
+
+// The constant declared by the macro must not shadow a constant of the caller.
+#[maybe_tokio_test]
+async fn caller_names_const_branches() {
+    const BRANCHES: u32 = 100;
+
+    let res = tokio::select! {
+        Some(BRANCHES) = async { Some(BRANCHES) }, if BRANCHES == 100 => BRANCHES,
+        else => 0,
+    };
+
+    assert_eq!(res, 100);
+}

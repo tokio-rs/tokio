@@ -33,4 +33,12 @@ impl<T> Mutex<T> {
             Err(TryLockError::WouldBlock) => None,
         }
     }
+
+    #[inline]
+    pub(crate) fn into_inner(self) -> T {
+        match self.0.into_inner() {
+            Ok(t) => t,
+            Err(p_err) => p_err.into_inner(),
+        }
+    }
 }

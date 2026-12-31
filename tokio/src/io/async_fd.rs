@@ -908,6 +908,7 @@ impl<T: AsRawFd> AsyncFd<T> {
     #[deprecated(
         note = "unsound due to lack of I/O safety; use `AsyncFd::register` instead (see https://github.com/tokio-rs/tokio/pull/8587)"
     )]
+    #[doc(hidden)]
     pub fn new(inner: T) -> io::Result<Self> {
         unsafe { Ok(Self::register(inner)?) }
     }
@@ -920,6 +921,7 @@ impl<T: AsRawFd> AsyncFd<T> {
     #[deprecated(
         note = "unsound due to lack of I/O safety; use `AsyncFd::register_with_interest` instead (see https://github.com/tokio-rs/tokio/pull/8587)"
     )]
+    #[doc(hidden)]
     pub fn with_interest(inner: T, interest: Interest) -> io::Result<Self> {
         unsafe { Ok(Self::register_with_interest(inner, interest)?) }
     }
@@ -932,6 +934,7 @@ impl<T: AsRawFd> AsyncFd<T> {
     #[deprecated(
         note = "unsound due to lack of I/O safety; use `AsyncFd::register` instead (see https://github.com/tokio-rs/tokio/pull/8587)"
     )]
+    #[doc(hidden)]
     pub fn try_new(inner: T) -> Result<Self, AsyncFdRegisterError<T>> {
         unsafe { Self::register(inner) }
     }
@@ -944,6 +947,7 @@ impl<T: AsRawFd> AsyncFd<T> {
     #[deprecated(
         note = "unsound due to lack of I/O safety; use `AsyncFd::register_with_interest` instead (see https://github.com/tokio-rs/tokio/pull/8587)"
     )]
+    #[doc(hidden)]
     pub fn try_with_interest(
         inner: T,
         interest: Interest,

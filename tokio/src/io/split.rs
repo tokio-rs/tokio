@@ -5,12 +5,12 @@
 //! `split::WriteHalf` use `unsplit`.
 
 use crate::io::{AsyncRead, AsyncWrite, ReadBuf};
+use crate::loom::sync::Mutex;
 
 use std::fmt;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::task::{Context, Poll};
 
 cfg_io_util! {
@@ -57,7 +57,7 @@ struct Inner<T> {
 
 impl<T> Inner<T> {
     fn with_lock<R>(&self, f: impl FnOnce(Pin<&mut T>) -> R) -> R {
-        let mut guard = self.stream.lock().unwrap();
+        let mut guard = self.stream.lock();
 
         // safety: we do not move the stream.
         let stream = unsafe { Pin::new_unchecked(&mut *guard) };
@@ -92,7 +92,7 @@ impl<T> ReadHalf<T> {
                 .ok()
                 .expect("`Arc::try_unwrap` failed");
 
-            inner.stream.into_inner().unwrap()
+            inner.stream.into_inner()
         } else {
             panic!("Unrelated `split::Write` passed to `split::Read::unsplit`.")
         }

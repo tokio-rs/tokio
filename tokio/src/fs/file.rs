@@ -566,6 +566,8 @@ impl File {
     /// # }
     /// ```
     pub async fn set_permissions(&self, perm: Permissions) -> io::Result<()> {
+        self.inner.lock().await.complete_inflight().await;
+
         let std = self.std.clone();
         asyncify(move || std.set_permissions(perm)).await
     }
@@ -1078,21 +1080,11 @@ impl Inner {
             target_os = "linux",
         ))]
         {
-            if let Ok(handle) = crate::runtime::Handle::try_current() {
-                if let Some(driver_handle) = handle.inner.driver().io.as_ref() {
-                    if driver_handle.is_uring_ready(io_uring::opcode::Read::CODE) {
-                        // Fast path: uring already initialized and Read supported.
-                        let fd: crate::io::uring::utils::ArcFd = std;
-                        return Ok(spawn(Self::uring_read(fd, buf, max_buf_size)));
-                    }
+            use crate::runtime::io::uring_supports;
 
-                    if !driver_handle.is_uring_probed() {
-                        // Not yet probed: lazy init inside an async task so
-                        // `File::from_std()` can still benefit from io-uring.
-                        return Ok(spawn(Self::lazy_init_read(std, buf, max_buf_size)));
-                    }
-                }
-                // No IO driver or probed but unsupported: fall through to spawn_blocking.
+            if uring_supports(io_uring::opcode::Read::CODE) {
+                let fd: crate::io::uring::utils::ArcFd = std;
+                return Ok(spawn(Self::uring_read(fd, buf, max_buf_size)));
             }
         }
 
@@ -1140,40 +1132,6 @@ impl Inner {
         }
     }
 
-    /// Attempt lazy io-uring initialization, then read via uring or fall back
-    /// to a blocking read. Covers the `File::from_std()` path where
-    /// `check_and_init()` hasn't been called yet.
-    #[cfg(all(
-        not(test),
-        tokio_unstable,
-        feature = "io-uring",
-        feature = "rt",
-        feature = "fs",
-        target_os = "linux",
-    ))]
-    async fn lazy_init_read(std: Arc<StdFile>, buf: Buf, max_buf_size: usize) -> (Operation, Buf) {
-        if let Ok(handle) = crate::runtime::Handle::try_current() {
-            if let Some(driver_handle) = handle.inner.driver().io.as_ref() {
-                if driver_handle
-                    .check_and_init(io_uring::opcode::Read::CODE)
-                    .await
-                    .unwrap_or_default()
-                {
-                    let fd: crate::io::uring::utils::ArcFd = std;
-                    return Self::uring_read(fd, buf, max_buf_size).await;
-                }
-            }
-        }
-
-        match Self::spawn_blocking_read(buf, std, max_buf_size).await {
-            Ok(result) => result,
-            Err(e) => (
-                Operation::Read(Err(io::Error::other(e))),
-                Buf::with_capacity(0),
-            ),
-        }
-    }
-
     fn spawn_blocking_read(
         buf: Buf,
         std: Arc<StdFile>,
@@ -1208,29 +1166,29 @@ impl Inner {
     }
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
-        if let Some(e) = self.last_write_err.take() {
-            return Poll::Ready(Err(e.into()));
+        if let State::Busy(ref mut rx) = self.state {
+            let res = ready!(Pin::new(rx).poll(cx));
+            if res.is_err() {
+                // Restore a valid Idle state before returning the error.
+                self.state = State::Idle(Some(Buf::with_capacity(0)));
+            }
+            let (op, buf) = res?;
+
+            // The buffer is not used here
+            self.state = State::Idle(Some(buf));
+
+            match op {
+                Operation::Read(_) | Operation::Seek(_) => {}
+                Operation::Write(res) => {
+                    assert!(self.last_write_err.is_none());
+                    return Poll::Ready(res);
+                }
+            }
         }
 
-        let (op, buf) = match self.state {
-            State::Idle(_) => return Poll::Ready(Ok(())),
-            State::Busy(ref mut rx) => {
-                let res = ready!(Pin::new(rx).poll(cx));
-                if res.is_err() {
-                    // Restore a valid Idle state before returning the error.
-                    self.state = State::Idle(Some(Buf::with_capacity(0)));
-                }
-                res?
-            }
-        };
-
-        // The buffer is not used here
-        self.state = State::Idle(Some(buf));
-
-        match op {
-            Operation::Read(_) => Poll::Ready(Ok(())),
-            Operation::Write(res) => Poll::Ready(res),
-            Operation::Seek(_) => Poll::Ready(Ok(())),
+        match self.last_write_err.take() {
+            Some(e) => Poll::Ready(Err(e.into())),
+            None => Poll::Ready(Ok(())),
         }
     }
 }

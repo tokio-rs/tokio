@@ -20,18 +20,31 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinSet;
 
+use crate::support::io_uring::{uring_rt, EnableIoUringIfSupported};
+
+mod support {
+    pub(crate) mod io_uring;
+}
+
 fn multi_rt(n: usize) -> Box<dyn Fn() -> Runtime> {
     Box::new(move || {
         Builder::new_multi_thread()
             .worker_threads(n)
             .enable_all()
+            .enable_io_uring_if_supported()
             .build()
             .unwrap()
     })
 }
 
 fn current_rt() -> Box<dyn Fn() -> Runtime> {
-    Box::new(|| Builder::new_current_thread().enable_all().build().unwrap())
+    Box::new(|| {
+        Builder::new_current_thread()
+            .enable_all()
+            .enable_io_uring_if_supported()
+            .build()
+            .unwrap()
+    })
 }
 
 fn rt_combinations() -> Vec<Box<dyn Fn() -> Runtime>> {
@@ -46,8 +59,12 @@ fn create_temp_file(data: &[u8]) -> (NamedTempFile, PathBuf) {
     (tmp, path)
 }
 
-#[tokio::test]
-async fn test_file_read() {
+#[test]
+fn test_file_read() {
+    uring_rt().block_on(test_file_read_body());
+}
+
+async fn test_file_read_body() {
     let data = b"hello io-uring";
     let (_tmp, path) = create_temp_file(data);
 
@@ -58,8 +75,12 @@ async fn test_file_read() {
     assert_eq!(&buf[..n], data);
 }
 
-#[tokio::test]
-async fn test_file_read_exact() {
+#[test]
+fn test_file_read_exact() {
+    uring_rt().block_on(test_file_read_exact_body());
+}
+
+async fn test_file_read_exact_body() {
     let data = b"exact read test data";
     let (_tmp, path) = create_temp_file(data);
 
@@ -69,8 +90,12 @@ async fn test_file_read_exact() {
     assert_eq!(&buf, data);
 }
 
-#[tokio::test]
-async fn test_file_read_to_end() {
+#[test]
+fn test_file_read_to_end() {
+    uring_rt().block_on(test_file_read_to_end_body());
+}
+
+async fn test_file_read_to_end_body() {
     // Empty file
     {
         let (_tmp, path) = create_temp_file(b"");
@@ -102,8 +127,12 @@ async fn test_file_read_to_end() {
     }
 }
 
-#[tokio::test]
-async fn test_file_read_to_string() {
+#[test]
+fn test_file_read_to_string() {
+    uring_rt().block_on(test_file_read_to_string_body());
+}
+
+async fn test_file_read_to_string_body() {
     let text = "hello, io-uring world! 🦀";
     let (_tmp, path) = create_temp_file(text.as_bytes());
 
@@ -113,8 +142,12 @@ async fn test_file_read_to_string() {
     assert_eq!(s, text);
 }
 
-#[tokio::test]
-async fn test_file_read_empty() {
+#[test]
+fn test_file_read_empty() {
+    uring_rt().block_on(test_file_read_empty_body());
+}
+
+async fn test_file_read_empty_body() {
     let (_tmp, path) = create_temp_file(b"");
 
     let mut file = File::open(&path).await.unwrap();
@@ -123,8 +156,12 @@ async fn test_file_read_empty() {
     assert_eq!(n, 0);
 }
 
-#[tokio::test]
-async fn test_file_read_large() {
+#[test]
+fn test_file_read_large() {
+    uring_rt().block_on(test_file_read_large_body());
+}
+
+async fn test_file_read_large_body() {
     let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 256) as u8).collect();
     let (_tmp, path) = create_temp_file(&data);
 
@@ -135,8 +172,12 @@ async fn test_file_read_large() {
     assert_eq!(buf, data);
 }
 
-#[tokio::test]
-async fn test_file_read_custom_buf_size() {
+#[test]
+fn test_file_read_custom_buf_size() {
+    uring_rt().block_on(test_file_read_custom_buf_size_body());
+}
+
+async fn test_file_read_custom_buf_size_body() {
     let data: Vec<u8> = (0..1000u16).map(|i| (i % 256) as u8).collect();
     let (_tmp, path) = create_temp_file(&data);
 
@@ -147,8 +188,12 @@ async fn test_file_read_custom_buf_size() {
     assert_eq!(buf, data);
 }
 
-#[tokio::test]
-async fn test_file_read_partial_buf() {
+#[test]
+fn test_file_read_partial_buf() {
+    uring_rt().block_on(test_file_read_partial_buf_body());
+}
+
+async fn test_file_read_partial_buf_body() {
     let data: Vec<u8> = (0..100u8).collect();
     let (_tmp, path) = create_temp_file(&data);
 
@@ -165,8 +210,12 @@ async fn test_file_read_partial_buf() {
     assert_eq!(rest, data[5..]);
 }
 
-#[tokio::test]
-async fn test_file_read_seek() {
+#[test]
+fn test_file_read_seek() {
+    uring_rt().block_on(test_file_read_seek_body());
+}
+
+async fn test_file_read_seek_body() {
     let data = b"hello world";
     let (_tmp, path) = create_temp_file(data);
 
@@ -178,8 +227,12 @@ async fn test_file_read_seek() {
     assert_eq!(buf, b"world");
 }
 
-#[tokio::test]
-async fn test_file_read_seek_back() {
+#[test]
+fn test_file_read_seek_back() {
+    uring_rt().block_on(test_file_read_seek_back_body());
+}
+
+async fn test_file_read_seek_back_body() {
     let data = b"hello world";
     let (_tmp, path) = create_temp_file(data);
 
@@ -199,8 +252,12 @@ async fn test_file_read_seek_back() {
     assert_eq!(full, data);
 }
 
-#[tokio::test]
-async fn test_file_read_after_write() {
+#[test]
+fn test_file_read_after_write() {
+    uring_rt().block_on(test_file_read_after_write_body());
+}
+
+async fn test_file_read_after_write_body() {
     let tmp = NamedTempFile::new().unwrap();
     let path = tmp.path().to_path_buf();
 
@@ -220,8 +277,12 @@ async fn test_file_read_after_write() {
     assert_eq!(buf, b"hello uring");
 }
 
-#[tokio::test]
-async fn test_file_read_cancel() {
+#[test]
+fn test_file_read_cancel() {
+    uring_rt().block_on(test_file_read_cancel_body());
+}
+
+async fn test_file_read_cancel_body() {
     let data: Vec<u8> = (0..10_000).map(|i| (i % 256) as u8).collect();
     let (_tmp, path) = create_temp_file(&data);
 
@@ -244,8 +305,12 @@ async fn test_file_read_cancel() {
     assert_eq!(buf, data);
 }
 
-#[tokio::test]
-async fn test_file_read_concurrent() {
+#[test]
+fn test_file_read_concurrent() {
+    uring_rt().block_on(test_file_read_concurrent_body());
+}
+
+async fn test_file_read_concurrent_body() {
     const NUM_FILES: usize = 100;
 
     let files: Vec<_> = (0..NUM_FILES)
@@ -337,6 +402,7 @@ fn test_file_read_from_std() {
     let rt = Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
+        .enable_io_uring_if_supported()
         .build()
         .unwrap();
 
@@ -352,8 +418,12 @@ fn test_file_read_from_std() {
 /// Read with a buffer smaller than the file content. Verifies internal
 /// buffering serves subsequent small reads without issuing new underlying read
 /// operations.
-#[tokio::test]
-async fn test_file_read_with_smaller_buf() {
+#[test]
+fn test_file_read_with_smaller_buf() {
+    uring_rt().block_on(test_file_read_with_smaller_buf_body());
+}
+
+async fn test_file_read_with_smaller_buf_body() {
     let data: Vec<u8> = (0..1024u16).map(|i| (i % 256) as u8).collect();
     let (_tmp, path) = create_temp_file(&data);
 
@@ -379,8 +449,12 @@ async fn test_file_read_with_smaller_buf() {
     assert_eq!(total, data.len());
 }
 
-#[tokio::test]
-async fn test_file_read_with_bigger_buf() {
+#[test]
+fn test_file_read_with_bigger_buf() {
+    uring_rt().block_on(test_file_read_with_bigger_buf_body());
+}
+
+async fn test_file_read_with_bigger_buf_body() {
     let data = b"hello io-uring";
     let (_tmp, path) = create_temp_file(data);
 
@@ -401,8 +475,12 @@ async fn test_file_read_with_bigger_buf() {
 
 /// Read a file larger than DEFAULT_MAX_BUF_SIZE (2 MiB). Verifies that
 /// chunked reads across multiple underlying operations produce correct data.
-#[tokio::test]
-async fn test_file_read_buffer_larger_than_max() {
+#[test]
+fn test_file_read_buffer_larger_than_max() {
+    uring_rt().block_on(test_file_read_buffer_larger_than_max_body());
+}
+
+async fn test_file_read_buffer_larger_than_max_body() {
     // 4 MiB + 1000 bytes to cross multiple chunk boundaries.
     let size = (4 << 20) + 1000;
     let data: Vec<u8> = (0..size).map(|i| (i % 256) as u8).collect();
@@ -417,8 +495,12 @@ async fn test_file_read_buffer_larger_than_max() {
 
 /// Read some bytes from a file, then write, verifying the implicit seek-back
 /// works correctly.
-#[tokio::test]
-async fn test_file_read_then_write() {
+#[test]
+fn test_file_read_then_write() {
+    uring_rt().block_on(test_file_read_then_write_body());
+}
+
+async fn test_file_read_then_write_body() {
     let original = b"hello world, io-uring!";
     let (_tmp, path) = create_temp_file(original);
 
@@ -447,8 +529,12 @@ async fn test_file_read_then_write() {
 
 /// Partial read followed by write at a different position. Verifies the
 /// seek-back accounts for partially consumed internal buffer.
-#[tokio::test]
-async fn test_file_partial_read_then_write() {
+#[test]
+fn test_file_partial_read_then_write() {
+    uring_rt().block_on(test_file_partial_read_then_write_body());
+}
+
+async fn test_file_partial_read_then_write_body() {
     let data = b"abcdefghijklmnopqrstuvwxyz";
     let (_tmp, path) = create_temp_file(data);
 
@@ -482,8 +568,13 @@ async fn test_file_partial_read_then_write() {
 }
 
 #[cfg(target_pointer_width = "64")]
-#[tokio::test]
-async fn test_file_read_4gib_buf_size() {
+#[test]
+fn test_file_read_4gib_buf_size() {
+    uring_rt().block_on(test_file_read_4gib_buf_size_body());
+}
+
+#[cfg(target_pointer_width = "64")]
+async fn test_file_read_4gib_buf_size_body() {
     let data = b"nonempty file content for 4 GiB buffer test";
     let (_tmp, path) = create_temp_file(data);
 

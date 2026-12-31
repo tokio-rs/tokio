@@ -431,7 +431,7 @@ impl<T> Rx<T> {
 
     /// Effectively `Drop` all the blocks. Should only be called once, when
     /// the list is dropping.
-    pub(super) unsafe fn free_blocks(&mut self) {
+    pub(in crate::sync) unsafe fn free_blocks(&mut self) {
         debug_assert_ne!(self.free_head, NonNull::dangling());
 
         let mut cur = Some(self.free_head);

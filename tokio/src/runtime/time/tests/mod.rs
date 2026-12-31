@@ -40,6 +40,60 @@ fn rt(start_paused: bool) -> crate::runtime::Runtime {
         .unwrap()
 }
 
+/// `advance()` from another thread must wake a driver parked while auto-advance
+/// is inhibited. Loom never expires a park timeout, so a missing wake shows up
+/// as a deadlock.
+#[test]
+#[cfg(feature = "test-util")]
+fn advance_wakes_parked_driver() {
+    use std::time::Duration;
+
+    model(|| {
+        let rt = rt(true);
+        let clock = rt.handle().inner.driver().clock();
+        clock.inhibit_auto_advance();
+        // An absolute deadline, so the sleep still completes if the advance
+        // lands before it is registered.
+        let deadline = clock.now() + Duration::from_millis(10);
+        let handle = rt.handle().clone();
+        let advancer = thread::spawn(move || {
+            handle.block_on(crate::time::advance(Duration::from_millis(10)));
+        });
+        rt.block_on(async move { crate::time::sleep_until(deadline).await });
+        advancer.join().unwrap();
+    });
+}
+
+/// `pause()` from another thread must wake a driver that is parked on a
+/// real-time timeout, so it can auto-advance to the timer. Loom never times
+/// out a park, so a missing wake shows up as a deadlock.
+#[test]
+#[cfg(feature = "test-util")]
+fn pause_wakes_parked_driver() {
+    use std::time::Duration;
+
+    model(|| {
+        // Start paused, then resume. Pausing sets the process-wide
+        // `DID_PAUSE_CLOCK` flag, which changes how `Instant::now()` reads the
+        // clock. Starting with time running would leave the flag unset until
+        // the first execution's `pause()`, so later executions would read the
+        // clock differently and loom would reject the model.
+        let rt = rt(true);
+        let sleep = {
+            let _enter = rt.enter();
+            crate::time::resume();
+            crate::time::sleep(Duration::from_secs(1))
+        };
+        let handle = rt.handle().clone();
+        let pauser = thread::spawn(move || {
+            let _enter = handle.enter();
+            crate::time::pause();
+        });
+        rt.block_on(sleep);
+        pauser.join().unwrap();
+    });
+}
+
 #[test]
 fn single_timer() {
     model(|| {

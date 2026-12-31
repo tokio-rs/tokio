@@ -139,11 +139,11 @@ impl Decoder for LinesCodec {
                     // Found a line!
                     let newline_index = offset + self.next_index;
                     self.next_index = 0;
-                    let line = buf.split_to(newline_index + 1);
-                    let line = &line[..line.len() - 1];
-                    let line = without_carriage_return(line);
-                    let line = utf8(line)?;
-                    return Ok(Some(line.to_string()));
+                    let line = without_carriage_return(&buf[..newline_index]);
+                    let line = utf8(line).map(str::to_string);
+                    // The line is consumed even if it is not valid UTF-8.
+                    buf.advance(newline_index + 1);
+                    return Ok(Some(line?));
                 }
                 (false, None) if buf.len() > self.max_length => {
                     // Reached the maximum length without finding a

@@ -13,15 +13,16 @@ fn smoke() {
     loom::model(|| {
         let (tx, mut rx) = list::channel();
         let tx = Arc::new(tx);
+        let mut senders = Vec::new();
 
         for th in 0..NUM_TX {
             let tx = tx.clone();
 
-            thread::spawn(move || {
+            senders.push(thread::spawn(move || {
                 for i in 0..NUM_MSG {
                     tx.push((th, i));
                 }
-            });
+            }));
         }
 
         let mut next = vec![0; NUM_TX];
@@ -44,5 +45,13 @@ fn smoke() {
                 }
             }
         }
+
+        for sender in senders {
+            sender.join().unwrap();
+        }
+
+        // SAFETY: The list is drained, all senders have finished, and neither
+        // end of the list will be used again.
+        unsafe { rx.free_blocks() };
     });
 }
