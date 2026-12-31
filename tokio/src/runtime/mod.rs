@@ -363,8 +363,8 @@
 //! [`global_queue_interval`] times in a row. If the value of
 //! [`global_queue_interval`] is not explicitly set using the runtime builder,
 //! then the runtime will dynamically compute it using a heuristic that targets
-//! 10ms intervals between each check of the global queue (based on the
-//! [`worker_mean_poll_time`] metric).
+//! intervals of 200 microseconds between each check of the global queue (based
+//! on the [`worker_mean_poll_time`] metric).
 //!
 //! If both the local queue and global queue is empty, then the worker thread
 //! will attempt to steal tasks from the local queue of another worker thread.
