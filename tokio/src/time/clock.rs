@@ -192,12 +192,7 @@ cfg_test_util! {
     /// runtime.
     #[track_caller]
     pub fn resume() {
-        with_clock(|maybe_clock| {
-            let clock = match maybe_clock {
-                Some(clock) => clock,
-                None => return Err("time cannot be frozen from outside the Tokio runtime"),
-            };
-
+        change_clock(|clock| {
             let mut inner = clock.inner.lock();
 
             if inner.unfrozen.is_some() {
