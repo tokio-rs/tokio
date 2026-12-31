@@ -40,6 +40,36 @@ async fn read_to_end_retries_interrupted() {
     assert_eq!(buf, b"hello world");
 }
 
+#[tokio::test]
+async fn read_to_end_takes_few_reads() {
+    struct CountReads<'a> {
+        data: &'a [u8],
+        reads: usize,
+    }
+
+    impl AsyncRead for CountReads<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.reads += 1;
+            Pin::new(&mut self.data).poll_read(cx, buf)
+        }
+    }
+
+    let mut rd = CountReads {
+        data: &[1; 4096],
+        reads: 0,
+    };
+    let mut buf = Vec::new();
+
+    rd.read_to_end(&mut buf).await.unwrap();
+    assert_eq!(buf, [1; 4096]);
+    // 1024 bytes, the rest, and EOF.
+    assert_eq!(rd.reads, 3);
+}
+
 #[derive(Copy, Clone, Debug)]
 enum State {
     Initializing,
