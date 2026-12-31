@@ -278,21 +278,18 @@ fn send_no_rx() {
 
 #[test]
 #[should_panic]
-#[cfg(not(target_family = "wasm"))] // wasm currently doesn't support unwinding
 fn zero_capacity() {
     broadcast::channel::<()>(0);
 }
 
 #[test]
 #[should_panic]
-#[cfg(not(target_family = "wasm"))] // wasm currently doesn't support unwinding
 fn capacity_too_big() {
     broadcast::channel::<()>(1 + (usize::MAX >> 1));
 }
 
 #[test]
 #[cfg(panic = "unwind")]
-#[cfg(not(target_family = "wasm"))] // wasm currently doesn't support unwinding
 fn panic_in_clone() {
     use std::panic::{self, AssertUnwindSafe};
 
