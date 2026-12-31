@@ -470,8 +470,8 @@ impl Runtime {
     /// # }
     /// ```
     pub fn shutdown_timeout(mut self, duration: Duration) {
-        // Wakeup and shutdown all the worker threads
-        self.handle.inner.shutdown();
+        // Drop the async tasks first, as blocking tasks may be waiting on them.
+        self.shutdown_scheduler();
         self.blocking_pool.shutdown(Some(duration));
     }
 
@@ -515,10 +515,8 @@ impl Runtime {
     pub fn metrics(&self) -> crate::runtime::RuntimeMetrics {
         self.handle.metrics()
     }
-}
 
-impl Drop for Runtime {
-    fn drop(&mut self) {
+    fn shutdown_scheduler(&mut self) {
         match &mut self.scheduler {
             Scheduler::CurrentThread(current_thread) => {
                 // This ensures that tasks spawned on the current-thread
@@ -533,6 +531,12 @@ impl Drop for Runtime {
                 multi_thread.shutdown(&self.handle.inner);
             }
         }
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.shutdown_scheduler();
     }
 }
 

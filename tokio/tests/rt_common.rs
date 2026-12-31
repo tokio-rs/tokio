@@ -1078,6 +1078,25 @@ rt_test! {
         Arc::try_unwrap(runtime).unwrap().shutdown_timeout(Duration::MAX);
     }
 
+    #[cfg(not(target_os="wasi"))] // Wasi does not support threads
+    #[test]
+    fn shutdown_timeout_drops_tasks_before_waiting() {
+        let runtime = rt();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(1);
+
+        // Runs until the async task holding the sender is dropped.
+        runtime.spawn_blocking(move || rx.blocking_recv());
+        runtime.spawn(async move {
+            let _tx = tx;
+            std::future::pending::<()>().await;
+        });
+
+        let timeout = Duration::from_secs(5);
+        let now = Instant::now();
+        Arc::try_unwrap(runtime).unwrap().shutdown_timeout(timeout);
+        assert!(now.elapsed() < timeout);
+    }
+
     #[test]
     #[cfg_attr(miri, ignore)] // Miri detects leaked threads (see #7010)
     fn shutdown_wakeup_time() {
