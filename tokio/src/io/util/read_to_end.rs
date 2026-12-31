@@ -70,28 +70,39 @@ fn poll_read_to_end<V: VecU8, R: AsyncRead + ?Sized>(
     // time is 4,500 times (!) slower than this if the reader has a very small
     // amount of data to return. When the vector is full with its starting
     // capacity, we first try to read into a small buffer to see if we reached
-    // an EOF. This only happens when the starting capacity is >= NUM_BYTES, since
-    // we allocate at least NUM_BYTES each time. This avoids the unnecessary
-    // allocation that we attempt before reading into the vector.
+    // an EOF. This EOF check only happens when the starting capacity is >=
+    // NUM_BYTES, since we allocate at least NUM_BYTES each time. This avoids the
+    // unnecessary allocation that we attempt before reading into the vector.
 
     const NUM_BYTES: usize = 32;
-    let try_small_read = buf.try_small_read_first(NUM_BYTES);
+
+    // With no allocation yet, start with a larger read on the stack. That takes
+    // fewer reads (each a blocking task for `File`), and a short input still
+    // gets a small vector.
+    const FIRST_READ: usize = 1024;
+    let first_read = buf.get_read_buf().capacity() == 0;
 
     // Get a ReadBuf into the vector.
     let mut read_buf;
     let poll_result;
 
-    let n = if try_small_read {
-        // Read some bytes using a small read.
-        let mut small_buf: [MaybeUninit<u8>; NUM_BYTES] = [MaybeUninit::uninit(); NUM_BYTES];
-        let mut small_read_buf = ReadBuf::uninit(&mut small_buf);
+    let n = if first_read || buf.try_small_read_first(NUM_BYTES) {
+        let mut small_buf = [MaybeUninit::uninit(); FIRST_READ];
+        let size = if first_read { FIRST_READ } else { NUM_BYTES };
+        let mut small_read_buf = ReadBuf::uninit(&mut small_buf[..size]);
         poll_result = read.poll_read(cx, &mut small_read_buf);
         let to_write = small_read_buf.filled();
 
         // Ensure we have enough space to fill our vector with what we read.
         read_buf = buf.get_read_buf();
         if to_write.len() > read_buf.remaining() {
-            buf.reserve(NUM_BYTES);
+            buf.reserve(match to_write.len() {
+                // There is probably more to read.
+                FIRST_READ => 4 * FIRST_READ,
+                // Leave room for the next read, which may just return EOF.
+                n if first_read => (n + NUM_BYTES).next_power_of_two(),
+                _ => NUM_BYTES,
+            });
             read_buf = buf.get_read_buf();
         }
         read_buf.put_slice(to_write);
