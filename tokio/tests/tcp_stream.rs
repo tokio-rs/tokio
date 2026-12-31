@@ -439,6 +439,31 @@ async fn write_closed() {
     assert!(!ready_event.is_write_closed());
 }
 
+// Only epoll and kqueue report a new event once there is room again.
+#[tokio::test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn short_vectored_write_clears_readiness() {
+    use std::io::IoSlice;
+    use std::pin::Pin;
+    use tokio::io::AsyncWrite;
+
+    let (mut client, _server) = create_pair().await;
+    client.writable().await.unwrap();
+
+    let buf = vec![0; 1 << 20];
+    let bufs = [IoSlice::new(&buf), IoSlice::new(&buf)];
+    let mut cx = Context::from_waker(noop_waker_ref());
+
+    // Not yielding keeps the I/O driver from setting the readiness again.
+    loop {
+        let n = assert_ready_ok!(Pin::new(&mut client).poll_write_vectored(&mut cx, &bufs));
+        if n < 2 * buf.len() {
+            break;
+        }
+    }
+    assert_pending!(client.poll_write_ready(&mut cx));
+}
+
 /// Polls `fut` with a waker whose `Drop` polls readiness on `stream`, then
 /// again with a different waker.
 fn check_drop_replaced_waker(stream: &Arc<TcpStream>, fut: impl Future<Output = io::Result<()>>) {
