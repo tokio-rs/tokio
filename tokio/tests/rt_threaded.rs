@@ -765,6 +765,263 @@ fn wake_deferred_tasks_before_block_in_place() {
     assert!(is_woken);
 }
 
+// Tests for `block_in_place` when the blocking pool is at `max_blocking_threads`.
+// https://github.com/tokio-rs/tokio/issues/8962
+#[cfg(not(target_family = "wasm"))]
+mod block_in_place_full_pool {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tokio::runtime::{Handle, Runtime};
+    use tokio::sync::Barrier;
+    use tokio::task::{block_in_place, spawn_blocking};
+
+    const WORKERS: usize = 2;
+    const TASKS: usize = 8;
+
+    fn builder() -> runtime::Builder {
+        let mut builder = runtime::Builder::new_multi_thread();
+        builder
+            .worker_threads(WORKERS)
+            .max_blocking_threads(1)
+            .enable_all();
+        builder
+    }
+
+    /// Runs `f` on its own thread, so that a deadlock fails the test instead of
+    /// hanging it.
+    fn with_timeout(f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        if let Err(mpsc::RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_secs(30)) {
+            panic!("deadlocked");
+        }
+        if let Err(panic) = thread.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Spawns tasks that all have to be inside `block_in_place` at the same
+    /// time to make progress.
+    fn meet_in_block_in_place(rt: &Runtime) {
+        let barrier = Arc::new(Barrier::new(TASKS));
+        let tasks: Vec<_> = (0..TASKS)
+            .map(|_| {
+                let barrier = barrier.clone();
+                rt.spawn(async move {
+                    block_in_place(|| {
+                        Handle::current().block_on(barrier.wait());
+                    });
+                })
+            })
+            .collect();
+
+        rt.block_on(async {
+            for task in tasks {
+                task.await.unwrap();
+            }
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn worker_is_replaced() {
+        with_timeout(|| meet_in_block_in_place(&builder().build().unwrap()));
+    }
+
+    // The worker has to run even if the blocking tasks never finish, and even
+    // if other blocking tasks were queued before it.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn worker_is_replaced_with_queued_blocking_tasks() {
+        with_timeout(|| {
+            let rt = builder().build().unwrap();
+            let (tx, rx) = mpsc::channel::<()>();
+
+            let busy = rt.spawn_blocking(move || {
+                let _ = rx.recv();
+            });
+            let queued: Vec<_> = (0..TASKS).map(|_| rt.spawn_blocking(|| {})).collect();
+
+            meet_in_block_in_place(&rt);
+
+            assert!(!busy.is_finished());
+            drop(tx);
+            rt.block_on(async {
+                busy.await.unwrap();
+                for task in queued {
+                    task.await.unwrap();
+                }
+            });
+        });
+    }
+
+    // A blocking task that was queued while the pool was full still runs when
+    // the only threads left to run it come back from `block_in_place`.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn blocking_task_awaited_in_block_in_place() {
+        with_timeout(|| {
+            let rt = builder().build().unwrap();
+            let barrier = Arc::new(Barrier::new(TASKS));
+            let tasks: Vec<_> = (0..TASKS)
+                .map(|_| {
+                    let barrier = barrier.clone();
+                    rt.spawn(async move {
+                        for _ in 0..50 {
+                            block_in_place(|| {
+                                Handle::current().block_on(async {
+                                    barrier.wait().await;
+                                    spawn_blocking(|| {}).await.unwrap();
+                                });
+                            });
+                        }
+                    })
+                })
+                .collect();
+
+            rt.block_on(async {
+                for task in tasks {
+                    task.await.unwrap();
+                }
+            });
+        });
+    }
+
+    /// Counts the threads that the runtime started and stopped.
+    #[derive(Clone, Default)]
+    struct ThreadCount {
+        started: Arc<AtomicUsize>,
+        stopped: Arc<AtomicUsize>,
+    }
+
+    impl ThreadCount {
+        fn build(&self, builder: &mut runtime::Builder) -> Runtime {
+            let ThreadCount { started, stopped } = self.clone();
+            builder
+                .on_thread_start(move || {
+                    started.fetch_add(1, Ordering::SeqCst);
+                })
+                .on_thread_stop(move || {
+                    stopped.fetch_add(1, Ordering::SeqCst);
+                })
+                .build()
+                .unwrap()
+        }
+
+        fn started(&self) -> usize {
+            self.started.load(Ordering::SeqCst)
+        }
+
+        fn live(&self) -> usize {
+            // In this order, or a thread that starts and stops in between makes
+            // this underflow.
+            let stopped = self.stopped.load(Ordering::SeqCst);
+            self.started() - stopped
+        }
+    }
+
+    // The extra threads are reused by later calls, never run more blocking
+    // tasks than allowed, and are joined on shutdown.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn extra_threads_are_reused() {
+        with_timeout(|| {
+            let threads = ThreadCount::default();
+            let rt = threads.build(builder().thread_keep_alive(Duration::from_secs(3600)));
+
+            meet_in_block_in_place(&rt);
+            assert!(threads.started() >= TASKS);
+
+            let running = Arc::new(AtomicUsize::new(0));
+            let tasks: Vec<_> = (0..TASKS)
+                .map(|_| {
+                    let running = running.clone();
+                    rt.spawn_blocking(move || {
+                        assert_eq!(0, running.fetch_add(1, Ordering::SeqCst));
+                        std::thread::sleep(Duration::from_millis(5));
+                        running.fetch_sub(1, Ordering::SeqCst);
+                    })
+                })
+                .collect();
+            rt.block_on(async {
+                for task in tasks {
+                    task.await.unwrap();
+                }
+            });
+
+            let (tx, rx) = mpsc::channel::<()>();
+            let busy = rt.spawn_blocking(move || {
+                let _ = rx.recv();
+            });
+            rt.block_on(rt.spawn(async {
+                for _ in 0..1000 {
+                    block_in_place(|| {});
+                    tokio::task::yield_now().await;
+                }
+            }))
+            .unwrap();
+            drop(tx);
+            rt.block_on(busy).unwrap();
+            assert!(threads.started() < 100, "{} threads", threads.started());
+
+            drop(rt);
+            assert_eq!(0, threads.live());
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn extra_threads_exit_when_idle() {
+        with_timeout(|| {
+            let threads = ThreadCount::default();
+            let rt = threads.build(builder().thread_keep_alive(Duration::from_millis(10)));
+
+            meet_in_block_in_place(&rt);
+            assert!(threads.started() >= TASKS);
+
+            while threads.live() > WORKERS {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop(rt);
+            assert_eq!(0, threads.live());
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn shutdown_with_extra_threads() {
+        with_timeout(|| {
+            let rt = builder().build().unwrap();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let release = Arc::new(Mutex::new(()));
+            let guard = release.lock().unwrap();
+
+            for _ in 0..TASKS {
+                let entered_tx = entered_tx.clone();
+                let release = release.clone();
+                rt.spawn(async move {
+                    block_in_place(|| {
+                        entered_tx.send(()).unwrap();
+                        drop(release.lock().unwrap());
+                    });
+                });
+            }
+            for _ in 0..TASKS {
+                entered_rx.recv().unwrap();
+            }
+
+            // The extra threads are still blocked, so this has to time out.
+            let now = Instant::now();
+            rt.shutdown_timeout(Duration::from_millis(100));
+            assert!(now.elapsed() >= Duration::from_millis(100));
+            drop(guard);
+        });
+    }
+}
+
 // Testing the tuning logic is tricky as it is inherently timing based, and more
 // of a heuristic than an exact behavior. This test checks that the interval
 // changes over time based on load factors. There are no assertions, completion

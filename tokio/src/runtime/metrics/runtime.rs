@@ -251,7 +251,11 @@ impl RuntimeMetrics {
         /// Returns the number of additional threads spawned by the runtime.
         ///
         /// The number of workers is set by configuring `max_blocking_threads` on
-        /// `runtime::Builder`.
+        /// `runtime::Builder`. Calls to [`block_in_place`] can make the runtime
+        /// go over that limit, see [`max_blocking_threads`].
+        ///
+        /// [`block_in_place`]: fn@crate::task::block_in_place
+        /// [`max_blocking_threads`]: crate::runtime::Builder::max_blocking_threads
         ///
         /// # Examples
         ///
