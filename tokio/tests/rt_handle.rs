@@ -122,6 +122,31 @@ fn runtime_ids_different() {
 }
 
 #[test]
+#[cfg(feature = "time")]
+fn has_time_without_enable_time() {
+    assert!(!rt().handle().has_time());
+}
+
+#[test]
+#[cfg(feature = "time")]
+fn has_time_with_enable_time() {
+    assert!(rt_with_time().handle().has_time());
+}
+
+#[test]
+#[cfg(all(feature = "time", feature = "rt-multi-thread", not(target_os = "wasi")))]
+fn has_time_multi_thread() {
+    let rt = tokio::runtime::Builder::new_multi_thread().build().unwrap();
+    assert!(!rt.handle().has_time());
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    assert!(rt.handle().has_time());
+}
+
+#[test]
 fn spawn_blocking_after_shutdown_drops_outside_lock() {
     struct OnDrop<F: FnOnce()>(Option<F>);
 
@@ -151,6 +176,14 @@ fn spawn_blocking_after_shutdown_drops_outside_lock() {
 
 fn rt() -> Runtime {
     tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+}
+
+#[cfg(feature = "time")]
+fn rt_with_time() -> Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
         .build()
         .unwrap()
 }
