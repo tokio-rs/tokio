@@ -280,6 +280,8 @@ where
             } else if *self.as_mut().project().eof {
                 return Poll::Ready(Ok(&[]));
             } else {
+                // Drop the previous chunk so the stream can reuse its buffer.
+                *self.as_mut().project().chunk = None;
                 match self.as_mut().project().inner.poll_next(cx) {
                     Poll::Ready(Some(Ok(chunk))) => {
                         // Go around the loop in case the chunk is empty.
