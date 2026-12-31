@@ -57,6 +57,12 @@ impl<T> TryLock<T> {
             _p: PhantomData,
         })
     }
+
+    /// Returns `true` if the lock is held. It may be acquired or released at any
+    /// time after the check.
+    pub(crate) fn is_locked(&self) -> bool {
+        self.locked.load(SeqCst)
+    }
 }
 
 impl<T> Deref for LockGuard<'_, T> {

@@ -160,8 +160,8 @@ pub struct Builder {
     /// `tokio_unstable`).
     enable_eager_driver_handoff: bool,
 
-    /// Whether the last searching worker wakes another worker only if more
-    /// tasks are queued.
+    /// Whether the last searching worker that finds a task wakes another worker
+    /// only if there is something left to do for it.
     disable_speculative_wakeups: bool,
 
     /// When true, the blocking pool uses the sharded queue implementation.
@@ -505,17 +505,21 @@ impl Builder {
     /// at a time, as in a lightly loaded server with short polls, the woken
     /// worker usually finds nothing and parks again.
     ///
-    /// When this option is enabled, the last searching worker first checks the
-    /// run queues, and only wakes another worker if a task is queued. This can
-    /// reduce CPU usage and context switches.
+    /// When this option is enabled, the last searching worker first checks if a
+    /// task is queued or a new timer has to be registered, and otherwise does
+    /// not wake another worker. This can reduce CPU usage and context switches.
     ///
     /// The drawback is that a speculatively woken worker also takes over the
     /// I/O and time drivers if they are free. With this option, I/O and timer
     /// notifications are more likely to wait until a running poll completes,
     /// even though other workers are idle. It should therefore only be used if
     /// all tasks have short polls, or together with
-    /// [`enable_eager_driver_handoff`], which wakes another worker precisely
-    /// when the drivers need one.
+    /// [`enable_eager_driver_handoff`].
+    ///
+    /// If both options are enabled, the last searching worker also wakes
+    /// another worker if no worker holds the drivers. If the alternative timer
+    /// (`enable_alt_timer`) is enabled as well, it always wakes another worker,
+    /// so this option has no effect.
     ///
     /// This option only applies to multi-threaded runtimes. Attempting to use
     /// this option with any other runtime type will have no effect.

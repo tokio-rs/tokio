@@ -72,6 +72,7 @@ pub(crate) struct Config {
     pub(crate) enable_eager_driver_handoff: bool,
 
     /// If `true`, the last searching worker only wakes another worker when it
-    /// finds a task if more tasks are queued (requires `tokio_unstable`).
+    /// finds a task if there is something left to do for it (requires
+    /// `tokio_unstable`).
     pub(crate) disable_speculative_wakeups: bool,
 }
