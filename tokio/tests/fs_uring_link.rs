@@ -22,7 +22,7 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::task::JoinSet;
 use tokio_test::assert_pending;
 
-use crate::support::io_uring::uring_op_supported;
+use crate::support::io_uring::{uring_op_supported, uring_rt, EnableIoUringIfSupported};
 
 mod support {
     pub(crate) mod io_uring;
@@ -33,13 +33,14 @@ fn multi_rt(n: usize) -> Box<dyn Fn() -> Runtime> {
         Builder::new_multi_thread()
             .worker_threads(n)
             .enable_all()
+            .enable_io_uring_if_supported()
             .build()
             .unwrap()
     })
 }
 
 fn current_rt() -> Box<dyn Fn() -> Runtime> {
-    Box::new(|| Builder::new_current_thread().enable_all().build().unwrap())
+    Box::new(uring_rt)
 }
 
 fn rt_combinations() -> Vec<Box<dyn Fn() -> Runtime>> {
@@ -131,67 +132,74 @@ fn hard_link_many_files() {
     }
 }
 
-#[tokio::test]
-async fn hard_link_file() {
-    let (dir, target) = create_tmp_dir();
-    let link = dir.path().join("link");
+#[test]
+fn hard_link_file() {
+    uring_rt().block_on(async {
+        let (dir, target) = create_tmp_dir();
+        let link = dir.path().join("link");
 
-    hard_link(&target, &link).await.unwrap();
+        hard_link(&target, &link).await.unwrap();
 
-    tokio::fs::write(&target, b"Hello File!").await.unwrap();
-    assert_eq!(tokio::fs::read(&link).await.unwrap(), b"Hello File!");
+        tokio::fs::write(&target, b"Hello File!").await.unwrap();
+        assert_eq!(tokio::fs::read(&link).await.unwrap(), b"Hello File!");
+    });
 }
 
-#[tokio::test]
-async fn hard_link_existing_destination() {
-    let (dir, target) = create_tmp_dir();
-    let link = dir.path().join("link");
-    tokio::fs::write(&link, b"existing").await.unwrap();
+#[test]
+fn hard_link_existing_destination() {
+    uring_rt().block_on(async {
+        let (dir, target) = create_tmp_dir();
+        let link = dir.path().join("link");
+        tokio::fs::write(&link, b"existing").await.unwrap();
 
-    let result = hard_link(&target, &link).await;
-    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EEXIST));
-    assert_eq!(tokio::fs::read(&link).await.unwrap(), b"existing");
+        let result = hard_link(&target, &link).await;
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EEXIST));
+        assert_eq!(tokio::fs::read(&link).await.unwrap(), b"existing");
+    });
 }
 
-#[tokio::test]
-async fn hard_link_nonexistent_source() {
-    let dir = tempdir().unwrap();
-    let original = dir.path().join("nonexistent");
-    let link = dir.path().join("link");
+#[test]
+fn hard_link_nonexistent_source() {
+    uring_rt().block_on(async {
+        let dir = tempdir().unwrap();
+        let original = dir.path().join("nonexistent");
+        let link = dir.path().join("link");
 
-    let result = hard_link(&original, &link).await;
-    assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ENOENT));
+        let result = hard_link(&original, &link).await;
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ENOENT));
+    });
 }
 
 // `std::fs::hard_link` links the symlink itself on Linux, the io_uring path
 // has to do the same.
-#[tokio::test]
-async fn hard_link_does_not_follow_symlinks() {
-    let (dir, target) = create_tmp_dir();
-    let symlink = dir.path().join("symlink");
-    let link = dir.path().join("link");
-    tokio::fs::symlink(&target, &symlink).await.unwrap();
+#[test]
+fn hard_link_does_not_follow_symlinks() {
+    uring_rt().block_on(async {
+        let (dir, target) = create_tmp_dir();
+        let symlink = dir.path().join("symlink");
+        let link = dir.path().join("link");
+        tokio::fs::symlink(&target, &symlink).await.unwrap();
 
-    hard_link(&symlink, &link).await.unwrap();
+        hard_link(&symlink, &link).await.unwrap();
 
-    let symlink_metadata = tokio::fs::symlink_metadata(&symlink).await.unwrap();
-    let link_metadata = tokio::fs::symlink_metadata(&link).await.unwrap();
-    assert!(link_metadata.file_type().is_symlink());
-    assert_eq!(symlink_metadata.ino(), link_metadata.ino());
+        let symlink_metadata = tokio::fs::symlink_metadata(&symlink).await.unwrap();
+        let link_metadata = tokio::fs::symlink_metadata(&link).await.unwrap();
+        assert!(link_metadata.file_type().is_symlink());
+        assert_eq!(symlink_metadata.ino(), link_metadata.ino());
+    });
 }
 
-#[tokio::test]
-async fn hard_link_path_name_too_long() {
-    let (dir, target) = create_tmp_dir();
+#[test]
+fn hard_link_path_name_too_long() {
+    uring_rt().block_on(async {
+        let (dir, target) = create_tmp_dir();
 
-    // if the link name is above PATH_MAX (Linux is 4096 bytes), we should
-    // receive a `std::io::ErrorKind::InvalidFilename` error.
-    let long_link = dir.path().join("a".repeat(PATH_MAX as usize + 1));
-    let result = hard_link(&target, &long_link).await;
-    assert_eq!(
-        result.err().unwrap().kind(),
-        std::io::ErrorKind::InvalidFilename
-    );
+        // `io::ErrorKind::InvalidFilename` is only stable since Rust 1.87, above
+        // our MSRV, so we check the raw errno instead.
+        let long_link = dir.path().join("a".repeat(PATH_MAX as usize + 1));
+        let result = hard_link(&target, &long_link).await;
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ENAMETOOLONG));
+    });
 }
 
 #[test]
@@ -202,7 +210,7 @@ fn cancel_op_future() {
 
     let (dir, target) = create_tmp_dir();
     let link = dir.path().join("link");
-    let rt = Builder::new_current_thread().enable_all().build().unwrap();
+    let rt = uring_rt();
 
     rt.block_on(async move {
         let (tx, rx) = tokio::sync::oneshot::channel();

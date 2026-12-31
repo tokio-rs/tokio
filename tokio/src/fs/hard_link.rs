@@ -49,16 +49,10 @@ pub async fn hard_link(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io
     ))]
     {
         use crate::runtime::driver::op::Op;
+        use crate::runtime::io::uring_supports;
 
-        if let Ok(handle) = crate::runtime::Handle::try_current() {
-            if let Some(driver_handle) = handle.inner.driver().io.as_ref() {
-                if driver_handle
-                    .check_and_init(io_uring::opcode::LinkAt::CODE)
-                    .await?
-                {
-                    return Op::link(original, link)?.await;
-                }
-            }
+        if uring_supports(io_uring::opcode::LinkAt::CODE) {
+            return Op::link(original, link)?.await;
         }
     }
 
