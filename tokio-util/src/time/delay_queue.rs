@@ -52,7 +52,7 @@ use std::task::{self, ready, Poll, Waker};
 /// Items are returned ordered by their expirations. Items that are configured
 /// to expire first will be returned first. There are no ordering guarantees
 /// for items configured to expire at the same instant. Also note that delays are
-/// rounded to the closest millisecond.
+/// rounded up to the nearest millisecond.
 ///
 /// # Implementation
 ///
