@@ -151,7 +151,7 @@ impl Drop for Turn<'_> {
 
 impl CoreGuard<'_> {
     fn tick_with<R>(self, max_tasks: usize, f: impl FnOnce() -> R) -> Option<((usize, R), bool)> {
-        self.batch(max_tasks, |context, core, _| {
+        self.batch(max_tasks, true, |context, core, _| {
             let (core, out) = context.enter(core, f);
             let core = context.park_internal(core, &context.handle, Some(Duration::ZERO));
             (core, out)
@@ -164,7 +164,12 @@ impl CoreGuard<'_> {
     }
 
     fn park_and_tick(self, timeout: Option<Duration>, max_tasks: usize) -> Option<(usize, bool)> {
-        self.batch(max_tasks, |context, core, turn| {
+        // A non-zero timeout already bounded the driver's paused-clock advance
+        // to at most `timeout`; advancing again here would jump past it to the
+        // next timer deadline. `None` still runs `auto_advance` so a single
+        // unbounded park finishes timers that stop at a wheel-level boundary.
+        let auto_advance = matches!(timeout, None | Some(Duration::ZERO));
+        self.batch(max_tasks, auto_advance, |context, core, turn| {
             (turn.park(context, core, timeout), ())
         })
         .map(|((ran, ()), local)| (ran, local))
@@ -175,11 +180,16 @@ impl CoreGuard<'_> {
     fn batch<R>(
         self,
         max_tasks: usize,
+        auto_advance: bool,
         driver: impl FnOnce(&Context, Box<Core>, &mut Turn<'_>) -> (Box<Core>, R),
     ) -> Option<((usize, R), bool)> {
         self.turn(|context, core, turn| {
             let (core, out) = driver(context, core, turn);
-            let core = context.auto_advance(core, turn);
+            let core = if auto_advance {
+                context.auto_advance(core, turn)
+            } else {
+                core
+            };
             let (core, ran) = context.run_batch(core, max_tasks);
             (core, ran.map(|ran| (ran, out)))
         })

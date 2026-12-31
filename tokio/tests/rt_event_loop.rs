@@ -1368,6 +1368,19 @@ fn paused_clock_advances_in_a_park() {
     }
     assert_eq!(now(&el) - start, ms(70));
     assert!(jh.is_finished());
+
+    // A park with a non-zero timeout advances at most by that timeout,
+    // not a second time to the next timer deadline.
+    let jh = el
+        .handle()
+        .spawn(async move { tokio::time::sleep(ms(50)).await });
+    assert_eq!(el.tick(64), 1);
+    assert_eq!(el.park_and_tick(Some(ms(20)), 64), 0);
+    assert_eq!(now(&el) - start, ms(90));
+    assert!(!jh.is_finished());
+    assert_eq!(el.park_and_tick(Some(ms(30)), 64), 1);
+    assert_eq!(now(&el) - start, ms(120));
+    assert!(jh.is_finished());
 }
 
 // ===== lifecycle =====
