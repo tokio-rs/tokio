@@ -1210,10 +1210,10 @@ impl Core {
     /// Returns `true` if a worker that found a task, and just stopped searching,
     /// must wake another worker to take over the driver.
     ///
-    /// This is only used with eager driver handoff. The handoff wakes nobody if
-    /// there is a searching worker, because that worker takes the driver when it
-    /// parks. If it finds a task instead, it has to pass on the wakeup. By
-    /// default, the speculative wakeup does that.
+    /// This is only used if workers eagerly hand off the driver. That wakes
+    /// nobody if there is a searching worker, because that worker takes the
+    /// driver when it parks. If it finds a task instead, it has to pass on the
+    /// wakeup. By default, the speculative wakeup does that.
     fn should_hand_off_driver_after_search(&self, worker: &Worker) -> bool {
         if !worker.handle.shared.config.disable_speculative_wakeups {
             return false;
