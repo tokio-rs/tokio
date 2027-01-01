@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
+use std::ops::Deref;
 use std::pin::Pin;
 use std::ptr;
 use std::ptr::null_mut;
@@ -922,8 +923,21 @@ impl AsyncWrite for NamedPipeServer {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_flush(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Windows named pipes have no half-close: disconnecting the
+        // current client is the shutdown. The instance stays usable for
+        // a subsequent `connect`. Disconnecting a pipe that is not
+        // connected is not an error here.
+        match self.io.disconnect() {
+            Ok(()) => Poll::Ready(Ok(())),
+            // Disconnecting a pipe that is not connected fails with
+            // ERROR_PIPE_NOT_CONNECTED; treat it as success so shutdown
+            // is idempotent.
+            Err(e) if e.raw_os_error() == Some(windows_sys::ERROR_PIPE_NOT_CONNECTED) => {
+                Poll::Ready(Ok(()))
+            }
+            Err(e) => Poll::Ready(Err(e)),
+        }
     }
 }
 
@@ -937,6 +951,13 @@ impl AsHandle for NamedPipeServer {
     fn as_handle(&self) -> BorrowedHandle<'_> {
         unsafe { BorrowedHandle::borrow_raw(self.as_raw_handle()) }
     }
+}
+
+fn closed_err() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::BrokenPipe,
+        "named pipe client has been shut down",
+    )
 }
 
 /// A [Windows named pipe] client.
@@ -979,7 +1000,7 @@ impl AsHandle for NamedPipeServer {
 /// [Windows named pipe]: https://docs.microsoft.com/en-us/windows/win32/ipc/named-pipes
 #[derive(Debug)]
 pub struct NamedPipeClient {
-    io: PollEvented<mio_windows::NamedPipe>,
+    io: Option<PollEvented<mio_windows::NamedPipe>>,
 }
 
 impl NamedPipeClient {
@@ -1007,7 +1028,7 @@ impl NamedPipeClient {
         let named_pipe = unsafe { mio_windows::NamedPipe::from_raw_handle(handle) };
 
         Ok(Self {
-            io: PollEvented::new(named_pipe)?,
+            io: Some(PollEvented::new(named_pipe)?),
         })
     }
 
@@ -1032,7 +1053,8 @@ impl NamedPipeClient {
     /// ```
     pub fn info(&self) -> io::Result<PipeInfo> {
         // Safety: we're ensuring the lifetime of the named pipe.
-        unsafe { named_pipe_info(self.io.as_raw_handle()) }
+        let io = self.io.as_ref().ok_or_else(closed_err)?;
+        unsafe { named_pipe_info(io.as_raw_handle()) }
     }
 
     /// Waits for any of the requested ready states.
@@ -1103,7 +1125,8 @@ impl NamedPipeClient {
     /// }
     /// ```
     pub async fn ready(&self, interest: Interest) -> io::Result<Ready> {
-        let event = self.io.registration().readiness(interest).await?;
+        let io = self.io.as_ref().ok_or_else(closed_err)?;
+        let event = io.registration().readiness(interest).await?;
         Ok(event.ready)
     }
 
@@ -1185,7 +1208,10 @@ impl NamedPipeClient {
     ///
     /// [`readable`]: method@Self::readable
     pub fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.io.registration().poll_read_ready(cx).map_ok(|_| ())
+        match self.io.as_ref() {
+            Some(io) => io.registration().poll_read_ready(cx).map_ok(|_| ()),
+            None => Poll::Ready(Err(closed_err())),
+        }
     }
 
     /// Tries to read data from the pipe into the provided buffer, returning how
@@ -1253,9 +1279,9 @@ impl NamedPipeClient {
     /// }
     /// ```
     pub fn try_read(&self, buf: &mut [u8]) -> io::Result<usize> {
-        self.io
-            .registration()
-            .try_io(Interest::READABLE, || (&*self.io).read(buf))
+        let io = self.io.as_ref().ok_or_else(closed_err)?;
+        io.registration()
+            .try_io(Interest::READABLE, || io.deref().read(buf))
     }
 
     /// Tries to read data from the pipe into the provided buffers, returning
@@ -1330,9 +1356,9 @@ impl NamedPipeClient {
     /// }
     /// ```
     pub fn try_read_vectored(&self, bufs: &mut [io::IoSliceMut<'_>]) -> io::Result<usize> {
-        self.io
-            .registration()
-            .try_io(Interest::READABLE, || (&*self.io).read_vectored(bufs))
+        let io = self.io.as_ref().ok_or_else(closed_err)?;
+        io.registration()
+            .try_io(Interest::READABLE, || io.deref().read_vectored(bufs))
     }
 
     cfg_io_util! {
@@ -1395,7 +1421,8 @@ impl NamedPipeClient {
         /// }
         /// ```
         pub fn try_read_buf<B: BufMut>(&self, buf: &mut B) -> io::Result<usize> {
-            self.io.registration().try_io(Interest::READABLE, || {
+            let io = self.io.as_ref().ok_or_else(closed_err)?;
+            io.registration().try_io(Interest::READABLE, || {
                 use std::io::Read;
 
                 let dst = buf.chunk_mut();
@@ -1404,7 +1431,7 @@ impl NamedPipeClient {
 
                 // Safety: We trust `NamedPipeClient::read` to have filled up `n` bytes in the
                 // buffer.
-                let n = (&*self.io).read(dst)?;
+                let n = io.deref().read(dst)?;
 
                 unsafe {
                     buf.advance_mut(n);
@@ -1489,7 +1516,10 @@ impl NamedPipeClient {
     ///
     /// [`writable`]: method@Self::writable
     pub fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.io.registration().poll_write_ready(cx).map_ok(|_| ())
+        match self.io.as_ref() {
+            Some(io) => io.registration().poll_write_ready(cx).map_ok(|_| ()),
+            None => Poll::Ready(Err(closed_err())),
+        }
     }
 
     /// Tries to write a buffer to the pipe, returning how many bytes were
@@ -1542,9 +1572,9 @@ impl NamedPipeClient {
     /// }
     /// ```
     pub fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
-        self.io
-            .registration()
-            .try_io(Interest::WRITABLE, || (&*self.io).write(buf))
+        let io = self.io.as_ref().ok_or_else(closed_err)?;
+        io.registration()
+            .try_io(Interest::WRITABLE, || io.deref().write(buf))
     }
 
     /// Tries to write several buffers to the pipe, returning how many bytes
@@ -1603,9 +1633,9 @@ impl NamedPipeClient {
     /// }
     /// ```
     pub fn try_write_vectored(&self, buf: &[io::IoSlice<'_>]) -> io::Result<usize> {
-        self.io
-            .registration()
-            .try_io(Interest::WRITABLE, || (&*self.io).write_vectored(buf))
+        let io = self.io.as_ref().ok_or_else(closed_err)?;
+        io.registration()
+            .try_io(Interest::WRITABLE, || io.deref().write_vectored(buf))
     }
 
     /// Tries to read or write from the pipe using a user-provided IO operation.
@@ -1645,7 +1675,8 @@ impl NamedPipeClient {
         interest: Interest,
         f: impl FnOnce() -> io::Result<R>,
     ) -> io::Result<R> {
-        self.io.registration().try_io(interest, f)
+        let io = self.io.as_ref().ok_or_else(closed_err)?;
+        io.registration().try_io(interest, f)
     }
 
     /// Reads or writes from the pipe using a user-provided IO operation.
@@ -1678,7 +1709,8 @@ impl NamedPipeClient {
         interest: Interest,
         f: impl FnMut() -> io::Result<R>,
     ) -> io::Result<R> {
-        self.io.registration().async_io(interest, f).await
+        let io = self.io.as_ref().ok_or_else(closed_err)?;
+        io.registration().async_io(interest, f).await
     }
 }
 
@@ -1688,7 +1720,10 @@ impl AsyncRead for NamedPipeClient {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        unsafe { self.io.poll_read(cx, buf) }
+        match self.get_mut().io.as_mut() {
+            Some(io) => unsafe { io.poll_read(cx, buf) },
+            None => Poll::Ready(Err(closed_err())),
+        }
     }
 }
 
@@ -1698,7 +1733,10 @@ impl AsyncWrite for NamedPipeClient {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.io.poll_write(cx, buf)
+        match self.get_mut().io.as_mut() {
+            Some(io) => io.poll_write(cx, buf),
+            None => Poll::Ready(Err(closed_err())),
+        }
     }
 
     fn poll_write_vectored(
@@ -1706,7 +1744,10 @@ impl AsyncWrite for NamedPipeClient {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        self.io.poll_write_vectored(cx, bufs)
+        match self.get_mut().io.as_mut() {
+            Some(io) => io.poll_write_vectored(cx, bufs),
+            None => Poll::Ready(Err(closed_err())),
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -1717,14 +1758,20 @@ impl AsyncWrite for NamedPipeClient {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.poll_flush(cx)
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // Dropping the `PollEvented` closes the handle, so the server
+        // sees EOF. This mirrors `unix::pipe::Sender` since #8907.
+        drop(self.get_mut().io.take());
+        Poll::Ready(Ok(()))
     }
 }
 
 impl AsRawHandle for NamedPipeClient {
     fn as_raw_handle(&self) -> RawHandle {
-        self.io.as_raw_handle()
+        self.io
+            .as_ref()
+            .expect("named pipe client has been shut down")
+            .as_raw_handle()
     }
 }
 
