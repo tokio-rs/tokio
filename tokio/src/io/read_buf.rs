@@ -114,8 +114,8 @@ impl<'a> ReadBuf<'a> {
     /// `self.initialized().len()` are initialized (and so can be converted to a `&mut [u8]`).
     ///
     /// The caller of this method must ensure that these invariants are upheld. For example, if the
-    /// caller initializes some of the uninitialized section of the buffer, it must call
-    /// [`assume_init`](Self::assume_init) with the number of bytes initialized.
+    /// caller initializes bytes starting from the end of the filled region, it may call
+    /// [`assume_init`](Self::assume_init) with the number of initialized unfilled bytes.
     ///
     /// # Safety
     ///
@@ -226,12 +226,12 @@ impl<'a> ReadBuf<'a> {
 
     /// Asserts that the first `n` unfilled bytes of the buffer are initialized.
     ///
-    /// `ReadBuf` assumes that bytes are never de-initialized, so this method does nothing when called with fewer
-    /// bytes than are already known to be initialized.
+    /// `ReadBuf` assumes that bytes are never de-initialized, so this method does nothing when
+    /// `self.filled().len() + n <= self.initialized().len()`.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `n` unfilled bytes of the buffer have already been initialized.
+    /// The caller must ensure that the first `n` unfilled bytes of the buffer have already been initialized.
     #[inline]
     pub unsafe fn assume_init(&mut self, n: usize) {
         let new = self.filled + n;
