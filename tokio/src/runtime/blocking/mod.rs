@@ -5,7 +5,7 @@
 
 mod pool;
 #[allow(unused_imports)]
-pub(crate) use pool::{spawn_blocking, BlockingPool, Mandatory, Spawner};
+pub(crate) use pool::{spawn_blocking, BlockingPool, Mandatory, SpawnError, Spawner};
 
 mod sharded;
 
