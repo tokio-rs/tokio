@@ -1,6 +1,6 @@
 use crate::stream_ext::{safe_delay, Fuse};
 use crate::Stream;
-use tokio::time::{sleep, Instant, Sleep};
+use tokio::time::{sleep_until, Instant, Sleep};
 
 use core::future::Future;
 use core::pin::Pin;
@@ -9,6 +9,20 @@ use futures_core::FusedStream;
 use pin_project_lite::pin_project;
 use std::fmt;
 use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeadlineState {
+    /// A deadline is pending registration; `deadline` is either `None` or
+    /// already elapsed, so it is not registered with the time driver.
+    Deferred(Instant),
+    /// `deadline` is `Some` and registered with the time driver for the
+    /// current item.
+    Armed,
+    /// `Elapsed` has already been yielded for the current item.
+    Elapsed,
+    /// The inner stream has terminated.
+    Terminated,
+}
 
 pin_project! {
     /// Stream returned by the [`timeout`](super::StreamExt::timeout) method.
@@ -20,7 +34,7 @@ pin_project! {
         #[pin]
         deadline: Option<Sleep>,
         duration: Duration,
-        poll_deadline: bool,
+        state: DeadlineState,
     }
 }
 
@@ -30,13 +44,14 @@ pub struct Elapsed(());
 
 impl<S: Stream> Timeout<S> {
     pub(super) fn new(stream: S, duration: Duration) -> Self {
-        let deadline = sleep(duration);
+        let duration = safe_delay(duration);
+        let initial_deadline = Instant::now() + duration;
 
         Timeout {
             stream: Fuse::new(stream),
-            deadline: Some(deadline),
-            duration: safe_delay(duration),
-            poll_deadline: true,
+            deadline: None,
+            duration,
+            state: DeadlineState::Deferred(initial_deadline),
         }
     }
 }
@@ -46,30 +61,60 @@ impl<S: Stream> Stream for Timeout<S> {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut me = self.project();
-        let Some(deadline) = me.deadline.as_mut().as_pin_mut() else {
+        if *me.state == DeadlineState::Terminated {
             return Poll::Ready(None);
-        };
+        }
 
         match me.stream.poll_next(cx) {
             Poll::Ready(Some(item)) => {
-                deadline.reset(Instant::now() + *me.duration);
-                *me.poll_deadline = true;
+                let next = Instant::now() + *me.duration;
+                match *me.state {
+                    DeadlineState::Armed => {
+                        let delay = me.deadline.as_mut().as_pin_mut().unwrap();
+                        if delay.is_elapsed() {
+                            *me.state = DeadlineState::Deferred(next);
+                        } else if delay.deadline() != next {
+                            delay.reset(next);
+                        }
+                    }
+                    DeadlineState::Deferred(_) | DeadlineState::Elapsed => {
+                        *me.state = DeadlineState::Deferred(next);
+                    }
+                    DeadlineState::Terminated => unreachable!(),
+                }
                 return Poll::Ready(Some(Ok(item)));
             }
             Poll::Ready(None) => {
                 me.deadline.set(None);
+                *me.state = DeadlineState::Terminated;
                 return Poll::Ready(None);
             }
             Poll::Pending => {}
         }
 
-        if *me.poll_deadline {
-            ready!(deadline.poll(cx));
-            *me.poll_deadline = false;
-            return Poll::Ready(Some(Err(Elapsed::new())));
-        }
+        let delay = match *me.state {
+            DeadlineState::Elapsed => return Poll::Pending,
+            DeadlineState::Deferred(when) => {
+                let delay = match me.deadline.as_mut().as_pin_mut() {
+                    Some(mut delay) => {
+                        delay.as_mut().reset(when);
+                        delay
+                    }
+                    None => {
+                        me.deadline.set(Some(sleep_until(when)));
+                        me.deadline.as_mut().as_pin_mut().unwrap()
+                    }
+                };
+                *me.state = DeadlineState::Armed;
+                delay
+            }
+            DeadlineState::Armed => me.deadline.as_mut().as_pin_mut().unwrap(),
+            DeadlineState::Terminated => unreachable!(),
+        };
 
-        Poll::Pending
+        ready!(delay.poll(cx));
+        *me.state = DeadlineState::Elapsed;
+        Poll::Ready(Some(Err(Elapsed::new())))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
