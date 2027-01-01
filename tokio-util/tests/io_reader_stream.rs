@@ -67,6 +67,26 @@ async fn correct_behavior_on_errors() {
 }
 
 #[tokio::test]
+async fn interrupted_read_can_be_retried() {
+    use std::io::{ErrorKind, Result};
+    use tokio_util::io::{ReaderStream, StreamReader};
+
+    let chunks = tokio_stream::iter([
+        Result::Ok(&b"abc"[..]),
+        Err(ErrorKind::Interrupted.into()),
+        Ok(b"def"),
+    ]);
+    let mut stream = ReaderStream::new(StreamReader::new(chunks));
+
+    assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"abc");
+    let err = stream.next().await.unwrap().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::Interrupted);
+    assert!(!stream.is_terminated());
+    assert_eq!(&stream.next().await.unwrap().unwrap()[..], b"def");
+    assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
 async fn is_terminated_after_eof() {
     let mut stream = tokio_util::io::ReaderStream::new(&b"hello"[..]);
     assert!(!stream.is_terminated());

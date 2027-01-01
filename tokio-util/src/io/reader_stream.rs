@@ -13,6 +13,10 @@ pin_project! {
     /// This stream is fused. It performs the inverse operation of
     /// [`StreamReader`].
     ///
+    /// Read errors end the stream after the error is yielded, except for
+    /// [`std::io::ErrorKind::Interrupted`], which allows the caller to retry
+    /// by polling the stream again.
+    ///
     /// # Example
     ///
     /// ```
@@ -107,7 +111,9 @@ impl<R: AsyncRead> Stream for ReaderStream<R> {
         match poll_read_buf(reader, cx, &mut this.buf) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(err)) => {
-                self.project().reader.set(None);
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    self.project().reader.set(None);
+                }
                 Poll::Ready(Some(Err(err)))
             }
             Poll::Ready(Ok(0)) => {
