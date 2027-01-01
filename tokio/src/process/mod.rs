@@ -1025,6 +1025,12 @@ impl Command {
     /// > the `spawn` method should be used in combination with the
     /// > `wait_with_output` method on child.
     ///
+    /// > **Note**: this method, unlike the standard library, does not default
+    /// > stdin to [`Stdio::null`]. The child inherits the parent's stdin
+    /// > unless [`stdin`] is configured, so it can consume the parent's input
+    /// > or block while waiting for it. Call `stdin(Stdio::null())` to
+    /// > prevent this.
+    ///
     /// This method will return a future representing the collection of the
     /// child process's stdout/stderr. It will resolve to
     /// the `Output` type in the standard library, containing `stdout` and
@@ -1038,6 +1044,8 @@ impl Command {
     /// the child if [`kill_on_drop`] is set to true.
     ///
     /// [`kill_on_drop`]: fn@Self::kill_on_drop
+    /// [`stdin`]: fn@Self::stdin
+    /// [`Stdio::null`]: std::process::Stdio::null
     ///
     /// # Errors
     ///
