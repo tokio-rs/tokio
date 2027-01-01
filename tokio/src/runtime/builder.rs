@@ -14,6 +14,7 @@ use crate::runtime::blocking::BlockingPool;
 use crate::runtime::scheduler::CurrentThread;
 use std::fmt;
 use std::io;
+use std::num::NonZeroU32;
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -65,7 +66,7 @@ pub struct Builder {
     nevents_busy: Option<usize>,
 
     /// Submission queue size, or None if io_uring is disabled.
-    io_uring_entries: Option<u32>,
+    io_uring_entries: Option<NonZeroU32>,
 
     /// Whether or not to enable the time driver
     enable_time: bool,
@@ -2117,6 +2118,8 @@ cfg_time! {
 }
 
 cfg_io_uring! {
+    use crate::runtime::io::DEFAULT_RING_SIZE;
+
     impl Builder {
         /// Enables Tokio's io_uring driver with the default of 64 submission queue entries.
         ///
@@ -2139,24 +2142,44 @@ cfg_io_uring! {
         /// ```
         #[cfg_attr(docsrs, doc(cfg(feature = "io-uring")))]
         pub fn enable_io_uring(&mut self) -> &mut Self {
-            self.enable_io_uring_with_entries(crate::runtime::io::DEFAULT_RING_SIZE)
+            self.enable_io_uring_with_entries::<{ DEFAULT_RING_SIZE.get() }>()
         }
 
         /// Enables [io_uring](Self::enable_io_uring) with the requested number of
         /// submission queue entries.
         ///
-        /// The kernel rounds the queue size up to a power of two. Larger queues
-        /// may require more memory. If the kernel rejects the requested size,
-        /// [`build`](Self::build) returns an error.
+        /// `ENTRIES` must be a power of two. This is checked at compile time.
+        /// Larger queues may require more memory. If the kernel rejects the
+        /// requested size, [`build`](Self::build) returns an error.
         ///
-        /// # Panics
+        /// # Example
         ///
-        /// Panics if `entries` is zero.
+        /// ```
+        /// use tokio::runtime::Builder;
+        ///
+        /// let mut builder = Builder::new_current_thread();
+        /// builder.enable_io_uring_with_entries::<128>();
+        /// ```
+        ///
+        /// For example, both `0` and `3` fail to compile.
+        ///
+        /// ```compile_fail
+        /// tokio::runtime::Builder::new_current_thread().enable_io_uring_with_entries::<0>();
+        /// ```
+        ///
+        /// ```compile_fail
+        /// tokio::runtime::Builder::new_current_thread().enable_io_uring_with_entries::<3>();
+        /// ```
         #[cfg_attr(docsrs, doc(cfg(feature = "io-uring")))]
-        pub fn enable_io_uring_with_entries(&mut self, entries: u32) -> &mut Self {
-            assert!(entries > 0, "io_uring entries must be non-zero");
+        pub fn enable_io_uring_with_entries<const ENTRIES: u32>(&mut self) -> &mut Self {
             self.enable_io = true;
-            self.io_uring_entries = Some(entries);
+            self.io_uring_entries = const {
+                assert!(
+                    ENTRIES.is_power_of_two(),
+                    "io_uring entries must be a power of two"
+                );
+                NonZeroU32::new(ENTRIES)
+            };
             self
         }
     }

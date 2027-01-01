@@ -10,6 +10,7 @@
 use crate::runtime::park::{ParkThread, UnparkThread};
 
 use std::io;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -36,7 +37,7 @@ pub(crate) struct Handle {
 
 pub(crate) struct Cfg {
     pub(crate) enable_io: bool,
-    pub(crate) io_uring_entries: Option<u32>,
+    pub(crate) io_uring_entries: Option<NonZeroU32>,
     pub(crate) enable_time: bool,
     pub(crate) enable_pause_time: bool,
     pub(crate) start_paused: bool,
@@ -165,7 +166,7 @@ cfg_io_driver! {
         Disabled(UnparkThread),
     }
 
-    fn create_io_stack(enable_io: bool, io_uring_entries: Option<u32>, nevents: usize, nevents_busy: Option<usize>) -> io::Result<(IoStack, IoHandle, SignalHandle)> {
+    fn create_io_stack(enable_io: bool, io_uring_entries: Option<NonZeroU32>, nevents: usize, nevents_busy: Option<usize>) -> io::Result<(IoStack, IoHandle, SignalHandle)> {
         #[cfg(loom)]
         assert!(!enable_io);
 
@@ -254,7 +255,7 @@ cfg_not_io_driver! {
     #[derive(Debug)]
     pub(crate) struct IoStack(ParkThread);
 
-    fn create_io_stack(_enable_io: bool, _io_uring_entries: Option<u32>, _nevents: usize, _nevents_busy: Option<usize>) -> io::Result<(IoStack, IoHandle, SignalHandle)> {
+    fn create_io_stack(_enable_io: bool, _io_uring_entries: Option<NonZeroU32>, _nevents: usize, _nevents_busy: Option<usize>) -> io::Result<(IoStack, IoHandle, SignalHandle)> {
         let park_thread = ParkThread::new();
         let unpark_thread = park_thread.unpark();
         Ok((IoStack(park_thread), unpark_thread, Default::default()))

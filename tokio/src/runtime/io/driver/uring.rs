@@ -9,6 +9,7 @@ use crate::{io::Interest, loom::sync::Mutex};
 
 use super::{Handle, TOKEN_WAKEUP};
 
+use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::{io, mem, task::Waker};
 
@@ -34,7 +35,7 @@ use std::{io, mem, task::Waker};
 /// the depth of the queue. A queue that does fill up is not an error either:
 /// the push loop flushes to the kernel and retries, and completions are
 /// drained before the queue can overflow.
-pub(crate) const DEFAULT_RING_SIZE: u32 = 64;
+pub(crate) const DEFAULT_RING_SIZE: NonZeroU32 = NonZeroU32::new(64).unwrap();
 
 /// The io_uring setup step that failed.
 #[derive(Debug, Clone, Copy)]
@@ -140,7 +141,10 @@ impl UringContext {
     /// opcodes supported by the kernel.
     ///
     /// Any setup error is returned.
-    pub(crate) fn setup(registry: &mio::Registry, entries: u32) -> io::Result<(Self, Probe)> {
+    pub(crate) fn setup(
+        registry: &mio::Registry,
+        entries: NonZeroU32,
+    ) -> io::Result<(Self, Probe)> {
         let mut context = Self::new();
         let mut probe = Probe::new();
         context.try_init(registry, &mut probe, entries)?;
@@ -160,9 +164,9 @@ impl UringContext {
         &mut self,
         registry: &mio::Registry,
         probe: &mut Probe,
-        entries: u32,
+        entries: NonZeroU32,
     ) -> io::Result<()> {
-        let uring = IoUring::new(entries)
+        let uring = IoUring::new(entries.get())
             .map_err(|e| UringSetupError::into_io_error(SetupStep::CreateRing, e))?;
         uring
             .submitter()

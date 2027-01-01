@@ -223,25 +223,16 @@ fn assert_uring_used_or_build_fails(builder: &mut Builder, entries: u32) {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn runtime_with_enable_io_uring_requires_uring() {
-    assert_uring_used_or_build_fails(
-        Builder::new_current_thread().enable_io_uring(),
-        DEFAULT_RING_SIZE,
-    );
+    assert_uring_used_or_build_fails(Builder::new_current_thread().enable_io_uring(), 64);
 }
 
 #[test]
 #[cfg_attr(miri, ignore)]
 fn runtime_with_custom_uring_entries() {
     assert_uring_used_or_build_fails(
-        Builder::new_current_thread().enable_io_uring_with_entries(128),
+        Builder::new_current_thread().enable_io_uring_with_entries::<128>(),
         128,
     );
-}
-
-#[test]
-#[should_panic(expected = "io_uring entries must be non-zero")]
-fn zero_uring_entries() {
-    Builder::new_current_thread().enable_io_uring_with_entries(0);
 }
 
 // `enable_all` doesn't include `enable_io_uring`, so io_uring is only set up
@@ -262,7 +253,7 @@ fn runtime_with_enable_all_has_no_uring() {
 fn runtime_with_enable_all_and_enable_io_uring_requires_uring() {
     assert_uring_used_or_build_fails(
         Builder::new_current_thread().enable_all().enable_io_uring(),
-        DEFAULT_RING_SIZE,
+        64,
     );
 }
 
