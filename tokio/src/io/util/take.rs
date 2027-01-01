@@ -86,19 +86,8 @@ impl<R: AsyncRead> AsyncRead for Take<R> {
         }
 
         let me = self.project();
-        let mut b = buf.take(usize::try_from(*me.limit_).unwrap_or(usize::MAX));
-
-        let buf_ptr = b.filled().as_ptr();
-        ready!(me.inner.poll_read(cx, &mut b))?;
-        assert_eq!(b.filled().as_ptr(), buf_ptr);
-
-        let n = b.filled().len();
-
-        // We need to update the original ReadBuf
-        unsafe {
-            buf.assume_init(n);
-        }
-        buf.advance(n);
+        let limit = usize::try_from(*me.limit_).unwrap_or(usize::MAX);
+        let n = ready!(buf.poll_read_limited(limit, |b| me.inner.poll_read(cx, b)))?;
         *me.limit_ -= n as u64;
         Poll::Ready(Ok(()))
     }

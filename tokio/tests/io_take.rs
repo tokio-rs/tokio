@@ -80,3 +80,33 @@ async fn bad_reader_fails() {
 
     BadReader::new().take(10).read_buf(&mut buf).await.unwrap();
 }
+
+#[tokio::test]
+async fn take_preserves_initialization_after_short_read() {
+    struct ShortReader;
+
+    impl AsyncRead for ShortReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            assert_eq!(buf.remaining(), 4);
+            buf.initialize_unfilled()[0] = b'b';
+            buf.advance(1);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut storage = [std::mem::MaybeUninit::uninit(); 8];
+    let mut buf = ReadBuf::uninit(&mut storage);
+    buf.put_slice(b"a");
+    let mut reader = ShortReader.take(4);
+    std::future::poll_fn(|cx| Pin::new(&mut reader).poll_read(cx, &mut buf))
+        .await
+        .unwrap();
+
+    assert_eq!(buf.filled(), b"ab");
+    assert_eq!(buf.initialized().len(), 5);
+    assert_eq!(reader.limit(), 3);
+}
