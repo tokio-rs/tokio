@@ -234,6 +234,9 @@ pub(crate) struct Synced {
     /// lock, and `notify_if_work_pending` does not check for pending timers,
     /// so sharing the lock with the parking transition is what prevents a
     /// timer push from being stranded while every worker sleeps.
+    ///
+    /// The last searching worker does not park if it finds a task. If
+    /// speculative wakeups are disabled, it checks for pending timers itself.
     inject_timers: Vec<time_alt::EntryHandle>,
 }
 
@@ -674,6 +677,7 @@ impl Context {
 
         // Make sure the worker is not in the **searching** state. This enables
         // another idle worker to try to steal work.
+        let was_searching = core.is_searching;
         let notified_parked_worker = core.transition_from_searching(&self.worker);
 
         // If the setting to wake eagerly when releasing the I/O driver is
@@ -686,14 +690,18 @@ impl Context {
         // it's still holding the I/O driver, it should just go back to polling
         // the driver again, rather than trying to wake someone else spuriously.
         //
+        // If this worker was searching, a worker that released the driver may
+        // have relied on it to take over the driver, see
+        // `should_hand_off_driver_after_search`.
+        //
         // Note that this explicitly checks `cfg!(tokio_unstable)` in addition,
         // as that should result in this whole expression being eliminated at
         // compile-time when unstable features are disabled.
         if cfg!(tokio_unstable)
             && core.enable_eager_driver_handoff
-            && core.had_driver == park::HadDriver::Yes
-            && !notified_parked_worker
-        // don't do it a second time
+            && !notified_parked_worker // don't do it a second time
+            && (core.had_driver == park::HadDriver::Yes
+                || (was_searching && core.should_hand_off_driver_after_search(&self.worker)))
         {
             core.had_driver = park::HadDriver::No;
             self.worker.handle.notify_parked_local();
@@ -1199,6 +1207,33 @@ impl Core {
         worker.handle.transition_worker_from_searching()
     }
 
+    /// Returns `true` if a worker that found a task, and just stopped searching,
+    /// must wake another worker to take over the driver.
+    ///
+    /// This is only used if workers eagerly hand off the driver. That wakes
+    /// nobody if there is a searching worker, because that worker takes the
+    /// driver when it parks. If it finds a task instead, it has to pass on the
+    /// wakeup. By default, the speculative wakeup does that.
+    fn should_hand_off_driver_after_search(&self, worker: &Worker) -> bool {
+        if !worker.handle.shared.config.disable_speculative_wakeups {
+            return false;
+        }
+
+        // With the alternative timer, a worker can give up the driver and then
+        // run the task of an expired local timer without a handoff, if a late
+        // notification interrupts its park. So, a held driver does not prove
+        // that somebody will hand it off.
+        if worker.handle.timer_flavor != TimerFlavor::Traditional {
+            return true;
+        }
+
+        // This must happen after the transition out of searching. If the handoff
+        // of another worker relied on us, then its update of `Idle::state` came
+        // before ours, and we see that it released the driver. If the driver is
+        // held here, its new holder either parks again or hands it off.
+        !self.park.as_ref().expect("park missing").is_driver_held()
+    }
+
     fn has_tasks(&self) -> bool {
         self.lifo_slot.is_some() || self.run_queue.has_tasks()
     }
@@ -1436,6 +1471,13 @@ impl Handle {
         }
     }
 
+    /// Returns `true` if a remote timer has not been registered by a worker yet.
+    #[cfg(all(tokio_unstable, feature = "time"))]
+    fn has_remote_timers(&self) -> bool {
+        self.timer_flavor == TimerFlavor::Alternative
+            && !self.shared.synced.lock().inject_timers.is_empty()
+    }
+
     pub(super) fn close(&self) {
         if self.shared.inject.close() {
             self.notify_all();
@@ -1469,25 +1511,51 @@ impl Handle {
         }
     }
 
-    fn notify_if_work_pending(&self) {
+    /// Notify a parked worker if a task is waiting in a run queue.
+    ///
+    /// Returns `true` if a worker was notified, `false` otherwise.
+    fn notify_if_work_pending(&self) -> bool {
         for remote in &self.shared.remotes[..] {
             if !remote.steal.is_empty() {
-                self.notify_parked_local();
-                return;
+                return self.notify_parked_local();
             }
         }
 
         if !self.shared.inject.is_empty() {
-            self.notify_parked_local();
+            return self.notify_parked_local();
         }
+
+        false
     }
 
     /// Returns `true` if another parked worker was notified, `false` otherwise.
     fn transition_worker_from_searching(&self) -> bool {
         if self.shared.idle.transition_worker_from_searching() {
-            // We are the final searching worker. Because work was found, we
-            // need to notify another worker.
-            self.notify_parked_local()
+            // We are the final searching worker. Tasks that were scheduled and
+            // remote timers that were created while we were searching did not
+            // notify anyone, so another worker may be needed for them.
+            //
+            // Note that this explicitly checks `cfg!(tokio_unstable)` in
+            // addition, so that the check is eliminated at compile-time when
+            // unstable features are disabled.
+            if cfg!(tokio_unstable) && self.shared.config.disable_speculative_wakeups {
+                // Look for them now that we no longer count as searching.
+                //
+                // The timers are not part of `notify_if_work_pending`, because
+                // a worker that parks registers them itself. We are about to run
+                // a task instead.
+                #[cfg(all(tokio_unstable, feature = "time"))]
+                if self.has_remote_timers() {
+                    return self.notify_parked_local();
+                }
+
+                // This is the same check as when the final searching worker
+                // parks.
+                self.notify_if_work_pending()
+            } else {
+                // Notify another worker without looking.
+                self.notify_parked_local()
+            }
         } else {
             false
         }

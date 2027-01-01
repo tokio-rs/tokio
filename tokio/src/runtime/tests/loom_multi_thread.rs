@@ -345,6 +345,46 @@ mod group_d {
             done_rx.recv();
         });
     }
+
+    /// Without speculative wakeups, a task that is scheduled while the last
+    /// searching worker finds other work must still wake a worker. Each task
+    /// here blocks its worker until the other task runs too.
+    #[test]
+    #[cfg(tokio_unstable)]
+    fn no_lost_wakeup_without_speculative_wakeups() {
+        use loom::sync::{Condvar, Mutex};
+
+        loom::model(|| {
+            let pool = runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                // Set the intervals to avoid tuning logic
+                .event_interval(2)
+                // Take one task at a time from the injection queue
+                .global_queue_interval(1)
+                .disable_speculative_wakeups()
+                .build()
+                .unwrap();
+
+            let running = Arc::new((Mutex::new(0), Condvar::new()));
+
+            for _ in 0..2 {
+                let running = running.clone();
+                pool.spawn(async move {
+                    let mut count = running.0.lock().unwrap();
+                    *count += 1;
+                    running.1.notify_all();
+                    while *count < 2 {
+                        count = running.1.wait(count).unwrap();
+                    }
+                });
+            }
+
+            let mut count = running.0.lock().unwrap();
+            while *count < 2 {
+                count = running.1.wait(count).unwrap();
+            }
+        });
+    }
 }
 
 fn mk_pool(num_threads: usize) -> Runtime {

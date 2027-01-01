@@ -103,6 +103,11 @@ impl Parker {
         }
     }
 
+    /// Returns `true` if a worker currently holds the driver.
+    pub(crate) fn is_driver_held(&self) -> bool {
+        self.inner.shared.driver.is_locked()
+    }
+
     pub(crate) fn shutdown(&mut self, handle: &driver::Handle) {
         self.inner.shutdown(handle);
     }
