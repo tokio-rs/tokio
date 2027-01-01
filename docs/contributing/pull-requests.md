@@ -279,24 +279,33 @@ Lines that start with `/// #` are removed when the documentation is generated.
 
 ### Benchmarks
 
-You can run benchmarks locally for the changes you've made to the tokio codebase.
-Tokio currently uses [Criterion](https://github.com/bheisler/criterion.rs) as its benchmarking tool. To run a benchmark
-against the changes you have made, for example, you can run;
+You can run benchmarks locally for the changes you've made to the Tokio codebase.
+Tokio currently uses [Criterion](https://github.com/bheisler/criterion.rs) as its benchmarking tool. To benchmark your changes, run:
 
 ```bash
-cd benches
-
-# Run all benchmarks.
-cargo bench
-
-# Run all tests in the `benches/fs.rs` file
+# Run all tests in the `benches/fs.rs` file (recommended to avoid baseline collisions)
 cargo bench --bench fs
 
-# Run the `async_read_buf` benchmark in `benches/fs.rs` specifically.
-cargo bench async_read_buf
+# Run the `async_read_buf` benchmark in `benches/fs.rs` specifically
+cargo bench --bench fs -- async_read_buf
+
+# Run all benchmarks with isolated Criterion output directories (Linux/POSIX shells only)
+for b in benches/*.rs; do
+  name=$(basename "$b" .rs)
+  CARGO_TARGET_DIR="target/benchs/$name" cargo bench --bench "$name" -- --save-baseline main_branch
+done
 
 # After running benches, you can check the statistics under `tokio/target/criterion/`
+# (or `tokio/target/benchs/<name>/criterion/` if using isolated target directories)
 ```
+
+> **Note:** Avoid running `cargo bench` without `--bench <name>` when comparing baselines across runs. Several benchmark suites (such as `rt_current_thread` and `rt_multi_threaded`) share identical benchmark group names (e.g., `spawn_many_local`) and will overwrite each other's results in `target/criterion/`.
+
+#### Tips for consistent results
+
+* **Minimize background noise:** Close resource-heavy applications and avoid running other workloads while benchmarking.
+* **Pin benchmarks to dedicated CPU cores (Linux):** To reduce OS scheduler jitter and cross-core cache migrations, you can bind the benchmark process to specific cores using `taskset` (for example, `taskset -c 2-5 cargo bench --bench rt_multi_threaded`).
+* **Stabilize CPU frequency:** If possible, set your CPU frequency governor to `performance` (or disable turbo boost) so thermal throttling does not skew comparisons between runs.
 
 You can also refer to [Criterion] docs for additional options and details.
 
