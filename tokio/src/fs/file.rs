@@ -31,6 +31,8 @@ use crate::blocking::{spawn_blocking, spawn_mandatory_blocking};
 use std::fs::File as StdFile;
 
 cfg_io_uring! {
+    use crate::runtime::driver::op::Op;
+    use crate::runtime::io::uring_supports;
     #[cfg(not(test))]
     use crate::spawn;
 }
@@ -318,6 +320,21 @@ impl File {
         let mut inner = self.inner.lock().await;
         inner.complete_inflight().await;
 
+        #[cfg(all(
+            tokio_unstable,
+            feature = "io-uring",
+            feature = "rt",
+            feature = "fs",
+            target_os = "linux",
+        ))]
+        if uring_supports(io_uring::opcode::Fsync::CODE) {
+            let std = self.std.clone();
+
+            if uring_sync_all(std).await.is_ok() {
+                return Ok(());
+            }
+        }
+
         let std = self.std.clone();
         asyncify(move || std.sync_all()).await
     }
@@ -352,6 +369,21 @@ impl File {
     pub async fn sync_data(&self) -> io::Result<()> {
         let mut inner = self.inner.lock().await;
         inner.complete_inflight().await;
+
+        #[cfg(all(
+            tokio_unstable,
+            feature = "io-uring",
+            feature = "rt",
+            feature = "fs",
+            target_os = "linux",
+        ))]
+        if uring_supports(io_uring::opcode::Fsync::CODE) {
+            let std = self.std.clone();
+
+            if uring_sync_data(std).await.is_ok() {
+                return Ok(());
+            }
+        }
 
         let std = self.std.clone();
         asyncify(move || std.sync_data()).await
@@ -649,6 +681,33 @@ impl File {
     pub fn max_buf_size(&self) -> usize {
         self.max_buf_size
     }
+}
+
+cfg_io_uring! {
+        /// Flushes the data and metadata of the file to disk with io_uring.
+        ///
+        /// Returns `false`, without flushing, if the runtime can't use io_uring
+        /// for it.
+        async fn uring_sync_all(fd: Arc<StdFile>) -> io::Result<bool> {
+            // The op owns a handle to the file, as the driver keeps it until
+            // the kernel is done with the descriptor, even if this future is
+            // dropped first.
+            let _ = Op::sync_all(fd).await?;
+
+            Ok(())
+        }
+
+        /// Flushes the data of the file to disk with io_uring, and only the
+        /// metadata needed to read it back.
+        ///
+        /// Returns `false`, without flushing, if the runtime can't use io_uring
+        /// for it.
+        async fn uring_sync_data(fd: Arc<StdFile>) -> io::Result<bool> {
+            let _ = Op::sync_data(fd).await?;
+
+            Ok(true)
+        }
+
 }
 
 impl AsyncRead for File {
