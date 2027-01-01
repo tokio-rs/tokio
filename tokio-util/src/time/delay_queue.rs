@@ -1176,7 +1176,11 @@ impl<T> DelayQueue<T> {
             // We poll the wheel to get the next value out before finding the next deadline.
             let wheel_idx = self.wheel.poll(self.wheel_now, &mut self.slab);
 
-            self.delay = self.next_deadline().map(|when| Box::pin(sleep_until(when)));
+            match (self.next_deadline(), &mut self.delay) {
+                (None, _) => self.delay = None,
+                (Some(deadline), Some(delay)) => delay.set(sleep_until(deadline)),
+                (Some(deadline), None) => self.delay = Some(Box::pin(sleep_until(deadline))),
+            }
 
             if let Some(idx) = wheel_idx {
                 return Poll::Ready(Some(idx));
