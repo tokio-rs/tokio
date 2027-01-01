@@ -32,6 +32,7 @@ use std::fs::File as StdFile;
 
 cfg_io_uring! {
     use crate::runtime::driver::op::Op;
+    use crate::runtime::io::uring_supports;
     #[cfg(not(test))]
     use crate::spawn;
 }
@@ -326,8 +327,12 @@ impl File {
             feature = "fs",
             target_os = "linux",
         ))]
-        if self.uring_sync_all().await? {
-            return Ok(());
+        if uring_supports(io_uring::opcode::Fsync::CODE) {
+            let std = self.std.clone();
+
+            if uring_sync_all(std).await.is_ok() {
+                return Ok(());
+            }
         }
 
         let std = self.std.clone();
@@ -372,8 +377,12 @@ impl File {
             feature = "fs",
             target_os = "linux",
         ))]
-        if self.uring_sync_data().await? {
-            return Ok(());
+        if uring_supports(io_uring::opcode::Fsync::CODE) {
+            let std = self.std.clone();
+
+            if uring_sync_data(std).await.is_ok() {
+                return Ok(());
+            }
         }
 
         let std = self.std.clone();
@@ -675,21 +684,17 @@ impl File {
 }
 
 cfg_io_uring! {
-    impl File {
         /// Flushes the data and metadata of the file to disk with io_uring.
         ///
         /// Returns `false`, without flushing, if the runtime can't use io_uring
         /// for it.
-        async fn uring_sync_all(&self) -> io::Result<bool> {
-            if !uring_fsync_supported().await? {
-                return Ok(false);
-            }
-
+        async fn uring_sync_all(fd: Arc<StdFile>) -> io::Result<bool> {
             // The op owns a handle to the file, as the driver keeps it until
             // the kernel is done with the descriptor, even if this future is
             // dropped first.
-            Op::sync_all(self.std.clone()).await?;
-            Ok(true)
+            let _ = Op::sync_all(fd).await?;
+
+            Ok(())
         }
 
         /// Flushes the data of the file to disk with io_uring, and only the
@@ -697,28 +702,12 @@ cfg_io_uring! {
         ///
         /// Returns `false`, without flushing, if the runtime can't use io_uring
         /// for it.
-        async fn uring_sync_data(&self) -> io::Result<bool> {
-            if !uring_fsync_supported().await? {
-                return Ok(false);
-            }
+        async fn uring_sync_data(fd: Arc<StdFile>) -> io::Result<bool> {
+            let _ = Op::sync_data(fd).await?;
 
-            Op::sync_data(self.std.clone()).await?;
             Ok(true)
         }
-    }
 
-    /// Returns `true` if the current runtime can flush files with io_uring.
-    async fn uring_fsync_supported() -> io::Result<bool> {
-        let Ok(handle) = crate::runtime::Handle::try_current() else {
-            return Ok(false);
-        };
-        let Some(driver_handle) = handle.inner.driver().io.as_ref() else {
-            return Ok(false);
-        };
-        driver_handle
-            .check_and_init(io_uring::opcode::Fsync::CODE)
-            .await
-    }
 }
 
 impl AsyncRead for File {
