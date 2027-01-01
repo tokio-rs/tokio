@@ -5,7 +5,7 @@ cfg_signal_internal_and_unix! {
 cfg_io_uring! {
     mod uring;
     use uring::UringContext;
-    pub(crate) use uring::{uring_supports, RegisterResult};
+    pub(crate) use uring::{uring_supports, RegisterResult, DEFAULT_RING_SIZE};
 }
 
 use crate::io::interest::Interest;
@@ -21,6 +21,7 @@ use crate::loom::sync::Arc;
 use mio::event::Source;
 use std::fmt;
 use std::io;
+use std::num::NonZeroU32;
 #[cfg(tokio_unstable)]
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
@@ -436,9 +437,11 @@ impl Handle {
     /// opcodes supported by the kernel.
     ///
     /// Called once, right after the driver is created, when the runtime is
-    /// built with `enable_io_uring`. Any setup error is returned, and nothing
+    /// built with io_uring enabled. Any setup error is returned, and nothing
     /// is stored. Without io_uring compiled in, this does nothing.
-    pub(crate) fn setup_uring(&mut self) -> io::Result<()> {
+    pub(crate) fn setup_uring(&mut self, entries: NonZeroU32) -> io::Result<()> {
+        debug_assert!(entries.is_power_of_two());
+
         #[cfg(all(
             tokio_unstable,
             feature = "io-uring",
@@ -451,7 +454,7 @@ impl Handle {
                 self.uring_probe.is_none(),
                 "io_uring is already set up for this driver"
             );
-            let (context, probe) = UringContext::setup(&self.registry)?;
+            let (context, probe) = UringContext::setup(&self.registry, entries)?;
             self.uring_context = Mutex::new(context);
             self.uring_probe = Some(probe);
         }

@@ -14,6 +14,7 @@ use crate::runtime::blocking::BlockingPool;
 use crate::runtime::scheduler::CurrentThread;
 use std::fmt;
 use std::io;
+use std::num::NonZeroU32;
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -64,8 +65,8 @@ pub struct Builder {
     nevents: usize,
     nevents_busy: Option<usize>,
 
-    /// Whether or not to set up io_uring in the I/O driver
-    enable_io_uring: bool,
+    /// Submission queue size, or None if io_uring is disabled.
+    io_uring_entries: Option<NonZeroU32>,
 
     /// Whether or not to enable the time driver
     enable_time: bool,
@@ -319,7 +320,7 @@ impl Builder {
             nevents_busy: None,
 
             // io_uring defaults to "off"
-            enable_io_uring: false,
+            io_uring_entries: None,
 
             // Time defaults to "off"
             enable_time: false,
@@ -1354,7 +1355,7 @@ impl Builder {
                 Kind::MultiThread => false,
             },
             enable_io: self.enable_io,
-            enable_io_uring: self.enable_io_uring,
+            io_uring_entries: self.io_uring_entries,
             enable_time: self.enable_time,
             start_paused: self.start_paused,
             nevents: self.nevents,
@@ -2117,10 +2118,13 @@ cfg_time! {
 }
 
 cfg_io_uring! {
+    use crate::runtime::io::DEFAULT_RING_SIZE;
+
     impl Builder {
-        /// Enables the tokio's io_uring driver.
+        /// Enables Tokio's io_uring driver with the default of 64 submission queue entries.
         ///
-        /// This also enables the I/O driver.
+        /// This also enables the I/O driver. To specify the queue size, use
+        /// [`enable_io_uring_with_entries`](Self::enable_io_uring_with_entries).
         ///
         /// io_uring is set up when the runtime is built. If it can't be set up,
         /// an error is returned describing the cause, such as
@@ -2138,8 +2142,44 @@ cfg_io_uring! {
         /// ```
         #[cfg_attr(docsrs, doc(cfg(feature = "io-uring")))]
         pub fn enable_io_uring(&mut self) -> &mut Self {
+            self.enable_io_uring_with_entries::<{ DEFAULT_RING_SIZE.get() }>()
+        }
+
+        /// Enables [io_uring](Self::enable_io_uring) with the requested number of
+        /// submission queue entries.
+        ///
+        /// `ENTRIES` must be a power of two. This is checked at compile time.
+        /// Larger queues may require more memory. If the kernel rejects the
+        /// requested size, [`build`](Self::build) returns an error.
+        ///
+        /// # Example
+        ///
+        /// ```
+        /// use tokio::runtime::Builder;
+        ///
+        /// let mut builder = Builder::new_current_thread();
+        /// builder.enable_io_uring_with_entries::<128>();
+        /// ```
+        ///
+        /// For example, both `0` and `3` fail to compile.
+        ///
+        /// ```compile_fail
+        /// tokio::runtime::Builder::new_current_thread().enable_io_uring_with_entries::<0>();
+        /// ```
+        ///
+        /// ```compile_fail
+        /// tokio::runtime::Builder::new_current_thread().enable_io_uring_with_entries::<3>();
+        /// ```
+        #[cfg_attr(docsrs, doc(cfg(feature = "io-uring")))]
+        pub fn enable_io_uring_with_entries<const ENTRIES: u32>(&mut self) -> &mut Self {
             self.enable_io = true;
-            self.enable_io_uring = true;
+            self.io_uring_entries = const {
+                assert!(
+                    ENTRIES.is_power_of_two(),
+                    "io_uring entries must be a power of two"
+                );
+                NonZeroU32::new(ENTRIES)
+            };
             self
         }
     }
