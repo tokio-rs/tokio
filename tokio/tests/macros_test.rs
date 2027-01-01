@@ -93,6 +93,56 @@ pub mod issue_5243 {
     );
 }
 
+// https://github.com/tokio-rs/tokio/issues/5518
+pub mod issue_5518 {
+    use std::panic::Location;
+
+    /// Stands in for the `tokio` crate to observe the spans of the generated code.
+    mod fake_tokio {
+        pub mod runtime {
+            use std::future::Future;
+            use std::panic::Location;
+
+            pub struct Builder(&'static Location<'static>);
+
+            impl Builder {
+                #[track_caller]
+                pub fn new_multi_thread() -> Self {
+                    Self(Location::caller())
+                }
+
+                pub fn enable_all(self) -> Self {
+                    self
+                }
+
+                pub fn build(self) -> Option<Self> {
+                    Some(self)
+                }
+
+                #[track_caller]
+                pub fn block_on<F: Future>(self, _: F) -> [&'static Location<'static>; 2] {
+                    [self.0, Location::caller()]
+                }
+            }
+        }
+    }
+
+    const ATTRIBUTE_LINE: u32 = line!() + 2;
+
+    #[tokio::main(crate = "self::fake_tokio")]
+    async fn generated_code_locations() -> [&'static Location<'static>; 2] {
+        std::future::pending().await
+    }
+
+    #[test]
+    fn generated_code_does_not_use_span_of_last_statement() {
+        for location in generated_code_locations() {
+            assert_eq!(location.file(), file!());
+            assert_eq!(location.line(), ATTRIBUTE_LINE, "{location}");
+        }
+    }
+}
+
 #[tokio::test(name = "a valid runtime name")]
 async fn test_macro_should_handle_the_name_if_provided() {
     let handle = tokio::runtime::Handle::current();

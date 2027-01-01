@@ -454,46 +454,41 @@ fn parse_knobs(mut input: ItemFn, is_test: bool, config: FinalConfig) -> TokenSt
     };
 
     let crate_path = config.crate_name.map_or_else(
-        || {
-            Ident::new("tokio", Span::call_site().located_at(last_stmt_start_span))
-                .into_token_stream()
-        },
+        || Ident::new("tokio", Span::call_site()).into_token_stream(),
         ToTokens::into_token_stream,
     );
 
-    let use_builder = quote_spanned! {Span::call_site().located_at(last_stmt_start_span)=>
+    let use_builder = quote! {
         use #crate_path::runtime::Builder;
     };
 
     let mut rt = match config.flavor {
-        RuntimeFlavor::CurrentThread | RuntimeFlavor::Local => {
-            quote_spanned! {last_stmt_start_span=>
-                Builder::new_current_thread()
-            }
-        }
-        RuntimeFlavor::Threaded => quote_spanned! {last_stmt_start_span=>
+        RuntimeFlavor::CurrentThread | RuntimeFlavor::Local => quote! {
+            Builder::new_current_thread()
+        },
+        RuntimeFlavor::Threaded => quote! {
             Builder::new_multi_thread()
         },
     };
 
     let build = if let RuntimeFlavor::Local = config.flavor {
-        quote_spanned! {last_stmt_start_span=> build_local(Default::default())}
+        quote! { build_local(Default::default()) }
     } else {
-        quote_spanned! {last_stmt_start_span=> build()}
+        quote! { build() }
     };
 
     if let Some(v) = config.worker_threads {
-        rt = quote_spanned! {last_stmt_start_span=> #rt.worker_threads(#v) };
+        rt = quote! { #rt.worker_threads(#v) };
     }
     if let Some(v) = config.start_paused {
-        rt = quote_spanned! {last_stmt_start_span=> #rt.start_paused(#v) };
+        rt = quote! { #rt.start_paused(#v) };
     }
     if let Some(v) = config.unhandled_panic {
         let unhandled_panic = v.into_tokens(&crate_path);
-        rt = quote_spanned! {last_stmt_start_span=> #rt.unhandled_panic(#unhandled_panic) };
+        rt = quote! { #rt.unhandled_panic(#unhandled_panic) };
     }
     if let Some(v) = config.name {
-        rt = quote_spanned! {last_stmt_start_span=> #rt.name(#v) };
+        rt = quote! { #rt.name(#v) };
     }
 
     let generated_attrs = if is_test {
@@ -504,21 +499,23 @@ fn parse_knobs(mut input: ItemFn, is_test: bool, config: FinalConfig) -> TokenSt
         quote! {}
     };
 
+    // Only keywords and punctuation may use the span of the last statement.
+    // Otherwise, IDEs resolve the user's code to the identifiers generated here.
+    let rt = quote! { #rt.enable_all().#build.expect("Failed building the Runtime") };
+    let rt = quote_spanned! {last_stmt_start_span=> (#rt) };
+    let allow = quote! {
+        #[allow(clippy::expect_used, clippy::diverging_sub_expression, clippy::needless_return, clippy::unwrap_in_result)]
+    };
+    let block_on = quote! { block_on };
     let body_ident = quote! { body };
     // This explicit `return` is intentional. See tokio-rs/tokio#4636
     let last_block = quote_spanned! {last_stmt_end_span=>
-
-        #[allow(clippy::expect_used, clippy::diverging_sub_expression, clippy::needless_return, clippy::unwrap_in_result)]
+        #allow
         {
             #use_builder
 
-            return #rt
-                .enable_all()
-                .#build
-                .expect("Failed building the Runtime")
-                .block_on(#body_ident);
+            return #rt.#block_on(#body_ident);
         }
-
     };
 
     let body = input.body();
