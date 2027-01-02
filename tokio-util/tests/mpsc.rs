@@ -31,6 +31,15 @@ async fn simple() {
 }
 
 #[tokio::test]
+#[should_panic(expected = "`send_item` called without first calling `poll_reserve`")]
+async fn send_item_after_close_panics() {
+    let (send, _recv) = channel::<i32>(1);
+    let mut send = PollSender::new(send);
+    send.close();
+    let _ = send.send_item(42);
+}
+
+#[tokio::test]
 async fn simple_ref() {
     let v = [1, 2, 3i32];
 
