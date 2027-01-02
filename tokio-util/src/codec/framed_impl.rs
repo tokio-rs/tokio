@@ -276,9 +276,42 @@ where
         Ok(())
     }
 
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        use crate::util::poll_write_buf;
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         trace!("flushing framed transport");
+
+        ready!(self.as_mut().poll_drain_buffer(cx))?;
+
+        // Try flushing the underlying IO
+        ready!(self.project().inner.poll_flush(cx))?;
+
+        trace!("framed transport flushed");
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        // Drain any buffered frame bytes, then shut the inner writer down
+        // directly. `poll_shutdown` already implies a flush, and flushing
+        // first would break writers that reject a flush once shutdown has
+        // begun: a `Pending` shutdown could then never be polled to
+        // completion. Once the buffer is empty, re-polling `poll_close`
+        // goes straight to `poll_shutdown` again.
+        ready!(self.as_mut().poll_drain_buffer(cx))?;
+        ready!(self.project().inner.poll_shutdown(cx))?;
+
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<T, U, W> FramedImpl<T, U, W>
+where
+    T: AsyncWrite,
+    W: BorrowMut<WriteFrame>,
+{
+    /// Write out all buffered frame bytes to the inner writer, without
+    /// flushing it.
+    fn poll_drain_buffer(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        use crate::util::poll_write_buf;
+
         let mut pinned = self.project();
 
         while !pinned.state.borrow_mut().buffer.is_empty() {
@@ -292,21 +325,9 @@ where
                     io::ErrorKind::WriteZero,
                     "failed to \
                      write frame to transport",
-                )
-                .into()));
+                )));
             }
         }
-
-        // Try flushing the underlying IO
-        ready!(pinned.inner.poll_flush(cx))?;
-
-        trace!("framed transport flushed");
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        ready!(self.as_mut().poll_flush(cx))?;
-        ready!(self.project().inner.poll_shutdown(cx))?;
 
         Poll::Ready(Ok(()))
     }
