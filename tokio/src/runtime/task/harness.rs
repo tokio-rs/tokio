@@ -211,6 +211,8 @@ where
                 let header_ptr = self.header_ptr();
                 let waker_ref = waker_ref::<S>(&header_ptr);
                 let cx = Context::from_waker(&waker_ref);
+                #[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
+                let _poll_guard = crate::runtime::context::enter_poll(&waker_ref);
                 let res = poll_future(self.core(), cx);
 
                 if res == Poll::Ready(()) {

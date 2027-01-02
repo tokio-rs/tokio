@@ -929,6 +929,8 @@ impl CoreGuard<'_> {
         let ret = self.enter(|mut core, context| {
             let waker = Handle::waker_ref(&context.handle);
             let mut cx = std::task::Context::from_waker(&waker);
+            #[cfg(all(target_os = "wasi", not(any(target_env = "p1", target_env = "p2"))))]
+            let _poll_guard = crate::runtime::context::enter_poll(&waker);
 
             core.metrics.start_processing_scheduled_tasks();
 
