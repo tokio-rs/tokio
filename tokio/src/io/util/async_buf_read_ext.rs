@@ -26,6 +26,12 @@ cfg_io_util! {
         ///
         /// If this function returns `Ok(0)`, the stream has reached EOF.
         ///
+        /// This method does not limit the number of bytes appended to `buf`.
+        /// If the input never reaches `byte` or EOF, the buffer can grow without
+        /// bound. Use [`AsyncReadExt::take`](crate::io::AsyncReadExt::take) to
+        /// limit the number of bytes read. Reaching the limit acts like EOF,
+        /// so check for the delimiter if you need a complete record.
+        ///
         /// # Errors
         ///
         /// This function will ignore all instances of [`ErrorKind::Interrupted`] and
@@ -117,6 +123,12 @@ cfg_io_util! {
         /// If successful, this function will return the total number of bytes read.
         ///
         /// If this function returns `Ok(0)`, the stream has reached EOF.
+        ///
+        /// There is no limit on the length of a line. If the input never
+        /// reaches a newline or EOF, the buffer can grow without bound. Use
+        /// [`AsyncReadExt::take`](crate::io::AsyncReadExt::take) to limit the
+        /// number of bytes read. The limit can fall within a UTF-8 character,
+        /// in which case this method returns an error.
         ///
         /// # Errors
         ///
@@ -217,6 +229,11 @@ cfg_io_util! {
         /// [`Option`]: core::option::Option
         /// [`Vec<u8>`]: std::vec::Vec
         ///
+        /// Each segment is buffered until the delimiter or EOF, with no size
+        /// limit. Applying [`AsyncReadExt::take`](crate::io::AsyncReadExt::take)
+        /// before `split` limits the total bytes read across all segments.
+        /// The last segment may be incomplete.
+        ///
         /// # Errors
         ///
         /// Each item of the stream has the same error semantics as
@@ -313,6 +330,11 @@ cfg_io_util! {
         /// [`io::Result`]: std::io::Result
         /// [`Option`]: core::option::Option
         /// [`String`]: String
+        ///
+        /// Each line is buffered until a newline or EOF, with no size limit.
+        /// Applying [`AsyncReadExt::take`](crate::io::AsyncReadExt::take) before
+        /// `lines` limits the total bytes read across all lines. The last line
+        /// may be incomplete.
         ///
         /// # Errors
         ///
