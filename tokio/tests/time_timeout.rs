@@ -84,6 +84,35 @@ async fn future_and_timeout_in_future() {
     assert_ready_ok!(fut.poll()).unwrap();
 }
 
+#[tokio::test(start_paused = true)]
+async fn reset_extends_deadline() {
+    let start = Instant::now();
+    let mut fut = task::spawn(timeout_at(start + ms(100), pending::<()>()));
+    assert_pending!(fut.poll());
+
+    fut.enter(|_, timeout| timeout.reset(start + ms(200)));
+
+    time::advance(ms(101)).await;
+    assert_pending!(fut.poll());
+
+    time::advance(ms(100)).await;
+    assert!(fut.is_woken());
+    assert_ready_err!(fut.poll());
+}
+
+#[tokio::test(start_paused = true)]
+async fn reset_shortens_deadline() {
+    let start = Instant::now();
+    let mut fut = task::spawn(timeout(ms(200), pending::<()>()));
+    assert_pending!(fut.poll());
+
+    fut.enter(|_, timeout| timeout.reset(start + ms(100)));
+
+    time::advance(ms(101)).await;
+    assert!(fut.is_woken());
+    assert_ready_err!(fut.poll());
+}
+
 #[tokio::test]
 async fn very_large_timeout() {
     time::pause();
