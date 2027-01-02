@@ -44,13 +44,12 @@ pub(crate) struct Wheel<T> {
 /// precision of 1 millisecond.
 const NUM_LEVELS: usize = 6;
 
-/// The maximum duration of a delay
+/// The range covered by one rotation of the top level
 const MAX_DURATION: u64 = (1 << (6 * NUM_LEVELS)) - 1;
 
 #[derive(Debug)]
 pub(crate) enum InsertError {
     Elapsed,
-    Invalid,
 }
 
 impl<T> Wheel<T>
@@ -89,8 +88,6 @@ where
     /// `Err(Elapsed)` indicates that `when` represents an instant that has
     /// already passed. In this case, the caller should fire the timeout
     /// immediately.
-    ///
-    /// `Err(Invalid)` indicates an invalid `when` argument has been supplied.
     pub(crate) fn insert(
         &mut self,
         when: u64,
@@ -99,8 +96,6 @@ where
     ) -> Result<(), (T::Owned, InsertError)> {
         if when <= self.elapsed {
             return Err((item, InsertError::Elapsed));
-        } else if when - self.elapsed > MAX_DURATION {
-            return Err((item, InsertError::Invalid));
         }
 
         // Get the level at which the entry should be stored
@@ -141,8 +136,17 @@ where
 
     /// Next key that will expire
     pub(crate) fn peek(&self, store: &T::Store) -> Option<T::Owned> {
-        self.next_expiration()
-            .and_then(|expiration| self.peek_entry(&expiration, store))
+        let expiration = self.next_expiration()?;
+        let level = &self.levels[expiration.level];
+
+        if expiration.level == NUM_LEVELS - 1 {
+            // A top-level slot can hold entries that are more than a rotation
+            // away, so the slot that is processed next does not necessarily
+            // hold the entry that expires next.
+            level.peek_earliest_entry(store)
+        } else {
+            level.peek_entry_slot(expiration.slot, store)
+        }
     }
 
     /// Advances the timer up to the instant represented by `now`.
@@ -208,6 +212,8 @@ where
         expiration: &Expiration,
         store: &mut T::Store,
     ) -> Option<T::Owned> {
+        let mut later = T::default();
+
         while let Some(item) = self.pop_entry(expiration, store) {
             if expiration.level == 0 {
                 debug_assert_eq!(T::when(item.borrow(), store), expiration.deadline);
@@ -216,10 +222,25 @@ where
             } else {
                 let when = T::when(item.borrow(), store);
 
+                if when - expiration.deadline > MAX_DURATION {
+                    // Only the top level holds entries that are more than a
+                    // rotation away. They stay in this slot, so set them aside
+                    // until it is empty.
+                    later.push(item, store);
+                    continue;
+                }
+
                 let next_level = expiration.level - 1;
 
                 self.levels[next_level].add_entry(when, item, store);
             }
+        }
+
+        // Popping them again puts them back in the order they were in.
+        while let Some(item) = later.pop(store) {
+            let when = T::when(item.borrow(), store);
+
+            self.levels[expiration.level].add_entry(when, item, store);
         }
 
         None
@@ -240,10 +261,6 @@ where
 
     fn pop_entry(&mut self, expiration: &Expiration, store: &mut T::Store) -> Option<T::Owned> {
         self.levels[expiration.level].pop_entry_slot(expiration.slot, store)
-    }
-
-    fn peek_entry(&self, expiration: &Expiration, store: &T::Store) -> Option<T::Owned> {
-        self.levels[expiration.level].peek_entry_slot(expiration.slot, store)
     }
 
     fn level_for(&self, when: u64) -> usize {
