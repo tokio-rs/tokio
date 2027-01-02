@@ -721,3 +721,62 @@ async fn buf_writer_seek_preserves_state_on_pre_seek_poll_complete_pending() {
     assert_eq!(w.get_ref().seek_calls, vec![SeekFrom::Start(2)]);
     assert_eq!(w.stream_position().await.unwrap(), 2);
 }
+
+#[tokio::test]
+async fn buf_writer_buffer_excludes_already_written_bytes_while_flush_pending() {
+    struct PartialThenPending {
+        written: Vec<u8>,
+        pending: bool,
+    }
+
+    impl AsyncWrite for PartialThenPending {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if self.pending {
+                self.pending = false;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            } else {
+                let n = cmp::min(buf.len(), 2);
+                self.written.extend_from_slice(&buf[..n]);
+                self.pending = true;
+                Poll::Ready(Ok(n))
+            }
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let mut writer = BufWriter::with_capacity(
+        8,
+        PartialThenPending {
+            written: Vec::new(),
+            pending: false,
+        },
+    );
+
+    writer.write_all(b"abcdef").await.unwrap();
+    assert_eq!(writer.buffer(), b"abcdef");
+
+    // Poll flush once: inner writes b"ab", then returns Poll::Pending.
+    {
+        let mut flush = spawn(writer.flush());
+        assert_pending!(flush.poll());
+    }
+
+    assert_eq!(writer.get_ref().written, b"ab");
+    assert_eq!(writer.buffer(), b"cdef");
+
+    writer.flush().await.unwrap();
+    assert_eq!(writer.get_ref().written, b"abcdef");
+    assert_eq!(writer.buffer(), b"");
+}

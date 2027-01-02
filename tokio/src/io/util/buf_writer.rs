@@ -112,7 +112,7 @@ impl<W: AsyncWrite> BufWriter<W> {
 
     /// Returns a reference to the internally buffered data.
     pub fn buffer(&self) -> &[u8] {
-        &self.buf
+        &self.buf[self.written..]
     }
 }
 
