@@ -646,14 +646,22 @@ impl Encoder<&[u8]> for LengthDelimitedCodec {
             )
         })?;
 
+        let n = n as u64;
+        if n > self.builder.max_length_field_value() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "provided length would overflow after adjustment",
+            ));
+        }
+
         // Reserve capacity in the destination buffer to fit the frame and
         // length field.
         dst.reserve(self.builder.length_field_len + data.len());
 
         if self.builder.length_field_is_big_endian {
-            dst.put_uint(n as u64, self.builder.length_field_len);
+            dst.put_uint(n, self.builder.length_field_len);
         } else {
-            dst.put_uint_le(n as u64, self.builder.length_field_len);
+            dst.put_uint_le(n, self.builder.length_field_len);
         }
 
         // Write the frame to the buffer

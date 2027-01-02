@@ -779,6 +779,40 @@ fn encode_min_length_adjustment() {
     );
 }
 
+#[test]
+fn encode_adjusted_length_exceeding_length_field_returns_error() {
+    for (field_len, adjustment) in [(1, -256), (2, -65_536)] {
+        for big_endian in [true, false] {
+            let mut builder = length_delimited::Builder::new();
+            builder
+                .length_field_length(field_len)
+                .length_adjustment(adjustment);
+            if !big_endian {
+                builder.little_endian();
+            }
+            let mut codec = builder.new_codec();
+            let mut dst = BytesMut::from(&b"prefix"[..]);
+            let original = dst.clone();
+
+            let err = codec.encode(Bytes::new(), &mut dst).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(dst, original);
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        let mut codec = length_delimited::Builder::new()
+            .length_field_length(4)
+            .length_adjustment(isize::MIN)
+            .new_codec();
+        let mut dst = BytesMut::new();
+        let err = codec.encode(Bytes::new(), &mut dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(dst.is_empty());
+    }
+}
+
 #[cfg(target_pointer_width = "32")]
 #[test]
 fn decode_min_length_adjustment() {
